@@ -140,8 +140,15 @@ the language configured in that spec's `spec.json.language`.
   reserved vs. merged and DEV Deploy result). Do not merge when the user asks for a PR
   only, no merge, or a draft; when a required check fails (fix in-scope causes, push and
   repeat; report external ones); or when the head changed.
+- Ownership: when parallel agents split work, each owns its assigned paths, typically by
+  component (`frontend/public-astro/`, `frontend/admin/`, `go-functions/`). Do not edit
+  another owner's paths; report the needed change instead. A change to a shared contract
+  (API request/response, `frontend/shared-ui/`, shared types) includes the consumer-side
+  checks from [ai-verification.md](ai-verification.md) and their results.
 - Report changes, checks and outcomes, remaining limitations, and the actual PR/CI state.
   Pending, skipped, blocked, or unrun checks are not success. State external blockers precisely.
+  Done means evidence: the verification command and its output summary, repo-relative
+  `path:line` references for changes and claims, and `not measured` for each unrun check.
 - Kiro phase approval remains intentional. Do not start kiro for an ordinary edit unless
   the task needs that workflow. A recorded approval or an explicit user instruction for
   the same phase is sufficient; update spec metadata instead of requesting it again.
