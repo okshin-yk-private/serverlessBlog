@@ -44,13 +44,13 @@
     "lint:astro": "eslint --config frontend/public-astro/eslint.config.js frontend/public-astro/src --ext .ts,.astro"
   },
   "dependencies": {
-    "@aws-lambda-powertools/logger": "^2.36.0",
-    "@aws-lambda-powertools/metrics": "^2.36.0",
-    "@aws-lambda-powertools/tracer": "^2.36.0",
-    "@aws-sdk/client-dynamodb": "^3.1175.0",
-    "@aws-sdk/client-s3": "^3.1175.0",
-    "@aws-sdk/lib-dynamodb": "^3.1175.0",
-    "@aws-sdk/s3-request-presigner": "^3.1175.0"
+    "@aws-lambda-powertools/logger": "^2.37.0",
+    "@aws-lambda-powertools/metrics": "^2.37.0",
+    "@aws-lambda-powertools/tracer": "^2.37.0",
+    "@aws-sdk/client-dynamodb": "^3.1180.0",
+    "@aws-sdk/client-s3": "^3.1180.0",
+    "@aws-sdk/lib-dynamodb": "^3.1180.0",
+    "@aws-sdk/s3-request-presigner": "^3.1180.0"
   },
   "overrides": {
     "cross-spawn": "^7.1.1",
