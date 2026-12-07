@@ -31,7 +31,8 @@ for (const directory of ['.', 'frontend/admin']) {
     const minimatch = estreeRequire('minimatch');
 
     test('uses the repaired minimatch through the actual parser dependency', () => {
-      expect(estreeRequire('minimatch/package.json').version).toBe('11.0.3');
+      const version = estreeRequire('minimatch/package.json').version as string;
+      expect(Bun.semver.satisfies(version, '>=11.0.7 <12.0.0')).toBe(true);
     });
 
     test('preserves file selection and established rule severities', async () => {
