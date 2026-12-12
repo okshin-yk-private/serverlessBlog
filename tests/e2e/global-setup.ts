@@ -87,7 +87,14 @@ async function globalSetup(config: FullConfig) {
     console.log('✅ Mock data reset complete');
 
     const baseURL = config.projects[0].use.baseURL || 'http://localhost:3000';
-    console.log(`📍 Base URL: ${baseURL}`);
+    // パス・クエリは出さない (オリジンだけ。解析できなければ値を出さない)
+    let shownOrigin = '(invalid URL, value not shown)';
+    try {
+      shownOrigin = new URL(baseURL).origin;
+    } catch {
+      // 値は出さない
+    }
+    console.log(`📍 Base URL origin: ${shownOrigin}`);
 
     console.log('🌐 Initializing MSW worker...');
     const browser = await chromium.launch();

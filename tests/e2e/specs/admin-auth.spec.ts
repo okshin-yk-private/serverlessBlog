@@ -1,7 +1,7 @@
 import { test, expect } from '../fixtures/csp';
 import {
-  ADMIN_SESSION_TOKEN_KEY,
   assertApiSharesAdminOrigin,
+  checkAdminListFromBrowser,
   resolveApiBase,
 } from '../utils/adminAuth';
 
@@ -68,6 +68,8 @@ test.describe('Admin Authentication - Minimal E2E', () => {
     // 成功することまで確かめる。画面遷移だけでは、Cookie を失った画面の API 呼び出しが
     // CloudFront で 401 になっていても成功に見える。global-teardown の一覧検査は
     // 別ブラウザでの独立ログインなので、この確認の代わりにはならない。
+    // 成功 = 転送なしの HTTP 200 + JSON + items 配列 (utils/adminAuth.ts)。API の 3xx は
+    // 転送先へ送る前に中止される (utils/devAuth.ts)。失敗理由は固定文言と HTTP 状態だけ。
     if (process.env.VITE_ENABLE_MSW_MOCK === 'false') {
       const adminBase = (test.info().project.use.baseURL ?? '').replace(
         /\/*$/,
@@ -75,24 +77,10 @@ test.describe('Admin Authentication - Minimal E2E', () => {
       );
       const apiBase = resolveApiBase(adminBase);
       assertApiSharesAdminOrigin(adminBase, apiBase);
-      const status = await page.evaluate(
-        async ({ url, key }) => {
-          const token = sessionStorage.getItem(key);
-          if (!token) return -1;
-          const res = await fetch(url, {
-            headers: { Authorization: `Bearer ${token}` },
-            credentials: 'same-origin',
-            redirect: 'manual',
-          });
-          return res.status;
-        },
-        {
-          url: `${apiBase}/admin/posts?publishStatus=draft&limit=1`,
-          key: ADMIN_SESSION_TOKEN_KEY,
-        }
-      );
-      // -1: トークン無し、0: リダイレクト (追わない)、401: Cookie か Bearer の欠落
-      expect(status, 'admin API status from the logged-in browser').toBe(200);
+      const problem = await checkAdminListFromBrowser(page, apiBase);
+      // 境界が中止したリクエスト (API の転送など) があれば、その種別で先に失敗させる
+      await adminLoginPage.assertNoBlockedRequests('the admin API check');
+      expect(problem, 'admin API list from the logged-in browser').toBeNull();
     }
   });
 

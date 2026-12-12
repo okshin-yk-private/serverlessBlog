@@ -125,9 +125,10 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const target = new URL(adminBaseURL);
-  console.log(
-    `🧹 cleanup:test-data (${args.dryRun ? 'dry-run' : 'live'}) — target: ${target.origin}${target.pathname}`
+  // 対象はオリジン (scheme + host + port) だけを、既知の秘密値を伏せてから表示する。
+  // パス・クエリは出さない (値に資格情報が混入していても端末に残さない)。
+  say(
+    `🧹 cleanup:test-data (${args.dryRun ? 'dry-run' : 'live'}) — target origin: ${new URL(adminBaseURL).origin}`
   );
   console.log(`   prefix: ${E2E_TEST_PREFIX}`);
 

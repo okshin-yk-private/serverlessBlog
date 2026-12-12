@@ -163,27 +163,56 @@ BASE_URL=https://your-dev-site.com bun run test:e2e:aws:admin
   スナップショット) は `PLAYWRIGHT_NO_COPY_PROMPT=1` で止め、一時出力先 `test-results/aws/`
   は実行後にレポーターが削除する。`--reporter` で別のレポーターに差し替えた実行や、
   デバッグ用に trace を有効にした実行は、この保証の対象外。
+- **設定の読み込み**: `BASE_URL` / `ADMIN_BASE_URL` が http(s) の URL として解析できなければ、
+  設定の読み込み時 (レポーターの生成前、`--list` を含む) に固定文言
+  (`... is not a valid http(s) URL (value not shown)`) で止める。入力値・元の例外
+  (`ERR_INVALID_URL` の input 欄・cause) は端末に出さない。
 - **接続確認 (global-setup)**: ブラウザを使わず、公開側 baseURL のオリジン直下へ GET を 1 回
   だけ送る。リダイレクトは追わず、Basic はそのオリジンに限定した `httpCredentials` で渡す。
   出力は HTTP 状態だけ (URL・元の例外は出さない)。失敗してもテストは止めない。
 - **Basic 認証**: 各プロジェクトも、対象オリジンに限定した `httpCredentials` で渡す
   (401 チャレンジにだけ応答する)。`extraHTTPHeaders` は使わない。
-- **admin のブラウザ (spec と global-teardown のログイン)**: 実環境
-  (`VITE_ENABLE_MSW_MOCK=false`) では、最初の遷移より前に `utils/devAuth.ts` の境界を
-  コンテキストに設定する。DEV ゲート Cookie はホスト限定でポートを区別しないため、
-  - admin オリジンへのリクエストは Node 側から自動追従なしで送り、3xx をブラウザへ渡さない。
-    転送先は実際の応答で 1 段ずつ確かめ、admin オリジン外なら送信前に中止する
-    (事前確認と実際の遷移で応答が異なっても同じ)
-  - 同じホストの別ポート・別スキームへのリクエストは、画面遷移もサブリソースも送信前に中止する
-  - https の `*.amazonaws.com` (Cognito・画像バケット。admin の CSP と同じ範囲) だけはブラウザに
-    そのまま送らせる。それ以外のホストへのリクエストは中止する
-  - 中止したリクエストが 1 件でもあれば、メール・パスワードを入力せずにテストを失敗させる。
-    入力と送信の直前にもページが admin オリジン上にあることを確かめる
-  - Service Worker は route を迂回するので admin プロジェクトでは `serviceWorkers: 'block'`
+- **ブラウザの送信先の境界 (`utils/devAuth.ts`)**: 実環境 (`VITE_ENABLE_MSW_MOCK=false`) では、
+  公開 spec (home / article) はページを作る前に、admin のログイン (spec と global-teardown) は
+  最初の遷移より前に、コンテキストへ境界を設定する (= 最初のリクエストから対象)。
+  DEV ゲート Cookie はホスト限定でポートもスキームも区別しないため、同じホストの別ポート・
+  別スキームへのリクエストにもブラウザが付ける。これを送信前に止める。
+
+  | 送信先 | admin | 公開側 |
+  |---|---|---|
+  | 基準と同じオリジン | Node 側から自動追従なしで送る | 同左 |
+  | 同じホスト名の別オリジン (別ポート・別スキーム) | 送信前に中止 | 送信前に中止 |
+  | https の `*.amazonaws.com` (Cognito・画像バケット) | ブラウザにそのまま送らせる | Node 側から送る |
+  | その他のホスト | 送信前に中止 | Node 側から送る (Cookie は付かない。転送先も確かめる) |
+
+  - 3xx はブラウザへ渡さない (渡すと次のリクエストが route を通らない)。画面遷移は転送先を
+    確かめてからクライアント側の遷移に置き換え、画像などのサブリソースは転送先を 1 段ずつ
+    確かめて Node 側で追う。許可範囲外への転送は送信前に中止する
+  - admin の fetch / XHR (管理 API 呼び出し) が 3xx を返したら、転送先へ 1 回も送らずに中止する
+    (ログインページの 200 を API の成功に見せない。転送先へ Bearer を届けない)。画像などの
+    同一オリジン内の転送は従来どおり追う
+  - 中止したリクエストが 1 件でもあればテストを失敗させる。admin はメール・パスワードを入力
+    せずに止め、入力と送信の直前にもページが admin オリジン上にあることを確かめる。公開側は
+    テスト終了時に固定文言 (`... same host on another port or scheme ...`) で失敗する
+  - 公開ページの通常の読み込み (同一オリジン・別ホストの画像、許可範囲内の転送) は維持する
+  - Service Worker は route を迂回するので、両プロジェクトとも `serviceWorkers: 'block'`
+  - WebSocket は route の対象外 (公開サイト・admin SPA とも使わない)
   - MSW のローカル実行ではこの境界を設定しない
 - **admin spec の API 確認**: ログイン成功テストは、画面遷移に加えて、ログインしたブラウザ
-  自身 (DEV ゲート Cookie + Bearer) から `GET /admin/posts` が 200 になることを確かめる。
-  `clearCredentials` は DEV ゲート Cookie を残す (消すと画面の API 呼び出しが 401 になる)。
+  自身 (DEV ゲート Cookie + sessionStorage の Bearer) から
+  `GET /admin/posts?publishStatus=draft&limit=1` を 1 回呼ぶ (`utils/adminAuth.ts` の
+  `checkAdminListFromBrowser`)。`clearCredentials` は DEV ゲート Cookie を残す
+  (消すと画面の API 呼び出しが 401 になる)。
+
+  | 判定 | 画面 (admin spec、1 回) | 後処理 (global-teardown、独立ログイン) |
+  |---|---|---|
+  | 成功の条件 | 転送なしの HTTP 200、本文が JSON、`items` が配列 | 同左 + 各記事の ID・タイトル、下書き・公開済みの全ページ |
+  | 3xx | 転送先へ送らずに失敗 (境界が中止し、種別 `apiRedirect` で報告) | 追わずに失敗 |
+  | 401・HTML・`items` の無い JSON・不正な JSON | 失敗 | 失敗 |
+  | 失敗時の出力 | 固定文言と HTTP 状態の数値だけ (本文・ヘッダー・トークンは出さない) | 段階・パス・HTTP 状態だけ |
+
+  画面と後処理は別々に判定する: 画面だけ異常なら admin spec が失敗し、後処理だけ異常なら
+  spec は成功しても teardown が失敗する。どちらでも Playwright は非ゼロで終了する。
 
 ### UIモード・デバッグ
 
@@ -256,6 +285,8 @@ bun run test:e2e:admin:ui     # 管理画面UIモード
     | 200 を含む 204 以外の応答 (拒否・誤応答) | 確定失敗として記録し続行 | 1 |
     | 送信後に通信が切れた (結果不明) | その 1 件を「結果不明」、残りを「未実行」として中止 (自動再試行しない) | 1 |
   - 結果不明・未実行が出たら、再実行の前に dry-run で現在の対象を取り直して確かめる
+  - 端末の対象表示はオリジン (`target origin: https://...`) だけで、既知の資格情報を伏せてから出す。
+    URL のパス・クエリは出さない
   - 例: 環境変数の設定 (DEV アカウントであることを先に確かめる)
     ```bash
     aws sts get-caller-identity --query Account --output text   # DEV アカウントか確認
@@ -365,12 +396,13 @@ post-deploy-e2e-dev
 DEV の CloudFront ゲート (Basic または `__Host-dev-access` Cookie) を模したローカル HTTP
 サーバーと架空の値で、teardown / CLI の認証経路・失敗時の動作・出力の安全性を確かめられる。
 実環境・実認証情報は不要 (CLI と Chromium はループバックの模擬サーバーにだけ接続する)。
-`e2e-admin-auth` / `e2e-cleanup` は Chromium を起動するので、先に
+`e2e-admin-auth` / `e2e-cleanup` / `e2e-dev-auth` は Chromium を起動するので、先に
 `bunx playwright install chromium` が必要 (PR CI の lint ジョブは自分で導入する。
 ブラウザが無い場合は skip ではなく失敗する)。
 
 ```bash
 bun test tests/config/e2e-admin-auth.test.ts \
+  tests/config/e2e-dev-auth.test.ts \
   tests/config/e2e-global-setup.test.ts \
   tests/config/e2e-global-teardown.test.ts \
   tests/config/e2e-project-selection.test.ts \
@@ -388,6 +420,15 @@ bun test tests/config/e2e-admin-auth.test.ts \
   同じホストの別ポートへのサブリソース (直接・転送経由)、別ポート・別ホストへの直接遷移の
   どれでも転送先へ何も送らない (`utils/devAuth.ts`)。`AdminLoginPage` の境界設定・入力前確認・
   DEV ゲート Cookie を残す `clearCredentials` の配線
+- `e2e-dev-auth.test.ts`: 実 Chromium で、公開側の境界が最初のリクエストから同じホストの
+  別ポート・別スキーム (直接・同一オリジンからの転送・別ホストからの転送、画面遷移とサブリソース)
+  へ何も送らず、同一オリジン・別ホストの画像と許可範囲内の転送は表示できる (境界なしなら
+  Cookie が別ポートへ届くことも確かめる)。ブラウザからの管理一覧は、正しい JSON の items 配列
+  だけを成功とし、API の 3xx は転送先へ送らずに失敗、HTML・items の無い JSON・不正な JSON・401 も
+  失敗。本物の `playwright.aws.config.ts` と公開 / admin spec を架空サーバーへ向けた実ランナーで、
+  公開の正常と別ポート画像、admin の正常・画面だけ異常 (転送・HTML・items なし)・後処理だけ 401 を
+  分けて終了コードを確かめる。不正な `BASE_URL` / `ADMIN_BASE_URL` (`--list` を含む) と掃除 CLI の
+  対象表示に、入力値のパス・クエリ・資格情報が出ない
 - `e2e-global-setup.test.ts`: 接続確認が Basic をオリジン直下の 1 回にだけ付け、サブリソースや
   別ポート・別ホストへの転送先に送らない。失敗時に URL・元の例外を出さない
 - `e2e-project-selection.test.ts`: 実際の Playwright ランナーで、`--project` の複数指定・

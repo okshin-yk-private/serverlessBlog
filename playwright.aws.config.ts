@@ -5,23 +5,52 @@ import { defineConfig, devices } from '@playwright/test';
 // 読み込まれるので、ここで設定すれば全プロセスに効く。
 process.env.PLAYWRIGHT_NO_COPY_PROMPT = '1';
 
+/**
+ * 設定の読み込み時に URL を検査する。ここで投げた例外は safeReporter の生成前に
+ * Playwright が端末へ出すので、入力値・元の例外 (cause、ERR_INVALID_URL の input 欄) を
+ * 含めない固定文言にする (値のクエリ等に資格情報が混入していても出さない)。
+ */
+function originOf(value: string, name: string): string {
+  let origin: string | undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      origin = url.origin;
+    }
+  } catch {
+    origin = undefined;
+  }
+  if (!origin) {
+    // catch の外で投げる (元の例外を cause に持たせない)
+    throw new Error(
+      `${name} is not a valid http(s) URL (value not shown). Refusing to load the AWS E2E config.`
+    );
+  }
+  return origin;
+}
+
 const publicBaseURL = process.env.BASE_URL || 'http://localhost:5173';
+const publicOrigin = originOf(publicBaseURL, 'BASE_URL');
 // 相対パス解決で /admin プレフィックスが保持されるよう、末尾スラッシュを必ず付ける
 // (BasePage.goto と対になる仕様)。
 const adminBaseURL = (
   process.env.ADMIN_BASE_URL || `${publicBaseURL}/admin`
 ).replace(/\/*$/, '/');
+const adminOrigin = originOf(
+  adminBaseURL,
+  process.env.ADMIN_BASE_URL ? 'ADMIN_BASE_URL' : 'BASE_URL'
+);
 
 /**
  * DEV の CloudFront Basic 認証。extraHTTPHeaders は全リクエスト (Cognito 等の
  * 別オリジンやリダイレクト先を含む) に Authorization を付けるので使わない。
  * httpCredentials は指定オリジンの 401 チャレンジにだけ応答する。
  */
-function basicCredentials(baseURL: string) {
+function basicCredentials(origin: string) {
   const username = process.env.DEV_BASIC_AUTH_USERNAME;
   const password = process.env.DEV_BASIC_AUTH_PASSWORD;
   if (!username || !password) return undefined;
-  return { username, password, origin: new URL(baseURL).origin };
+  return { username, password, origin };
 }
 
 /**
@@ -102,7 +131,7 @@ export default defineConfig({
     actionTimeout: 15 * 1000,
 
     // DEV環境Basic認証 (公開側のオリジンに限定)
-    httpCredentials: basicCredentials(publicBaseURL),
+    httpCredentials: basicCredentials(publicOrigin),
   },
 
   // プロジェクト設定（Public / Admin を分離 - AWS環境のパス構造に対応）
@@ -114,6 +143,9 @@ export default defineConfig({
       testMatch: ['**/home.spec.ts', '**/article.spec.ts'],
       use: {
         ...devices['Desktop Chrome'],
+        // Service Worker 経由のリクエストは route を通らず、公開 spec が設定する
+        // 送信先の境界 (tests/e2e/utils/devAuth.ts の publicBoundaryFixtures) を迂回できる
+        serviceWorkers: 'block',
         contextOptions: {
           storageState: process.env.STORAGE_STATE,
         },
@@ -141,7 +173,7 @@ export default defineConfig({
         // 未設定の場合は BASE_URL/admin にフォールバック (末尾スラッシュ付き)。
         baseURL: adminBaseURL,
         // DEV環境Basic認証 (admin のオリジンに限定)
-        httpCredentials: basicCredentials(adminBaseURL),
+        httpCredentials: basicCredentials(adminOrigin),
         // Service Worker 経由のリクエストは route を通らず、AdminLoginPage が設定する
         // 送信先の境界 (tests/e2e/utils/devAuth.ts) を迂回できるので使わせない
         serviceWorkers: 'block',

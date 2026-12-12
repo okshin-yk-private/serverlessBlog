@@ -81,6 +81,23 @@ export class AdminLoginPage extends BasePage {
   }
 
   /**
+   * 実環境で、送信先の境界 (utils/devAuth.ts) が 1 件でもリクエストを中止していれば失敗させる
+   * (admin オリジン外への送信、admin API の転送など。メッセージに URL は含めない)。
+   */
+  async assertNoBlockedRequests(stage: string): Promise<void> {
+    const base = realAdminBaseURL();
+    if (!base) return;
+    const guard = await guardFor(this.page.context(), base);
+    const counts = guard.violations();
+    if (guard.violated()) {
+      throw new Error(
+        `blocked requests after ${stage}: navigation=${counts.navigation}, ` +
+          `subresource=${counts.subresource}, apiRedirect=${counts.apiRedirect}`
+      );
+    }
+  }
+
+  /**
    * ログインページに移動
    *
    * 実環境では、最初の遷移より前にコンテキストへ送信先の境界 (utils/devAuth.ts) を

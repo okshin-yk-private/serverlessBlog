@@ -25,6 +25,7 @@ import {
   type APIRequestContext,
   type BrowserContext,
   type FullConfig,
+  type Page,
 } from '@playwright/test';
 import { AdminLoginPage } from '../pages/AdminLoginPage';
 import type { CleanupHttpClient, CleanupHttpResponse } from './awsCleanup';
@@ -217,6 +218,61 @@ export function assertApiSharesAdminOrigin(
       `Refusing to send admin credentials to ${apiOrigin}: the API base must share the admin origin (${adminOrigin}).`
     );
   }
+}
+
+/**
+ * ログインしたブラウザ自身 (DEV ゲート Cookie + sessionStorage の Bearer) から管理 API の
+ * 一覧 (`GET {apiBase}/admin/posts?publishStatus=draft&limit=1`) を 1 回呼び、
+ * 成功なら null、失敗なら理由 (固定文言と HTTP 状態の数値だけ) を返す。
+ *
+ * 成功の条件 (global-teardown の一覧検査と同じ契約): 転送なしの HTTP 200、本文が JSON、
+ * `items` が配列。判定はページ内で行い、本文・ヘッダー・トークンは Node 側へ返さない。
+ * 転送は追わない: ブラウザでは redirect: 'manual'、実環境では送信先の境界
+ * (utils/devAuth.ts) が fetch / XHR の 3xx を転送先へ送る前に中止する。
+ */
+export async function checkAdminListFromBrowser(
+  page: Page,
+  apiBase: string
+): Promise<string | null> {
+  return page.evaluate(
+    async ({ url, key }) => {
+      const token = sessionStorage.getItem(key);
+      if (!token) return 'no session token in sessionStorage';
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'same-origin',
+          redirect: 'manual',
+          cache: 'no-store',
+        });
+      } catch {
+        return 'request failed or was blocked (redirect or network error)';
+      }
+      if (res.type === 'opaqueredirect' || res.redirected) {
+        return 'redirected (not followed)';
+      }
+      if (res.status !== 200) return `HTTP ${Number(res.status)}`;
+      let body: unknown;
+      try {
+        body = JSON.parse(await res.text());
+      } catch {
+        return 'HTTP 200 but the body is not JSON';
+      }
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        !Array.isArray((body as { items?: unknown }).items)
+      ) {
+        return 'HTTP 200 JSON without an items array';
+      }
+      return null;
+    },
+    {
+      url: `${apiBase}/admin/posts?publishStatus=draft&limit=1`,
+      key: ADMIN_SESSION_TOKEN_KEY,
+    }
+  );
 }
 
 /** admin API 用 HTTP クライアント。使い終わったら dispose する。 */

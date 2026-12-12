@@ -1,27 +1,37 @@
 /**
- * 実環境の admin ログインで、資格情報を admin オリジンの外へ出さないためのブラウザ側の境界。
- * global-teardown 用のログイン (utils/adminAuth.ts) と、spec のログイン
- * (pages/AdminLoginPage.ts) の両方が使う。
+ * 実環境 (DEV) のブラウザで、DEV の資格情報を意図しない送信先へ出さないための境界。
+ * - admin: global-teardown 用のログイン (utils/adminAuth.ts) と spec のログイン
+ *   (pages/AdminLoginPage.ts) が guardAdminBrowserContext を使う。
+ * - 公開側: 公開 spec (specs/home.spec.ts, specs/article.spec.ts) が
+ *   publicBoundaryFixtures 経由で guardPublicBrowserContext を使う。
  *
  * 守る対象と、ブラウザが自動で送る経路:
- * - DEV ゲート Cookie (`__Host-dev-access`): ホスト限定でポートを区別しないため、
- *   同じホストの別ポート (別オリジン) へのリクエストにもブラウザが付ける。
- * - Basic 認証: httpCredentials の origin に限定しているので、admin オリジンの
+ * - DEV ゲート Cookie (`__Host-dev-access`): ホスト限定でポートもスキームも区別しないため、
+ *   同じホストの別ポート・別スキーム (別オリジン) へのリクエストにもブラウザが付ける。
+ * - Basic 認証: httpCredentials の origin に限定しているので、そのオリジンの
  *   401 チャレンジにだけ応答する。
- * - 入力するメール・パスワード: 呼び出し側が入力・送信の直前に isWithinAdmin で確かめる。
+ * - admin で入力するメール・パスワード: 呼び出し側が入力・送信の直前に isWithinAdmin で確かめる。
  *
  * route() はリダイレクトの次のリクエストを横取りできない (ブラウザが直接送る)。
- * そこで admin オリジンへのリクエストは route.fetch で自動追従せずに Node 側から送り、
+ * そこで境界内へのリクエストは route.fetch で自動追従せずに Node 側から送り、
  * 3xx をブラウザへ渡さない:
- * - 画面遷移の 3xx: 転送先が admin オリジンなら location.replace だけの HTML を返し、
- *   次の遷移も route を通す。admin オリジン外なら中止する。
+ * - 画面遷移の 3xx: 転送先が許可範囲なら location.replace だけの HTML を返し、
+ *   次の遷移も route を通す。許可範囲外なら中止する。
  * - サブリソースの 3xx: 転送先を 1 段ずつ確かめて Node 側で追い、最終応答を返す。
- * それ以外の送信先:
- * - admin と同じホスト名の別オリジン (別ポート・別スキーム): 送信前に中止する。
- * - https の `*.amazonaws.com` (Cognito / 画像バケット。admin の CSP connect-src と同じ範囲):
- *   ブラウザにそのまま送らせる。
- * - その他のホスト: 送信前に中止する。
+ * - admin の fetch / XHR (管理 API 呼び出し) の 3xx: 追わずに中止する。API が
+ *   ログインページ等へ転送されたのに、転送先の 200 を API の成功として返さないため。
+ *
+ * 送信先ごとの扱い:
+ * | 送信先 | admin | 公開側 |
+ * | --- | --- | --- |
+ * | 基準と同じオリジン | Node 側から送る (上記) | Node 側から送る (上記) |
+ * | 同じホスト名の別オリジン (別ポート・別スキーム) | 送信前に中止 | 送信前に中止 |
+ * | https の `*.amazonaws.com` (Cognito / 画像バケット) | ブラウザにそのまま送らせる | Node 側から送る |
+ * | その他のホスト | 送信前に中止 | Node 側から送る (転送先も確かめる) |
+ * 公開側の別ホスト (画像 CDN 等) は Cookie が付かないので送ってよいが、その転送先が
+ * 同じホストの別ポートだと Cookie が付くため、Node 側で 1 段ずつ確かめる。
  * Service Worker は route を迂回するので、呼び出し側のコンテキストで serviceWorkers: 'block' にする。
+ * WebSocket は route の対象外 (公開 SPA / admin SPA とも使わない)。
  */
 
 import type { BrowserContext, Route } from '@playwright/test';
@@ -79,15 +89,49 @@ export function classifyRequest(
   return isAllowedExternal(url) ? 'external' : 'block';
 }
 
+/**
+ * 公開側の 1 リクエストの扱い。公開オリジンと同じホスト名の別オリジン (別ポート・別スキーム)
+ * だけを中止し、それ以外は Node 側から送って転送先を確かめる ('follow')。
+ */
+export function classifyPublicRequest(
+  url: string,
+  publicBaseURL: string
+): 'follow' | 'block' {
+  let target: URL;
+  try {
+    target = new URL(url);
+  } catch {
+    return 'block';
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    return 'block';
+  }
+  const base = new URL(publicBaseURL);
+  if (target.origin === base.origin) return 'follow';
+  return target.hostname === base.hostname ? 'block' : 'follow';
+}
+
 /** route.fetch の応答 (保持できる最小限) */
 type FetchedResponse = Awaited<ReturnType<Route['fetch']>>;
 
-export interface AdminBrowserGuard {
+export interface BlockedCounts {
+  /** 画面遷移 (転送を含む) を中止した件数 */
+  navigation: number;
+  /** サブリソース (画像・スクリプト等、転送を含む) を中止した件数 */
+  subresource: number;
+  /** admin の fetch / XHR が 3xx を返したため、追わずに中止した件数 */
+  apiRedirect: number;
+}
+
+export interface BrowserBoundaryGuard {
   /** 中止したリクエストの件数 (種別ごと)。URL・値は保持しない。 */
-  violations: () => { navigation: number; subresource: number };
+  violations: () => BlockedCounts;
   /** 1 件でも中止していれば true */
   violated: () => boolean;
 }
+
+/** 互換名 (admin 側の呼び出し元が使う) */
+export type AdminBrowserGuard = BrowserBoundaryGuard;
 
 const MAX_HOPS = 5;
 
@@ -103,15 +147,24 @@ function redirectTarget(resp: FetchedResponse, from: string): string | null {
   }
 }
 
-/**
- * コンテキストの全リクエストに上記の境界を設定する。最初の遷移より前に呼ぶこと。
- */
-export async function guardAdminBrowserContext(
+interface BoundaryPolicy {
+  /** 最初のリクエストの扱い。'fetch' は Node 側から送って転送を確かめる */
+  decide: (url: string) => 'fetch' | 'passthrough' | 'block';
+  /** 転送先 (絶対 URL) へ進んでよいか */
+  hopAllowed: (url: string) => boolean;
+  /** fetch / XHR の 3xx を追わずに中止するか (admin の API 呼び出し) */
+  stopApiRedirects: boolean;
+}
+
+async function installBoundary(
   context: BrowserContext,
-  adminBaseURL: string
-): Promise<AdminBrowserGuard> {
-  const adminOrigin = new URL(adminBaseURL).origin;
-  const counts = { navigation: 0, subresource: 0 };
+  policy: BoundaryPolicy
+): Promise<BrowserBoundaryGuard> {
+  const counts: BlockedCounts = {
+    navigation: 0,
+    subresource: 0,
+    apiRedirect: 0,
+  };
 
   await context.route('**/*', async (route) => {
     const req = route.request();
@@ -121,14 +174,17 @@ export async function guardAdminBrowserContext(
     } catch {
       isNavigation = false;
     }
-    const block = async () => {
-      counts[isNavigation ? 'navigation' : 'subresource']++;
+    const isApiCall =
+      !isNavigation &&
+      (req.resourceType() === 'fetch' || req.resourceType() === 'xhr');
+    const block = async (kind?: keyof BlockedCounts) => {
+      counts[kind ?? (isNavigation ? 'navigation' : 'subresource')]++;
       await route.abort('blockedbyclient').catch(() => {});
     };
 
-    const decision = classifyRequest(req.url(), adminBaseURL);
+    const decision = policy.decide(req.url());
     if (decision === 'block') return block();
-    if (decision === 'external') return route.fallback();
+    if (decision === 'passthrough') return route.fallback();
 
     let url = req.url();
     try {
@@ -140,7 +196,10 @@ export async function guardAdminBrowserContext(
           return await route.fulfill({ response: resp });
         }
         await resp.dispose().catch(() => {});
-        if (!next || new URL(next).origin !== adminOrigin) return block();
+        // API の転送は転送先へ 1 回も送らずに失敗させる (ログインページの 200 などを
+        // API の成功に見せない。転送先へ Bearer 等を届けない)
+        if (isApiCall && policy.stopApiRedirects) return block('apiRedirect');
+        if (!next || !policy.hopAllowed(next)) return block();
         if (isNavigation) {
           // 3xx をブラウザに渡すと次のリクエストが route を通らないので、
           // クライアント側の遷移に置き換える (次の遷移もこの route を通る)
@@ -161,6 +220,82 @@ export async function guardAdminBrowserContext(
 
   return {
     violations: () => ({ ...counts }),
-    violated: () => counts.navigation + counts.subresource > 0,
+    violated: () =>
+      counts.navigation + counts.subresource + counts.apiRedirect > 0,
   };
 }
+
+/**
+ * admin のコンテキストの全リクエストに上記の境界を設定する。最初の遷移より前に呼ぶこと。
+ */
+export async function guardAdminBrowserContext(
+  context: BrowserContext,
+  adminBaseURL: string
+): Promise<AdminBrowserGuard> {
+  const adminOrigin = new URL(adminBaseURL).origin;
+  return installBoundary(context, {
+    decide: (url) => {
+      const decision = classifyRequest(url, adminBaseURL);
+      return decision === 'admin'
+        ? 'fetch'
+        : decision === 'external'
+          ? 'passthrough'
+          : 'block';
+    },
+    hopAllowed: (url) => {
+      try {
+        return new URL(url).origin === adminOrigin;
+      } catch {
+        return false;
+      }
+    },
+    stopApiRedirects: true,
+  });
+}
+
+/**
+ * 公開側のコンテキストの全リクエストに上記の境界を設定する。最初の遷移より前に呼ぶこと。
+ * 公開ページの通常の読み込み (同一オリジン・別ホストの画像や、許可範囲内の転送) は維持する。
+ */
+export async function guardPublicBrowserContext(
+  context: BrowserContext,
+  publicBaseURL: string
+): Promise<BrowserBoundaryGuard> {
+  return installBoundary(context, {
+    decide: (url) =>
+      classifyPublicRequest(url, publicBaseURL) === 'follow'
+        ? 'fetch'
+        : 'block',
+    hopAllowed: (url) => classifyPublicRequest(url, publicBaseURL) === 'follow',
+    // 公開側の fetch (prefetch 等) は CloudFront の末尾スラッシュ転送などを正当に受けうる
+    stopApiRedirects: false,
+  });
+}
+
+/** 実環境の公開 spec でテスト終了時に投げるエラー (URL・値を含めない) */
+export const PUBLIC_BOUNDARY_MESSAGE =
+  'public page made a request to the same host on another port or scheme ' +
+  '(or was redirected there); it was blocked before sending';
+
+/**
+ * 公開 spec 用の fixture 上書き。`test.extend(publicBoundaryFixtures)` で使う。
+ * 実環境 (VITE_ENABLE_MSW_MOCK=false) では、ページを作る前のコンテキストに境界を設定し
+ * (= 最初のリクエストから対象)、テスト終了時に中止が 1 件でもあれば失敗させる。
+ * MSW のローカル実行では何もしない。
+ */
+export const publicBoundaryFixtures = {
+  context: async (
+    { context }: { context: BrowserContext },
+    use: (context: BrowserContext) => Promise<void>,
+    testInfo: { project: { use: { baseURL?: string } } }
+  ): Promise<void> => {
+    const baseURL = testInfo.project.use.baseURL;
+    if (process.env.VITE_ENABLE_MSW_MOCK !== 'false' || !baseURL) {
+      await use(context);
+      return;
+    }
+    const guard = await guardPublicBrowserContext(context, baseURL);
+    await use(context);
+    if (guard.violated()) throw new Error(PUBLIC_BOUNDARY_MESSAGE);
+  },
+};
