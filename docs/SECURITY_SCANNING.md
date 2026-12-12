@@ -91,16 +91,14 @@ Sources: [GitHub supported ecosystems](https://docs.github.com/en/code-security/
 
 ## minimatch remediation (#841)
 
-Root and admin use ESLint 10.14.0 and a version-scoped override from minimatch
-10.x requests to 11.0.3. ESLint 10 removes the legacy eslintrc path; the unused
-eslint-plugin-import dependency is removed. No 3.x consumer is forcibly given
-the incompatible 11.x API, and no advisory exception is added.
+Root, admin and public Astro require minimatch 11.0.10 or later within 11.x
+for [GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w).
+The ESLint and typescript-eslint consumers now request 11.x directly.
+The scoped overrides only apply to 11.x requests. Use Bun 1.4.4 to regenerate
+these three version 3 lockfiles.
 
-The override requires Bun 1.4.4 and produces lockfileVersion 3 for root/admin.
-Use the pinned Bun for local installs, CI and CodeBuild. The other two lockfiles
-remain unchanged and are supported by Bun 1.4.4. CodeBuild's release SHA256 is
-updated together with its version; `scripts/ci/verify-bun-version.sh --online`
-checks both against the official release.
+CodeBuild's release SHA256 is updated together with its Bun version.
+`scripts/ci/verify-bun-version.sh --online` checks both against the official release.
 
 The ESLint engine update preserves the previous rule policy: @eslint/js 9.39.5
 is explicitly pinned, React Hooks 7.1.1 enables the same two Hooks rules, and
@@ -108,9 +106,18 @@ the changed `reportGlobalThis` default is explicitly kept at its prior value.
 CLI and lint-staged commands select their config explicitly to preserve the
 old file selection despite ESLint 10's per-file config lookup. Regression tests
 cover complete enabled rule configurations, ignores, diagnostics, glob matching
-and typed project-service selection. Reassess these pins and the override when
-upstream dependencies adopt minimatch 11; changes to rule policy should be reviewed
-separately. This remediation preserves the High/Critical and reachable-Go gates from #840.
+and typed project-service selection. Review changes to rule policy separately.
+This remediation preserves the High/Critical and reachable-Go gates from #840.
+
+## Public Astro SVG dependencies
+
+SVGO 4.1.0 and css-select 6.0.0 request css-what 7.x. Public Astro overrides
+these requests with 8.1.0 to address the advisories for
+[selector handling](https://github.com/advisories/GHSA-4x64-245j-54h4),
+[parsing](https://github.com/advisories/GHSA-2xp8-p559-r942) and
+[serialization](https://github.com/advisories/GHSA-9j36-46c5-8qff).
+The Astro integration suite checks CSS selector matching through SVGO.
+Remove this override when both consumers resolve a fixed release directly.
 
 ## Triage and exceptions
 
