@@ -1,6 +1,6 @@
 module serverless-blog/go-functions
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/aws/aws-lambda-go v1.55.1
@@ -19,7 +19,7 @@ require (
 	github.com/microcosm-cc/bluemonday v1.0.27
 	github.com/stretchr/testify v1.12.1
 	github.com/yuin/goldmark v1.8.7
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 )
 
 require (
