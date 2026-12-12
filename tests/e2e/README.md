@@ -140,15 +140,29 @@ cd go-functions && go test ./tests/contract/ -v
 ### Layer 3: 実環境E2Eテスト
 
 ```bash
-# 全実環境テスト
+# 公開サイト (chromium プロジェクト。package.json の test:e2e:aws は --project=chromium 固定)
 BASE_URL=https://your-dev-site.com bun run test:e2e:aws
 
-# 公開サイトのみ
+# 公開サイトの spec を明示する版
 BASE_URL=https://your-dev-site.com bun run test:e2e:aws:public
 
-# 管理画面のみ
+# 管理画面 (admin-chromium: admin-auth のログインと、teardown の認証済み一覧検査)
 BASE_URL=https://your-dev-site.com bun run test:e2e:aws:admin
 ```
+
+実環境用設定 (`playwright.aws.config.ts`) は資格情報を保存しないよう、標準の html / json /
+junit レポーターと trace・video・screenshot を使わない。結果は端末と
+`playwright-report-aws/summary.json` (テスト名・状態・所要時間・伏せたエラーのみ、
+`tests/e2e/utils/safeReporter.ts`) に出る。失敗したテストごとに Playwright が書く
+`error-context.md` (エラー文と、入力欄の値を含むページスナップショット) も残さない:
+スナップショットは `PLAYWRIGHT_NO_COPY_PROMPT=1` で止め、一時出力先 `test-results/aws/`
+は実行後にレポーターが削除する。Basic 認証は対象オリジンに限定した
+`httpCredentials` で渡し、Cognito など他オリジンには送らない。
+spec のログイン (`pages/AdminLoginPage.ts`) も実環境 (`VITE_ENABLE_MSW_MOCK=false`) では
+global-teardown と同じ確認 (`utils/devAuth.ts`) を行う: 開く前にログイン URL の転送先を
+自動追従なしで確かめ、admin オリジン外へのトップレベル遷移を送信前に中止し、メール・
+パスワードの入力と送信の直前にページが admin オリジン上にあることを確かめる。外れていれば
+入力せずにテストを失敗させる。MSW のローカル実行ではこの確認を行わない。
 
 ### UIモード・デバッグ
 
@@ -168,18 +182,27 @@ bun run test:e2e:admin:ui     # 管理画面UIモード
 (home / article / admin-auth) はデータを作りません。
 
 - 作成例: `[E2E-TEST] New Test Article`
-- `global-teardown.ts` は読み取りのみの検査で、データを削除しない
+- `global-teardown.ts` は読み取りのみの検査で、データを削除しない (DELETE は送信前に拒否する
+  読み取り専用クライアントを使う)
   - 実 AWS 環境では admin SPA に実 UI でログイン (Amplify SRP → Cognito) し、SPA が
     sessionStorage に置いた ID トークンと、DEV の CloudFront がログイン時に発行する
-    `__Host-dev-access` Cookie で admin API (`GET /admin/posts`、下書き・公開済み) を呼ぶ。
+    `__Host-dev-access` Cookie で admin API (`GET /admin/posts`、下書き・公開済みの全ページ) を呼ぶ。
     DEV は `/api/*` にも Basic か この Cookie を要求するため、Bearer だけでは 401 になる
-  - トークンと Cookie はメモリ内だけで扱い、admin と同一オリジンにだけ送る
-    (別オリジンの `VITE_API_BASE_URL` は拒否、リダイレクトは追わない)。ログに値を出さない
-  - `TEST_ADMIN_EMAIL` / `TEST_ADMIN_PASSWORD` が未設定 (公開側だけの実行) なら検査を skip。
-    設定済みでログイン失敗・Cookie 未発行・一覧の 401 / 3xx / 想定外の応答のいずれかなら
-    throw し、Playwright が非ゼロで終了する (デプロイ後ジョブが失敗する)
+  - 入力・トークン・Cookie は admin と同じオリジン (scheme・ホスト・ポート) にだけ渡す。
+    ログイン URL が別オリジン (同じホストの別ポートを含む) へ転送されたら、ブラウザを遷移させず
+    入力前に中止する。トークン取得前にも admin オリジン上のダッシュボードにいることを確かめる。
+    API は各リクエストの送信前に admin オリジンと API パスを確かめ、リダイレクトは追わない
+  - 失敗時のエラーは段階・パス・HTTP 状態だけにし、Bearer・Cookie・入力値を含みうる元の例外は
+    出さない (`tests/e2e/utils/safeErrors.ts`)
+  - いつ検査するか:
+    | 条件 | 動作 |
+    |---|---|
+    | `--project=chromium` だけの実行 (公開側) | 検査しない (管理者の認証情報があっても admin API に触れない) |
+    | admin-chromium を含む実行で `TEST_ADMIN_EMAIL` / `TEST_ADMIN_PASSWORD` の片方でも未設定 | skip (終了 0) |
+    | `E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップ) で認証情報が欠けている | admin-auth のログイン成功テストと teardown が失敗 (非ゼロ) |
+    | ログイン失敗・別オリジン・Cookie 未発行・一覧の 401 / 3xx / 通信切断 / 形式不正 | throw し Playwright が非ゼロで終了 |
   - 残っている `[E2E-TEST]` 記事は件数だけ表示する。削除は下記 CLI で明示的に行う
-- 手動クリーンアップ: `bun run cleanup:test-data` (`tests/e2e/cleanup-test-data.ts`)
+- 明示的な掃除: `bun run cleanup:test-data` (`tests/e2e/cleanup-test-data.ts`)
   - `global-teardown.ts` と同じログイン・API クライアント (`utils/adminAuth.ts`) を使い、
     `[E2E-TEST]` prefix の記事・カテゴリだけを `cleanupE2ETestData` で削除する CLI。
     記事・カテゴリの両方を API 経由で削除するので、公開記事削除時のサイト再ビルドと
@@ -190,25 +213,47 @@ bun run test:e2e:admin:ui     # 管理画面UIモード
     (`boneofmyfallacy.net` / `www.boneofmyfallacy.net`、prd CDN の `domain_names`) の場合は
     `CLEANUP_TARGET_ENV=dev` を設定していても拒否する。DEV の `dev.boneofmyfallacy.net` は
     拒否対象ではない (サフィックス一致ではなくホスト名の完全一致)。
-    どちらのチェックもネットワーク呼び出しの前に行う
+    どちらのチェックもネットワーク呼び出しの前に行う。任意のホストが DEV であることまでは
+    保証しないので、対象 URL は自分で確かめる
   - 必要な環境変数は AWS E2E / `global-teardown.ts` と共通:
     `BASE_URL` (または `ADMIN_BASE_URL`), `TEST_ADMIN_EMAIL`, `TEST_ADMIN_PASSWORD`、
-    DEV の Basic 認証を使う場合は `DEV_BASIC_AUTH_USERNAME` / `DEV_BASIC_AUTH_PASSWORD`
-  - 記事・カテゴリの一覧取得または認証に失敗した場合は何も削除せずに終了コード 1。
-    個別の削除失敗 (部分失敗) も終了コード 1 で、失敗した ID を表示する
-  - 削除せず対象の記事・カテゴリ名を表示するだけなら `bun run cleanup:test-data -- --dry-run`。
-    実行前に必ず dry-run の一覧を確認し、自分が作ったデータだけであることを確かめる
-  - 例:
+    DEV の Basic 認証を使う場合は `DEV_BASIC_AUTH_USERNAME` / `DEV_BASIC_AUTH_PASSWORD`。
+    シェルに残っている `ADMIN_BASE_URL` / `VITE_API_BASE_URL` は対象を上書きするので、
+    意図しない値なら `unset` する (`VITE_API_BASE_URL` は admin と同一オリジンのみ許可)
+  - 削除の条件と失敗時の動作 (dry-run・live 共通の一覧部分を含む):
+    | 状況 | DELETE | 終了コード |
+    |---|---|---|
+    | 記事 (下書き・公開済みの全ページ) とカテゴリの一覧を取得・検証できた | 対象だけ送る | 下記 |
+    | 一覧の取得失敗・認証失敗・通信切断・形式不正 (ID・タイトル/名前の欠落や不正、ページトークンの循環、50 ページ超) | 0 件 | 1 |
+    | すべて 204 No Content | — | 0 |
+    | 200 を含む 204 以外の応答 (拒否・誤応答) | 確定失敗として記録し続行 | 1 |
+    | 送信後に通信が切れた (結果不明) | その 1 件を「結果不明」、残りを「未実行」として中止 (自動再試行しない) | 1 |
+  - 結果不明・未実行が出たら、再実行の前に dry-run で現在の対象を取り直して確かめる
+  - 例: 環境変数の設定 (DEV アカウントであることを先に確かめる)
     ```bash
+    aws sts get-caller-identity --query Account --output text   # DEV アカウントか確認
+    unset ADMIN_BASE_URL VITE_API_BASE_URL                       # 意図しない上書きを外す
     export CLEANUP_TARGET_ENV=dev
     export BASE_URL=$(aws ssm get-parameter --name /serverless-blog/dev/cdn/public-url --query Parameter.Value --output text)
     export TEST_ADMIN_EMAIL=$(aws ssm get-parameter --name /serverless-blog/dev/e2e/admin-email --with-decryption --query Parameter.Value --output text)
     export TEST_ADMIN_PASSWORD=$(aws ssm get-parameter --name /serverless-blog/dev/e2e/admin-password --with-decryption --query Parameter.Value --output text)
     export DEV_BASIC_AUTH_USERNAME=$(aws ssm get-parameter --name /serverless-blog/dev/basic-auth/username --with-decryption --query Parameter.Value --output text)
     export DEV_BASIC_AUTH_PASSWORD=$(aws ssm get-parameter --name /serverless-blog/dev/basic-auth/password --with-decryption --query Parameter.Value --output text)
-    bun run cleanup:test-data -- --dry-run   # まず対象を確認
-    bun run cleanup:test-data                # 実際に削除
+    echo "$BASE_URL"                                             # 解決後の URL を確認
     ```
+  - 例: まず削除せずに対象を確認する
+    ```bash
+    bun run cleanup:test-data -- --dry-run
+    ```
+    終了コード 0 で、表示された記事・カテゴリがすべて自分が検証のために作ったものだと
+    確かめるまで、次のブロックを実行しない。他の人が検証中のデータが含まれていたら実行しない
+  - 例: 確認後に、別のコマンドとして削除を実行する
+    ```bash
+    bun run cleanup:test-data
+    ```
+    live は実行時に一覧を取り直すので、dry-run の後に増えたデータも対象になりうる
+    (dry-run の結果で対象を固定するものではない)。実行後は dry-run をもう一度流すか、
+    admin 画面の一覧など別の経路で残りがないことを確かめる
 
 ### MSW環境
 
@@ -286,30 +331,43 @@ post-deploy-e2e-dev
 
 #### 実環境に接続しないローカル再現
 
-DEV の CloudFront ゲート (Basic または `__Host-dev-access` Cookie) を模したローカル Bun
-サーバーと架空の値で、teardown / CLI の認証経路を確かめられる。実環境・実認証情報は不要。
+DEV の CloudFront ゲート (Basic または `__Host-dev-access` Cookie) を模したローカル HTTP
+サーバーと架空の値で、teardown / CLI の認証経路・失敗時の動作・出力の安全性を確かめられる。
+実環境・実認証情報は不要 (CLI と Chromium はループバックの模擬サーバーにだけ接続する)。
 
 ```bash
 bun test tests/config/e2e-admin-auth.test.ts \
   tests/config/e2e-global-teardown.test.ts \
   tests/config/e2e-cleanup.test.ts \
   tests/config/e2e-aws-cleanup.test.ts \
-  tests/config/cleanup-test-data-runner.test.ts
+  tests/config/cleanup-test-data-runner.test.ts \
+  tests/config/e2e-report-safety.test.ts
 ```
 
-- `e2e-admin-auth.test.ts`: 実 Playwright APIRequestContext で、Bearer だけなら 401、
-  Cookie 付きなら成功、別オリジンへのリダイレクト・送信で Bearer/Cookie が渡らないこと
-- `e2e-global-teardown.test.ts`: 成功時に削除しないこと、401・ログイン失敗で throw すること、
-  認証情報なしで skip すること
-- `e2e-aws-cleanup.test.ts` / `cleanup-test-data-runner.test.ts`: 一覧取得失敗時に DELETE を
-  発行しないこと、部分失敗が呼び出し側に返ること
+- `e2e-admin-auth.test.ts`: 実 Playwright で、Bearer だけなら 401、Cookie 付きなら成功。
+  別ホスト・同じホストの別ポート・API パス外への送信を送信前に拒否、リダイレクトを追わない、
+  読み取り専用で DELETE を送らない、通信切断の例外に Bearer/Cookie が残らない。実 Chromium で
+  ログイン URL が別ポートへ転送されたら入力前に中止し、転送先へ何も送らない。
+  `utils/devAuth.ts` の転送確認・遷移遮断と、`AdminLoginPage` の入力前確認の配線
+- `e2e-global-teardown.test.ts`: 成功時に削除しない、401・通信切断・ログイン失敗で安全な例外を
+  投げる、`E2E_ADMIN_API_CHECK=required` で認証情報の欠落を失敗にする、公開側だけの実行では
+  admin API に触れない
+- `e2e-aws-cleanup.test.ts` / `cleanup-test-data-runner.test.ts`: ID 欠落・不正なパス成分・
+  ページ循環・上限到達・一覧の取得失敗で DELETE 0 件、DELETE は 204 だけを成功とし、200・拒否・
+  全失敗・結果不明 (再試行なし) を区別して返す
+- `e2e-cleanup.test.ts`: 実際の CLI を模擬 DEV に対して起動し、一覧中の切断で DELETE 0 件・
+  終了 1、DELETE の切断で「結果不明」と終了 1、200 HTML で終了 1、どの場合も出力に架空の
+  資格情報が残らない
+- `e2e-report-safety.test.ts`: 伏せ字処理、安全なレポーターの端末出力と summary.json、
+  実環境用設定 (レポーター・trace 無効・error-context.md を残さない・オリジン限定の Basic)、
+  deploy.yml の Admin ステップ
 
 ## トラブルシューティング
 
 ### テストが失敗する場合
 
-1. **スクリーンショットを確認**: `test-results/` に保存
-2. **トレースを確認**: `playwright-report/` のHTMLレポート
+1. **スクリーンショットを確認**: `test-results/` に保存 (ローカル・MSW 設定。実環境用設定は保存しない)
+2. **トレースを確認**: `playwright-report/` のHTMLレポート (同上。実環境は `playwright-report-aws/summary.json`)
 3. **デバッグモード**: `bun run test:e2e:debug`
 
 ### 実環境テストの認証エラー

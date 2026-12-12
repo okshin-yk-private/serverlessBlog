@@ -115,4 +115,65 @@ describe('runCleanup', () => {
       expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
     });
   }
+
+  test('reports the number of targets in both modes', async () => {
+    for (const dryRun of [true, false]) {
+      const { http } = fakeHttp(routes());
+      const report = await runCleanup({
+        http,
+        apiBase: API,
+        idToken: 't',
+        dryRun,
+      });
+      expect(report.targets).toBe(3);
+      expect(report.unknown).toEqual([]);
+      expect(report.notAttempted).toEqual([]);
+    }
+  });
+
+  test('live run reports a 200 DELETE as a failure and an empty target list as zero targets', async () => {
+    const { http } = fakeHttp(
+      routes({ [`DELETE ${API}/admin/posts/d1`]: { status: 200 } })
+    );
+    const report = await runCleanup({
+      http,
+      apiBase: API,
+      idToken: 't',
+      dryRun: false,
+    });
+    expect(report.failures).toEqual(['post d1: 200']);
+    expect(report.posts).toEqual(['[E2E-TEST] published']);
+
+    const empty = fakeHttp(
+      routes({
+        [list('draft')]: { status: 200, body: { items: [] } },
+        [list('published')]: { status: 200, body: { items: [] } },
+        [`GET ${API}/categories`]: { status: 200, body: [] },
+      })
+    );
+    const none = await runCleanup({
+      http: empty.http,
+      apiBase: API,
+      idToken: 't',
+      dryRun: false,
+    });
+    expect(none.targets).toBe(0);
+  });
+
+  for (const dryRun of [true, false]) {
+    test(`${dryRun ? 'dry-run' : 'live run'} rejects invalid list data and issues no DELETE`, async () => {
+      const { http, calls } = fakeHttp(
+        routes({
+          [list('draft')]: {
+            status: 200,
+            body: { items: [{ title: '[E2E-TEST] no id' }] },
+          },
+        })
+      );
+      await expect(
+        runCleanup({ http, apiBase: API, idToken: 't', dryRun })
+      ).rejects.toThrow('missing or invalid id');
+      expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    });
+  }
 });

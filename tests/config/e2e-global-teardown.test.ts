@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
+  adminApiCheckRequired,
+  adminProjectSelected,
   verifyAwsAdminApi,
   type AwsTeardownDeps,
 } from '../e2e/global-teardown';
@@ -9,14 +11,15 @@ import type {
   ObtainIdTokenOptions,
 } from '../e2e/utils/adminAuth';
 import type { CleanupHttpClient } from '../e2e/utils/awsCleanup';
+import { SafeE2EError } from '../e2e/utils/safeErrors';
 
 /**
  * global-teardown の AWS 分岐 (verifyAwsAdminApi)。
  *
  * デプロイ後スモークは閲覧・認証だけでデータを作らないので、ここは削除せず
- * 「認証済みの admin 一覧が取れること」を検査し、失敗は throw で呼び出し側
- * (Playwright の終了コード → deploy.yml) に伝える。修正前は 401 を warn で
- * 握りつぶしていた (Deploy 48976949701)。値はすべて架空。
+ * 「認証済みの admin 一覧が取れること」を読み取り専用クライアントで検査し、失敗は
+ * SafeE2EError で呼び出し側 (Playwright の終了コード → deploy.yml) に伝える。
+ * 修正前は 401 を warn で握りつぶしていた (Deploy 48976949701)。値はすべて架空。
  */
 
 const ADMIN = 'https://dev.example.test/admin/';
@@ -42,6 +45,12 @@ const CREDS = {
   DEV_BASIC_AUTH_USERNAME: 'fake-user',
   DEV_BASIC_AUTH_PASSWORD: 'fake-pass',
 };
+const SECRETS = [
+  'fake-id-token',
+  'fake-session-value',
+  'fake-password',
+  'fake-pass',
+];
 
 const savedApiBase = process.env.VITE_API_BASE_URL;
 afterEach(() => {
@@ -51,8 +60,10 @@ afterEach(() => {
 
 function harness(opts: {
   env?: NodeJS.ProcessEnv;
+  adminProjectSelected?: boolean;
   session?: AdminSession | null;
   listStatus?: number;
+  getThrows?: unknown;
 }) {
   const calls: string[] = [];
   const logs: string[] = [];
@@ -65,11 +76,17 @@ function harness(opts: {
   const http: CleanupHttpClient = {
     get: async (url) => {
       calls.push(`GET ${url}`);
+      if (opts.getThrows) throw opts.getThrows;
       return {
         ok: () => status >= 200 && status < 300,
         status: () => status,
         json: async () => ({
-          items: [{ id: 'x', title: '[E2E-TEST] left over' }],
+          items: [
+            {
+              id: url.includes('draft') ? 'x-draft' : 'x-published',
+              title: '[E2E-TEST] left over',
+            },
+          ],
         }),
       };
     },
@@ -80,6 +97,7 @@ function harness(opts: {
   };
   const deps: AwsTeardownDeps = {
     env: opts.env ?? CREDS,
+    adminProjectSelected: opts.adminProjectSelected ?? true,
     adminBaseURL: ADMIN,
     obtainSession: async (_url, _email, _password, options) => {
       calls.push('login');
@@ -101,8 +119,22 @@ function harness(opts: {
   return { deps, calls, logs, state };
 }
 
+async function caught(p: Promise<unknown>): Promise<SafeE2EError> {
+  const error = await p.then(
+    () => null,
+    (e: unknown) => e
+  );
+  expect(error).toBeInstanceOf(SafeE2EError);
+  for (const s of SECRETS) {
+    expect(
+      `${(error as Error).message}\n${(error as Error).stack}`
+    ).not.toContain(s);
+  }
+  return error as SafeE2EError;
+}
+
 describe('verifyAwsAdminApi', () => {
-  test('lists drafts and published posts with the session and deletes nothing', async () => {
+  test('lists drafts and published posts with a read-only client and deletes nothing', async () => {
     const { deps, calls, logs, state } = harness({});
 
     await verifyAwsAdminApi(deps);
@@ -115,41 +147,64 @@ describe('verifyAwsAdminApi', () => {
     expect(state.loginOptions).toEqual({
       basicAuth: { username: 'fake-user', password: 'fake-pass' },
     });
-    expect(state.clientArgs).toEqual([ADMIN, API, SESSION]);
+    expect(state.clientArgs).toEqual([
+      ADMIN,
+      API,
+      SESSION,
+      undefined,
+      { readOnly: true },
+    ]);
     expect(state.disposed).toBe(true);
     expect(logs.join('\n')).toContain(
       'Authenticated admin post list succeeded'
     );
     expect(logs.join('\n')).toContain('does not delete data');
-    // 秘密値をログに出さない
-    for (const secret of [
-      'fake-id-token',
-      'fake-session-value',
-      'fake-password',
-      'fake-pass',
-    ]) {
-      expect(logs.join('\n')).not.toContain(secret);
-    }
+    for (const s of SECRETS) expect(logs.join('\n')).not.toContain(s);
   });
 
-  test('throws on a 401 list (not a warning), still disposes, and deletes nothing', async () => {
+  test('throws a SafeE2EError on a 401 list, still disposes, and deletes nothing', async () => {
     const { deps, calls, state } = harness({ listStatus: 401 });
 
-    await expect(verifyAwsAdminApi(deps)).rejects.toThrow('returned 401');
+    const error = await caught(verifyAwsAdminApi(deps));
+    expect(error.message).toContain('returned 401');
     expect(state.disposed).toBe(true);
     expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false);
+  });
+
+  test('a dropped connection fails the run without exposing credentials', async () => {
+    const { deps, state } = harness({
+      getThrows: new SafeE2EError(
+        'network',
+        'GET /api/admin/posts: request failed or the connection was closed (result unknown)'
+      ),
+    });
+
+    const error = await caught(verifyAwsAdminApi(deps));
+    expect(error.kind).toBe('network');
+    expect(state.disposed).toBe(true);
+  });
+
+  test('replaces an unexpected error (e.g. one carrying request headers) with a suppressed message', async () => {
+    const { deps } = harness({
+      getThrows: new Error(
+        'apiRequestContext.get: socket hang up\n  - authorization: Bearer fake-id-token\n  - cookie: __Host-dev-access=fake-session-value'
+      ),
+    });
+
+    const error = await caught(verifyAwsAdminApi(deps));
+    expect(error.message).toContain('details suppressed');
+    expect(error.cause).toBeUndefined();
   });
 
   test('throws when login yields no session', async () => {
     const { deps, calls } = harness({ session: null });
 
-    await expect(verifyAwsAdminApi(deps)).rejects.toThrow(
-      'Could not authenticate'
-    );
+    const error = await caught(verifyAwsAdminApi(deps));
+    expect(error.message).toContain('Could not authenticate');
     expect(calls).toEqual(['login']);
   });
 
-  test('skips without admin credentials (public-only run) and makes no request', async () => {
+  test('skips without admin credentials when not required (public-only run) and makes no request', async () => {
     const { deps, calls, logs } = harness({
       env: { DEV_BASIC_AUTH_USERNAME: 'u', DEV_BASIC_AUTH_PASSWORD: 'p' },
     });
@@ -160,13 +215,61 @@ describe('verifyAwsAdminApi', () => {
     expect(logs.join('\n')).toContain('Skipping');
   });
 
+  test('fails when E2E_ADMIN_API_CHECK=required and any admin credential is missing', async () => {
+    for (const env of [
+      { E2E_ADMIN_API_CHECK: 'required' },
+      {
+        E2E_ADMIN_API_CHECK: 'required',
+        TEST_ADMIN_EMAIL: 'a@example.invalid',
+      },
+      { E2E_ADMIN_API_CHECK: 'required', TEST_ADMIN_PASSWORD: 'fake-password' },
+    ]) {
+      const { deps, calls } = harness({ env, adminProjectSelected: false });
+      const error = await caught(verifyAwsAdminApi(deps));
+      expect(error.message).toContain('did not run');
+      expect(calls).toEqual([]);
+    }
+  });
+
+  test('does not touch the admin API when admin-chromium is not selected, even with credentials', async () => {
+    const { deps, calls, logs } = harness({ adminProjectSelected: false });
+
+    await verifyAwsAdminApi(deps);
+
+    expect(calls).toEqual([]);
+    expect(logs.join('\n')).toContain('admin-chromium is not selected');
+  });
+
   test('refuses a cross-origin API base before logging in', async () => {
     process.env.VITE_API_BASE_URL = 'https://api.example.test/api';
     const { deps, calls } = harness({});
 
-    await expect(verifyAwsAdminApi(deps)).rejects.toThrow(
-      'Refusing to send admin credentials'
-    );
+    const error = await caught(verifyAwsAdminApi(deps));
+    expect(error.message).toContain('Refusing to send admin credentials');
     expect(calls).toEqual([]);
+  });
+});
+
+describe('selection helpers', () => {
+  test('adminProjectSelected reads --project from the runner arguments', () => {
+    expect(adminProjectSelected(['test'])).toBe(true);
+    expect(
+      adminProjectSelected(['test', '--project=admin-chromium', '--workers=1'])
+    ).toBe(true);
+    expect(adminProjectSelected(['test', '--project', 'admin-chromium'])).toBe(
+      true
+    );
+    expect(
+      adminProjectSelected(['test', '--project=chromium', '--project=chromium'])
+    ).toBe(false);
+    expect(adminProjectSelected(['test', '--project', 'chromium'])).toBe(false);
+  });
+
+  test('adminApiCheckRequired only accepts the exact value "required"', () => {
+    expect(adminApiCheckRequired({ E2E_ADMIN_API_CHECK: 'required' })).toBe(
+      true
+    );
+    expect(adminApiCheckRequired({ E2E_ADMIN_API_CHECK: 'true' })).toBe(false);
+    expect(adminApiCheckRequired({})).toBe(false);
   });
 });

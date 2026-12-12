@@ -2,24 +2,38 @@
  * admin SPA への実ログイン (Amplify SRP → Cognito) で ID トークンと
  * DEV ゲート Cookie を取得し、admin API クライアントを組み立てる。
  *
- * `global-teardown.ts` (自動掃除) と `cleanup-test-data.ts` (手動 CLI) の両方が
- * 同じ経路を使う。実環境に REST ログインは存在しない (#678 で auth Lambda ごと
- * 撤去、App Client は USER_PASSWORD_AUTH を許可しない) ため、実 UI でログインし
- * SPA が sessionStorage に置いた ID トークンを読む以外の手段はない。
+ * `global-teardown.ts` (読み取りのみの検査) と `cleanup-test-data.ts` (明示的な
+ * 掃除 CLI) の両方が同じ経路を使う。実環境に REST ログインは存在しない (#678 で
+ * auth Lambda ごと撤去、App Client は USER_PASSWORD_AUTH を許可しない) ため、
+ * 実 UI でログインし SPA が sessionStorage に置いた ID トークンを読む以外の手段はない。
  *
  * DEV の CloudFront は /api/* でも Basic か `__Host-dev-access` Cookie を要求する
  * (Deploy 48976949701 の teardown 401 の原因)。Basic と Bearer は同じ Authorization
  * ヘッダーを使うため、API 呼び出しにはログイン時に発行された Cookie を載せる。
+ *
+ * 認証情報の扱い:
+ * - 入力・トークン・Cookie は admin オリジン (scheme + host + port) にだけ渡す。
+ *   ログイン画面がそれ以外へ遷移したら入力前・トークン取得前に中止する。
+ * - API の各リクエストは送信前に admin オリジンと API パスを確認する。
+ * - 例外は SafeE2EError (段階・パス・HTTP 状態のみ) に置き換え、Playwright の
+ *   元の例外 (送信ヘッダーを含む呼び出しログ) は外に出さない。
  */
 
 import {
   chromium,
   request,
   type APIRequestContext,
+  type BrowserContext,
   type FullConfig,
 } from '@playwright/test';
 import { AdminLoginPage } from '../pages/AdminLoginPage';
-import type { CleanupHttpClient } from './awsCleanup';
+import type { CleanupHttpClient, CleanupHttpResponse } from './awsCleanup';
+import {
+  blockForeignNavigation,
+  isWithinAdmin,
+  loginRedirectsStayOnAdmin,
+} from './devAuth';
+import { SafeE2EError, safePath } from './safeErrors';
 
 /** admin SPA が ID トークンを置く sessionStorage キー (frontend/admin/src/utils/auth.ts) */
 export const ADMIN_SESSION_TOKEN_KEY = 'auth_session_token';
@@ -31,6 +45,8 @@ export const ADMIN_SESSION_TOKEN_KEY = 'auth_session_token';
  * Bearer を送る /api/* リクエストはこの Cookie で DEV ゲートを通る必要がある。
  */
 export const DEV_SESSION_COOKIE_NAME = '__Host-dev-access';
+
+export { isWithinAdmin };
 
 export interface ObtainIdTokenOptions {
   /** DEV の CloudFront Basic 認証 (未設定なら付与しない) */
@@ -78,8 +94,8 @@ export function selectDevSessionCookies(
 
 /**
  * admin SPA に実ログインし、ID トークンと DEV ゲート Cookie を取得する。
- * 取得できなければ理由を warn ログに出して null を返す
- * (credential・トークン・Cookie 値は返り値以外でログに出さない)。
+ * 取得できなければ理由 (段階だけ) を warn ログに出して null を返す
+ * (credential・トークン・Cookie 値・URL のクエリはログに出さない)。
  * TOTP が必須のユーザー (prd の MFA ON 等) はここでダッシュボードに到達しない。
  */
 export async function obtainAdminSession(
@@ -88,12 +104,21 @@ export async function obtainAdminSession(
   password: string,
   options: ObtainIdTokenOptions = {}
 ): Promise<AdminSession | null> {
-  const browser = await chromium.launch();
+  const fail = (reason: string): null => {
+    console.warn(`⚠️  Admin login failed: ${reason}`);
+    return null;
+  };
+  let browser;
+  try {
+    browser = await chromium.launch();
+  } catch {
+    return fail('could not launch the browser');
+  }
   try {
     const context = await browser.newContext({
       baseURL: adminBaseURL,
-      // extraHTTPHeaders と違いオリジンを限定でき、Cognito へのリクエストに
-      // Basic 認証情報を載せない。
+      // extraHTTPHeaders と違いオリジンを限定でき、Cognito や他オリジンへの
+      // リクエストに Basic 認証情報を載せない。
       httpCredentials: options.basicAuth
         ? {
             username: options.basicAuth.username,
@@ -102,31 +127,54 @@ export async function obtainAdminSession(
           }
         : undefined,
     });
+    const navigation = await blockForeignNavigation(context, adminBaseURL);
     const page = await context.newPage();
     const loginPage = new AdminLoginPage(page);
-    await loginPage.navigate();
+    const onAdmin = () =>
+      !navigation.blocked() && isWithinAdmin(page.url(), adminBaseURL);
+
+    // AdminLoginPage.navigate() は baseURL からの相対 'login' を開く (BasePage.goto)
+    const loginURL = new URL('login', adminBaseURL).href;
+    if (!(await loginRedirectsStayOnAdmin(context, loginURL, adminBaseURL))) {
+      return fail('the login page redirects outside the admin origin');
+    }
+    try {
+      await loginPage.navigate();
+    } catch {
+      return fail(
+        navigation.blocked()
+          ? 'the login page redirected to another origin'
+          : 'could not open the login page'
+      );
+    }
+    // 入力前: ログイン画面が admin オリジン上にあること
+    if (!onAdmin()) {
+      return fail('the login page is not on the admin origin');
+    }
     try {
       await loginPage.login(email, password);
     } catch {
       // clickLogin はダッシュボード到達・エラー表示のどちらも起きないと reject する
     }
+    // トークン取得前: 遷移が admin オリジン内に留まり、ダッシュボードにいること
+    if (!onAdmin()) {
+      return fail('the login flow left the admin origin');
+    }
     if (!new URL(page.url()).pathname.endsWith('/dashboard')) {
-      console.warn(
-        `⚠️  Admin login did not reach the dashboard (at ${new URL(page.url()).pathname}).` +
-          ' Wrong credentials or an MFA (TOTP) challenge is likely.'
+      return fail(
+        'did not reach the dashboard (wrong credentials or an MFA/TOTP challenge is likely)'
       );
-      return null;
     }
-    const idToken = await page.evaluate(
-      (key) => sessionStorage.getItem(key),
-      ADMIN_SESSION_TOKEN_KEY
-    );
-    if (!idToken) {
-      console.warn(
-        '⚠️  Admin login reached the dashboard without an ID token.'
+    let idToken: string | null;
+    try {
+      idToken = await page.evaluate(
+        (key) => sessionStorage.getItem(key),
+        ADMIN_SESSION_TOKEN_KEY
       );
-      return null;
+    } catch {
+      return fail('could not read the ID token');
     }
+    if (!idToken) return fail('reached the dashboard without an ID token');
     const cookies = selectDevSessionCookies(
       await context.cookies(new URL(adminBaseURL).origin),
       adminBaseURL
@@ -134,14 +182,15 @@ export async function obtainAdminSession(
     if (options.basicAuth && cookies.length === 0) {
       // Basic 認証付きの環境 (DEV) では、Cookie 無しの API 呼び出しは CloudFront で
       // 401 になる。ここで止めて「認証済み一覧が 0 件」と誤認させない。
-      console.warn(
-        `⚠️  The DEV session cookie (${DEV_SESSION_COOKIE_NAME}) was not issued for the admin origin.`
+      return fail(
+        `the DEV session cookie (${DEV_SESSION_COOKIE_NAME}) was not issued for the admin origin`
       );
-      return null;
     }
     return { idToken, cookies };
+  } catch {
+    return fail('unexpected error during login (details suppressed)');
   } finally {
-    await browser.close();
+    await browser.close().catch(() => {});
   }
 }
 
@@ -156,7 +205,8 @@ export function assertApiSharesAdminOrigin(
   const adminOrigin = new URL(adminBaseURL).origin;
   const apiOrigin = new URL(apiBase).origin;
   if (apiOrigin !== adminOrigin) {
-    throw new Error(
+    throw new SafeE2EError(
+      'config',
       `Refusing to send admin credentials to ${apiOrigin}: the API base must share the admin origin (${adminOrigin}).`
     );
   }
@@ -168,16 +218,53 @@ export interface AdminApiClient {
   dispose(): Promise<void>;
 }
 
+export interface AdminApiClientOptions {
+  /** true なら DELETE を送信せずに拒否する (デプロイ後スモーク用) */
+  readOnly?: boolean;
+}
+
+/** Playwright の応答から、必要な情報だけを持つ応答を作る (本文はここで読む) */
+async function toSafeResponse(
+  resp: Awaited<ReturnType<APIRequestContext['get']>>,
+  method: string,
+  url: string
+): Promise<CleanupHttpResponse> {
+  const status = resp.status();
+  let text: string;
+  try {
+    text = await resp.text();
+  } catch {
+    throw new SafeE2EError(
+      'network',
+      `${method} ${safePath(url)}: response body could not be read`
+    );
+  }
+  return {
+    ok: () => status >= 200 && status < 300,
+    status: () => status,
+    json: async () => {
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        throw new SafeE2EError(
+          'invalid-response',
+          `${method} ${safePath(url)} returned a body that is not JSON (status ${status})`
+        );
+      }
+    },
+  };
+}
+
 /**
  * Bearer と DEV ゲート Cookie を admin オリジンにだけ送る API クライアントを作る。
  *
- * - apiBase が admin と別オリジンなら作らない (Bearer を別オリジンに渡さない)。
- * - Cookie は storageState をオブジェクトで渡し、ファイルに書かない。Cookie jar が
- *   ホスト一致でだけ付与する。
- * - リダイレクトは追わない (maxRedirects: 0)。3xx は失敗として呼び出し側に返り、
- *   Bearer/Cookie がリダイレクト先へ転送されることはない。
+ * - apiBase が admin と別オリジンなら作らない。生成後も各リクエストの URL が
+ *   apiBase 配下 (同一オリジン・同一ポート) でなければ送信前に拒否する。
+ * - Cookie は storageState をオブジェクトで渡し、ファイルに書かない。
+ * - リダイレクトは追わない (maxRedirects: 0)。3xx は失敗として呼び出し側に返る。
  * - context 全体の extraHTTPHeaders / httpCredentials は使わない。Basic の
  *   Authorization が Bearer を上書きするのを避けるため。
+ * - 通信例外は SafeE2EError('network') に置き換え、元の例外を捨てる。
  */
 export async function createAdminApiClient(
   adminBaseURL: string,
@@ -185,20 +272,77 @@ export async function createAdminApiClient(
   session: AdminSession,
   newContext: (
     options: Parameters<typeof request.newContext>[0]
-  ) => Promise<APIRequestContext> = (options) => request.newContext(options)
+  ) => Promise<APIRequestContext> = (options) => request.newContext(options),
+  options: AdminApiClientOptions = {}
 ): Promise<AdminApiClient> {
   assertApiSharesAdminOrigin(adminBaseURL, apiBase);
-  const context = await newContext({
-    storageState: { cookies: session.cookies, origins: [] },
-    maxRedirects: 0,
-  });
-  const http: CleanupHttpClient = {
-    get: (url, options) =>
-      context.get(url, { headers: options?.headers, maxRedirects: 0 }),
-    delete: (url, options) =>
-      context.delete(url, { headers: options?.headers, maxRedirects: 0 }),
+  const base = new URL(apiBase);
+  const basePath = base.pathname.replace(/\/+$/, '');
+  let context: APIRequestContext;
+  try {
+    context = await newContext({
+      storageState: { cookies: session.cookies, origins: [] },
+      maxRedirects: 0,
+    });
+  } catch {
+    throw new SafeE2EError(
+      'config',
+      'could not create the admin API request context'
+    );
+  }
+
+  const send = async (
+    method: 'GET' | 'DELETE',
+    url: string,
+    headers: Record<string, string> | undefined
+  ): Promise<CleanupHttpResponse> => {
+    let target: URL;
+    try {
+      target = new URL(url);
+    } catch {
+      throw new SafeE2EError('refused', `${method}: invalid URL, not sent`);
+    }
+    if (
+      target.origin !== base.origin ||
+      !(
+        target.pathname === basePath ||
+        target.pathname.startsWith(`${basePath}/`)
+      )
+    ) {
+      throw new SafeE2EError(
+        'refused',
+        `${method} to ${target.origin}${target.pathname} refused: outside the admin API base, not sent`
+      );
+    }
+    if (method === 'DELETE' && options.readOnly) {
+      throw new SafeE2EError(
+        'refused',
+        `DELETE ${target.pathname} refused: this client is read-only, not sent`
+      );
+    }
+    let resp;
+    try {
+      resp =
+        method === 'GET'
+          ? await context.get(target.href, { headers, maxRedirects: 0 })
+          : await context.delete(target.href, { headers, maxRedirects: 0 });
+    } catch {
+      throw new SafeE2EError(
+        'network',
+        `${method} ${target.pathname}: request failed or the connection was closed (result unknown)`
+      );
+    }
+    return toSafeResponse(resp, method, target.href);
   };
-  return { http, dispose: () => context.dispose() };
+
+  const http: CleanupHttpClient = {
+    get: (url, o) => send('GET', url, o?.headers),
+    delete: (url, o) => send('DELETE', url, o?.headers),
+  };
+  return {
+    http,
+    dispose: () => context.dispose().catch(() => {}),
+  };
 }
 
 /** DEV の CloudFront Basic 認証を環境変数から組み立てる。両方揃っていなければ undefined。 */

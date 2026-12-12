@@ -1,5 +1,25 @@
-import { Page } from '@playwright/test';
+import { test, type Page } from '@playwright/test';
+import {
+  blockForeignNavigation,
+  isWithinAdmin,
+  loginRedirectsStayOnAdmin,
+} from '../utils/devAuth';
 import { BasePage } from './BasePage';
+
+/**
+ * 実環境 (VITE_ENABLE_MSW_MOCK=false) の spec 実行中なら、project の admin baseURL
+ * (末尾スラッシュ付き) を返す。MSW のローカル実行や test 外 (global-teardown は
+ * utils/adminAuth.ts で同じ確認を自前で行う) では undefined を返し、確認しない。
+ */
+function realAdminBaseURL(): string | undefined {
+  if (process.env.VITE_ENABLE_MSW_MOCK !== 'false') return undefined;
+  try {
+    const base = test.info().project.use.baseURL;
+    return base ? base.replace(/\/*$/, '/') : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * 管理画面ログインページオブジェクト
@@ -25,18 +45,54 @@ export class AdminLoginPage extends BasePage {
   }
 
   /**
+   * 実環境では、資格情報を入力・送信する前に、ページが admin オリジン
+   * (scheme + host + port) の admin パス配下にあることを確認する。外れていれば
+   * 入力せずに失敗させる (メッセージに URL は含めない)。
+   */
+  private assertOnAdmin(stage: string): void {
+    const base = realAdminBaseURL();
+    if (base && !isWithinAdmin(this.page.url(), base)) {
+      throw new Error(
+        `admin login stopped before ${stage}: the page is outside the admin origin`
+      );
+    }
+  }
+
+  /**
    * ログインページに移動
+   *
+   * 実環境では、開く前にログイン URL のリダイレクトを自動追従なしで確認し
+   * (ブラウザはホスト限定の DEV ゲート Cookie を同一ホストの別ポートにも送るため)、
+   * admin オリジン外へのトップレベル遷移を送信前に中止する。
    */
   async navigate(): Promise<void> {
+    const base = realAdminBaseURL();
+    if (base) {
+      const context = this.page.context();
+      if (
+        !(await loginRedirectsStayOnAdmin(
+          context,
+          new URL('login', base).href,
+          base
+        ))
+      ) {
+        throw new Error(
+          'admin login stopped before navigation: the login page redirects outside the admin origin'
+        );
+      }
+      await blockForeignNavigation(context, base);
+    }
     // BaseURLからの相対パスでログインページに移動
     await this.goto('/login');
     await this.waitForPageLoad();
+    this.assertOnAdmin('filling the form');
   }
 
   /**
    * メールアドレスを入力
    */
   async enterEmail(email: string): Promise<void> {
+    this.assertOnAdmin('entering the email');
     await this.fill(this.selectors.emailInput, email);
   }
 
@@ -48,6 +104,7 @@ export class AdminLoginPage extends BasePage {
       name: 'パスワードでログインする',
     });
     if (await passwordMode.isVisible()) await passwordMode.click();
+    this.assertOnAdmin('entering the password');
     await this.fill(this.selectors.passwordInput, password);
   }
 
@@ -64,6 +121,7 @@ export class AdminLoginPage extends BasePage {
    * (admin-crud.spec.ts のローカル失敗の真因)。
    */
   async clickLogin(): Promise<void> {
+    this.assertOnAdmin('submitting the form');
     await this.click(this.selectors.loginButton);
 
     // ネットワークレスポンスではなく UI の結果 (成功 = /dashboard への遷移完了、

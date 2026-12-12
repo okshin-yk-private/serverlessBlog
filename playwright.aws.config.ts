@@ -1,5 +1,29 @@
 import { defineConfig, devices } from '@playwright/test';
 
+// 失敗したテストごとに Playwright が書く error-context.md のページスナップショット
+// (入力欄の値 = 管理者のメール・パスワードを含む) を作らせない。設定はワーカーでも
+// 読み込まれるので、ここで設定すれば全プロセスに効く。
+process.env.PLAYWRIGHT_NO_COPY_PROMPT = '1';
+
+const publicBaseURL = process.env.BASE_URL || 'http://localhost:5173';
+// 相対パス解決で /admin プレフィックスが保持されるよう、末尾スラッシュを必ず付ける
+// (BasePage.goto と対になる仕様)。
+const adminBaseURL = (
+  process.env.ADMIN_BASE_URL || `${publicBaseURL}/admin`
+).replace(/\/*$/, '/');
+
+/**
+ * DEV の CloudFront Basic 認証。extraHTTPHeaders は全リクエスト (Cognito 等の
+ * 別オリジンやリダイレクト先を含む) に Authorization を付けるので使わない。
+ * httpCredentials は指定オリジンの 401 チャレンジにだけ応答する。
+ */
+function basicCredentials(baseURL: string) {
+  const username = process.env.DEV_BASIC_AUTH_USERNAME;
+  const password = process.env.DEV_BASIC_AUTH_PASSWORD;
+  if (!username || !password) return undefined;
+  return { username, password, origin: new URL(baseURL).origin };
+}
+
 /**
  * Playwright Configuration for AWS Environment E2E Tests
  *
@@ -9,6 +33,14 @@ import { defineConfig, devices } from '@playwright/test';
  * 使用方法:
  * - ローカル: BASE_URL=https://your-dev-site.com bun run test:e2e:aws
  * - GitHub Actions: 自動的に環境変数が設定されます
+ *
+ * 資格情報の扱い:
+ * - Basic 認証は対象オリジンに限定した httpCredentials で渡す。
+ * - 標準の html / json / junit レポーター、trace・video・screenshot は、入力値
+ *   (管理者のメール・パスワード)・設定・送信ヘッダーを保存するため使わない。
+ *   合否と伏せたエラーだけを utils/safeReporter.ts が端末と
+ *   playwright-report-aws/summary.json に出す。失敗時に Playwright が書く
+ *   error-context.md はページスナップショットを止め、出力先ごと実行後に削除する。
  *
  * テストデータ:
  * - ここで流す spec (閲覧と admin-auth) はデータを作らない
@@ -40,41 +72,37 @@ export default defineConfig({
   workers: process.env.CI ? 1 : undefined,
 
   // レポーター設定
+  // 実環境では資格情報を使うため、内容を保存する標準レポーターを使わない (上記参照)
   reporter: [
-    ['html', { outputFolder: 'playwright-report-aws' }],
-    ['json', { outputFile: 'test-results/results-aws.json' }],
-    ['junit', { outputFile: 'test-results/junit-aws.xml' }],
-    ['list'],
+    [
+      './tests/e2e/utils/safeReporter.ts',
+      // purgeOutputDir: 実行後に下記 outputDir (エラー文脈などの一時出力) を削除する
+      {
+        outputFile: 'playwright-report-aws/summary.json',
+        purgeOutputDir: true,
+      },
+    ],
   ],
+
+  // Playwright の一時出力 (error-context.md 等)。safeReporter が実行後に削除する
+  outputDir: 'test-results/aws',
 
   // テスト失敗時の動作
   use: {
     // ベースURL（環境変数から取得）
-    baseURL: process.env.BASE_URL || 'http://localhost:5173',
+    baseURL: publicBaseURL,
 
-    // トレース設定（失敗時のみ）
-    trace: 'retain-on-failure',
-
-    // スクリーンショット（失敗時のみ）
-    screenshot: 'only-on-failure',
-
-    // ビデオ録画（失敗時のみ）
-    video: 'retain-on-failure',
+    // trace は送信ヘッダー・入力値、video / screenshot は入力中の画面を保存するため無効
+    trace: 'off',
+    screenshot: 'off',
+    video: 'off',
 
     // ネットワーク遅延考慮
     navigationTimeout: 30 * 1000,
     actionTimeout: 15 * 1000,
 
-    // DEV環境Basic認証（playwright.config.ts:67-74を参考）
-    // GitHub Actions環境変数から認証情報を取得してBase64エンコード
-    extraHTTPHeaders:
-      process.env.DEV_BASIC_AUTH_USERNAME && process.env.DEV_BASIC_AUTH_PASSWORD
-        ? {
-            Authorization: `Basic ${Buffer.from(
-              `${process.env.DEV_BASIC_AUTH_USERNAME}:${process.env.DEV_BASIC_AUTH_PASSWORD}`
-            ).toString('base64')}`,
-          }
-        : undefined,
+    // DEV環境Basic認証 (公開側のオリジンに限定)
+    httpCredentials: basicCredentials(publicBaseURL),
   },
 
   // プロジェクト設定（Public / Admin を分離 - AWS環境のパス構造に対応）
@@ -110,13 +138,10 @@ export default defineConfig({
       use: {
         ...devices['Desktop Chrome'],
         // ADMIN_BASE_URL が設定されている場合はそれを使用、
-        // 未設定の場合は BASE_URL/admin にフォールバック。
-        // 相対パス解決で /admin プレフィックスが保持されるよう、
-        // 末尾スラッシュを必ず付ける (BasePage.goto と対になる仕様)。
-        baseURL: (
-          process.env.ADMIN_BASE_URL ||
-          `${process.env.BASE_URL || 'http://localhost:5173'}/admin`
-        ).replace(/\/*$/, '/'),
+        // 未設定の場合は BASE_URL/admin にフォールバック (末尾スラッシュ付き)。
+        baseURL: adminBaseURL,
+        // DEV環境Basic認証 (admin のオリジンに限定)
+        httpCredentials: basicCredentials(adminBaseURL),
         contextOptions: {
           storageState: process.env.STORAGE_STATE,
         },

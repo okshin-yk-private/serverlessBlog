@@ -17,6 +17,8 @@
  *
  * 認証情報が渡された実行で一覧取得・認証に失敗した場合は throw し、Playwright の
  * 終了コードで呼び出し側 (deploy.yml の E2E ステップ) に検知させる。
+ * `E2E_ADMIN_API_CHECK=required` では認証情報の欠落も失敗にする (検査未実施の誤成功を防ぐ)。
+ * 例外は SafeE2EError だけを投げ、Bearer・Cookie を含みうる元の例外は出さない。
  *
  * Requirements:
  * - R43: Playwright E2Eテスト
@@ -25,6 +27,7 @@
 
 import type { FullConfig } from '@playwright/test';
 import { E2E_TEST_PREFIX, verifyAdminPostList } from './utils/awsCleanup';
+import { SafeE2EError, toSafeMessage } from './utils/safeErrors';
 import {
   assertApiSharesAdminOrigin,
   basicAuthFromEnv,
@@ -36,6 +39,8 @@ import {
 
 export interface AwsTeardownDeps {
   env: NodeJS.ProcessEnv;
+  /** 今回の実行で admin-chromium プロジェクトが選ばれているか */
+  adminProjectSelected: boolean;
   adminBaseURL: string;
   obtainSession: typeof obtainAdminSession;
   createClient: typeof createAdminApiClient;
@@ -43,14 +48,66 @@ export interface AwsTeardownDeps {
 }
 
 /**
- * 認証済みの admin 一覧取得を検査する。認証情報が無い実行 (公開側だけの実行) は
- * 検査対象外として skip し、それ以外の失敗はすべて throw する。
+ * `E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップが設定) のときは
+ * 管理者の認証情報が無いことを失敗にする。未設定なら認証情報がある場合だけ検査し、
+ * 無ければ skip する (公開側だけの実行)。
+ */
+export function adminApiCheckRequired(env: NodeJS.ProcessEnv): boolean {
+  return env.E2E_ADMIN_API_CHECK === 'required';
+}
+
+/**
+ * `--project` の指定から admin-chromium が今回の実行に含まれるかを判定する。
+ * FullConfig.projects は --project で絞っても全プロジェクトを返すため、ランナーの
+ * 引数を見る。指定が無ければ全プロジェクトが対象。
+ */
+export function adminProjectSelected(argv: readonly string[]): boolean {
+  const selected: string[] = [];
+  argv.forEach((arg, i) => {
+    if (arg.startsWith('--project='))
+      selected.push(arg.slice('--project='.length));
+    else if (arg === '--project' && argv[i + 1]) selected.push(argv[i + 1]);
+  });
+  return selected.length === 0 || selected.includes('admin-chromium');
+}
+
+/**
+ * 認証済みの admin 一覧取得を読み取りのみで検査する。失敗はすべて
+ * SafeE2EError (段階・パス・HTTP 状態のみ) として throw し、元の例外
+ * (送信ヘッダーを含みうる) はランナーに渡さない。
  */
 export async function verifyAwsAdminApi(deps: AwsTeardownDeps): Promise<void> {
+  try {
+    await runAdminApiCheck(deps);
+  } catch (error) {
+    if (error instanceof SafeE2EError) throw error;
+    throw new SafeE2EError(
+      'config',
+      `admin API check failed: ${toSafeMessage(error)}`
+    );
+  }
+}
+
+async function runAdminApiCheck(deps: AwsTeardownDeps): Promise<void> {
   // 実 Cognito に admin@example.com 等の MSW 用デフォルトは存在しないので使わない
   const email = deps.env.TEST_ADMIN_EMAIL;
   const password = deps.env.TEST_ADMIN_PASSWORD;
+  const required = adminApiCheckRequired(deps.env);
+  if (!required && !deps.adminProjectSelected) {
+    // 公開側だけの実行 (--project=chromium)。手元で管理者の認証情報を export して
+    // いても admin API には触れない。
+    deps.log(
+      'ℹ️  admin-chromium is not selected. Skipping the admin API check.'
+    );
+    return;
+  }
   if (!email || !password) {
+    if (required) {
+      throw new SafeE2EError(
+        'config',
+        'E2E_ADMIN_API_CHECK=required but TEST_ADMIN_EMAIL/TEST_ADMIN_PASSWORD are not both set; the admin API check did not run.'
+      );
+    }
     deps.log(
       'ℹ️  TEST_ADMIN_EMAIL/TEST_ADMIN_PASSWORD not set. Skipping the authenticated admin API check.'
     );
@@ -63,12 +120,20 @@ export async function verifyAwsAdminApi(deps: AwsTeardownDeps): Promise<void> {
     basicAuth: basicAuthFromEnv(deps.env),
   });
   if (!session) {
-    throw new Error(
+    throw new SafeE2EError(
+      'auth',
       'Could not authenticate for the admin API check (see the warning above).'
     );
   }
 
-  const client = await deps.createClient(deps.adminBaseURL, apiBase, session);
+  // 読み取り専用: DELETE は送信前に拒否される
+  const client = await deps.createClient(
+    deps.adminBaseURL,
+    apiBase,
+    session,
+    undefined,
+    { readOnly: true }
+  );
   try {
     const { leftoverTestPosts } = await verifyAdminPostList(
       client.http,
@@ -94,6 +159,7 @@ async function globalTeardown(config: FullConfig) {
   if (process.env.VITE_ENABLE_MSW_MOCK === 'false') {
     await verifyAwsAdminApi({
       env: process.env,
+      adminProjectSelected: adminProjectSelected(process.argv),
       adminBaseURL: resolveAdminBaseURL(config),
       obtainSession: obtainAdminSession,
       createClient: createAdminApiClient,

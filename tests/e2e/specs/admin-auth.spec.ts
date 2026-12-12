@@ -34,9 +34,21 @@ test.describe('Admin Authentication - Minimal E2E', () => {
     // 実 AWS 環境 (MSW 無効) では実在する Cognito ユーザーが必要。
     // CI では auth モジュールが作るテストユーザーの認証情報が SSM 経由で
     // 渡る (deploy.yml)。手元での実環境実行など未設定の場合のみスキップする。
-    test.skip(
+    // deploy.yml の Admin ステップは E2E_ADMIN_API_CHECK=required を設定し、
+    // 認証情報の欠落を skip (= 検査未実施のまま成功) ではなく失敗にする。
+    const missingRealCredentials =
       process.env.VITE_ENABLE_MSW_MOCK === 'false' &&
-        !(process.env.TEST_ADMIN_EMAIL && process.env.TEST_ADMIN_PASSWORD),
+      !(process.env.TEST_ADMIN_EMAIL && process.env.TEST_ADMIN_PASSWORD);
+    if (
+      missingRealCredentials &&
+      process.env.E2E_ADMIN_API_CHECK === 'required'
+    ) {
+      throw new Error(
+        'E2E_ADMIN_API_CHECK=required but TEST_ADMIN_EMAIL/TEST_ADMIN_PASSWORD are not both set'
+      );
+    }
+    test.skip(
+      missingRealCredentials,
       '実環境では TEST_ADMIN_EMAIL/TEST_ADMIN_PASSWORD が必要'
     );
 

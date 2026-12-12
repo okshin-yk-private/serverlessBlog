@@ -43,7 +43,12 @@ import {
   assertCleanupTargetsDev,
   CleanupGuardError,
 } from './utils/cleanupGuard';
-import { runCleanup } from './utils/cleanupRunner';
+import { runCleanup, type RunCleanupReport } from './utils/cleanupRunner';
+import {
+  redactSecrets,
+  secretValuesFromEnv,
+  toSafeMessage,
+} from './utils/safeErrors';
 import { E2E_TEST_PREFIX } from './utils/awsCleanup';
 
 export interface CliArgs {
@@ -116,12 +121,13 @@ async function main(): Promise<void> {
   try {
     assertApiSharesAdminOrigin(adminBaseURL, apiBase);
   } catch (error) {
-    console.error(`❌ ${(error as Error).message}`);
+    say(`❌ ${toSafeMessage(error)}`, 'error');
     process.exitCode = 1;
     return;
   }
+  const target = new URL(adminBaseURL);
   console.log(
-    `🧹 cleanup:test-data (${args.dryRun ? 'dry-run' : 'live'}) — target: ${adminBaseURL}`
+    `🧹 cleanup:test-data (${args.dryRun ? 'dry-run' : 'live'}) — target: ${target.origin}${target.pathname}`
   );
   console.log(`   prefix: ${E2E_TEST_PREFIX}`);
 
@@ -131,14 +137,14 @@ async function main(): Promise<void> {
   if (!session) {
     console.error(
       '❌ Could not authenticate (see the warning above: wrong credentials, ' +
-        'an MFA/TOTP challenge or a missing DEV session cookie). Aborting.'
+        'an MFA/TOTP challenge, an unexpected origin or a missing DEV session cookie). Aborting.'
     );
     process.exitCode = 1;
     return;
   }
 
   // Bearer と DEV ゲート Cookie を admin オリジンにだけ送る (別オリジンの
-  // apiBase は拒否、リダイレクトは追わない)。一覧取得・認証に失敗したら削除前に throw する。
+  // apiBase は拒否、リダイレクトは追わない)。一覧取得・認証・検証に失敗したら削除前に throw する。
   const client = await createAdminApiClient(adminBaseURL, apiBase, session);
   try {
     const report = await runCleanup({
@@ -147,32 +153,68 @@ async function main(): Promise<void> {
       idToken: session.idToken,
       dryRun: args.dryRun,
     });
-    const verb = report.dryRun ? 'Would delete' : 'Deleted';
-    for (const title of report.posts) {
-      console.log(`  ✅ ${verb}: ${title}`);
-    }
-    for (const name of report.categories) {
-      console.log(`  ✅ ${verb} category: ${name}`);
-    }
-    if (report.posts.length + report.categories.length === 0) {
-      console.log('✅ No test data found');
-    }
-    if (report.failures.length > 0) {
-      console.warn(
-        `⚠️  ${report.failures.length} deletion(s) failed: ${report.failures.join(', ')}`
-      );
-      process.exitCode = 1;
-    }
+    printReport(report);
+    if (!report.dryRun && !reportSucceeded(report)) process.exitCode = 1;
   } finally {
     await client.dispose();
+  }
+}
+
+/** API から得たタイトル等も念のため伏せてから出力する */
+function say(line: string, stream: 'log' | 'warn' | 'error' = 'log'): void {
+  console[stream](redactSecrets(line, secretValuesFromEnv()));
+}
+
+export function reportSucceeded(report: RunCleanupReport): boolean {
+  return (
+    report.failures.length === 0 &&
+    report.unknown.length === 0 &&
+    report.notAttempted.length === 0
+  );
+}
+
+export function printReport(
+  report: RunCleanupReport,
+  out: (line: string, stream?: 'log' | 'warn' | 'error') => void = say
+): void {
+  const verb = report.dryRun ? 'Would delete' : 'Deleted';
+  for (const title of report.posts) out(`  ✅ ${verb}: ${title}`);
+  for (const name of report.categories) out(`  ✅ ${verb} category: ${name}`);
+  if (report.targets === 0) {
+    out('✅ No test data found');
+    return;
+  }
+  if (!report.dryRun) {
+    const deleted = report.posts.length + report.categories.length;
+    out(`   ${deleted}/${report.targets} deleted (204 No Content)`);
+  }
+  if (report.failures.length > 0) {
+    out(
+      `❌ ${report.failures.length} deletion(s) failed: ${report.failures.join(', ')}`,
+      'error'
+    );
+  }
+  if (report.unknown.length > 0) {
+    out(
+      `❌ ${report.unknown.length} deletion(s) with unknown result (not retried; check the API list before running again): ${report.unknown.join(', ')}`,
+      'error'
+    );
+  }
+  if (report.notAttempted.length > 0) {
+    out(
+      `❌ ${report.notAttempted.length} deletion(s) not attempted after the unknown result: ${report.notAttempted.join(', ')}`,
+      'error'
+    );
   }
 }
 
 // bun tests/e2e/cleanup-test-data.ts として直接実行された場合のみ main() を呼ぶ。
 // テストからの import では実行しない (Bun.main と一致するかで判定)。
 if (import.meta.main) {
-  main().catch((error) => {
-    console.error('❌ cleanup:test-data failed:', error);
+  main().catch((error: unknown) => {
+    // 元の例外は送信ヘッダー (Bearer・Cookie) を含みうるので出さない。
+    // 一覧取得・検証の失敗はここに来る (DELETE は 0 件)。
+    say(`❌ cleanup:test-data failed: ${toSafeMessage(error)}`, 'error');
     process.exitCode = 1;
   });
 }
