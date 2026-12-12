@@ -20,3 +20,13 @@ repository rules, and completion. Keep CLI-specific instructions here.
   `.claude/commands/codex/`; there are no mirrored Codex prompt entries.
 - `scripts/sync-ai-docs.ts` maintains MCP/non-kiro command copies, not these entrypoints.
   When changing a kiro workflow, update the Codex prompt, Claude command and agent together.
+
+## Instructions for the paths you edit
+
+Codex started at the Git root loads project instructions only from the root, not from the
+directories you edit. Before editing a file, list each directory from the root to its parent
+on disk (e.g. `ls -a <dir>`; untracked and ignored files count). Per directory, use a non-empty
+`AGENTS.override.md` if present, else a non-empty `AGENTS.md`; skip empty files. Apply them
+root first; where they conflict the deeper file wins, but none drops approval, verification
+or completion rules.
+Pick checks by path from `docs/ai-verification.md`.
