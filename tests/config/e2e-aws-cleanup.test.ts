@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
   cleanupE2ETestData,
+  verifyAdminPostList,
   type CleanupHttpClient,
 } from '../e2e/utils/awsCleanup';
 
@@ -111,11 +112,82 @@ describe('cleanupE2ETestData', () => {
     expect(result.failures).toEqual(['post x: 403']);
   });
 
+  test('deletes nothing when the category list fails after the post list succeeded', async () => {
+    const { http, calls } = fakeHttp({
+      [list('draft')]: {
+        status: 200,
+        body: { items: [{ id: 'd1', title: '[E2E-TEST] a' }] },
+      },
+      [list('published')]: { status: 200, body: { items: [] } },
+      [`GET ${API}/categories`]: { status: 401 },
+      [`DELETE ${API}/admin/posts/d1`]: { status: 204 },
+    });
+
+    await expect(cleanupE2ETestData(http, API, 't')).rejects.toThrow(
+      'GET /categories returned 401'
+    );
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
+  test('treats a 2xx list without items as a failure, not as nothing to clean', async () => {
+    const { http, calls } = fakeHttp({
+      [list('draft')]: { status: 200, body: '<html>fallback</html>' },
+    });
+
+    await expect(cleanupE2ETestData(http, API, 't')).rejects.toThrow(
+      'unexpected body'
+    );
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
   test('throws when the post list is rejected instead of reporting nothing to clean', async () => {
     const { http } = fakeHttp({ [list('draft')]: { status: 401 } });
 
     await expect(cleanupE2ETestData(http, API, 'expired')).rejects.toThrow(
       'returned 401'
+    );
+  });
+});
+
+describe('verifyAdminPostList (post-deploy smoke, read-only)', () => {
+  test('checks the authenticated draft and published lists and deletes nothing', async () => {
+    const { http, calls } = fakeHttp({
+      [list('draft')]: {
+        status: 200,
+        body: {
+          items: [
+            { id: 'd1', title: '[E2E-TEST] left over' },
+            { id: 'keep', title: 'Real draft' },
+          ],
+        },
+      },
+      [list('published')]: { status: 200, body: { items: [] } },
+    });
+
+    const result = await verifyAdminPostList(http, API, 'id-token');
+
+    expect(result).toEqual({ leftoverTestPosts: 1 });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      list('draft'),
+      list('published'),
+    ]);
+    expect(calls.every((c) => c.auth === 'Bearer id-token')).toBe(true);
+  });
+
+  test('throws on 401 so the caller can detect it', async () => {
+    const { http, calls } = fakeHttp({ [list('draft')]: { status: 401 } });
+
+    await expect(verifyAdminPostList(http, API, 't')).rejects.toThrow(
+      'GET /admin/posts (publishStatus=draft) returned 401'
+    );
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
+  test('throws on an unfollowed redirect instead of treating it as success', async () => {
+    const { http } = fakeHttp({ [list('draft')]: { status: 302 } });
+
+    await expect(verifyAdminPostList(http, API, 't')).rejects.toThrow(
+      'returned 302'
     );
   });
 });

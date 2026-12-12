@@ -11,8 +11,9 @@ import { defineConfig, devices } from '@playwright/test';
  * - GitHub Actions: 自動的に環境変数が設定されます
  *
  * テストデータ:
- * - テストデータは [E2E-TEST] prefixで作成される
- * - global-teardownで自動クリーンアップされる
+ * - ここで流す spec (閲覧と admin-auth) はデータを作らない
+ * - global-teardown は認証済みの admin 一覧取得を検査するだけで削除しない
+ *   ([E2E-TEST] データの削除は `bun run cleanup:test-data`、DEV 限定)
  */
 
 export default defineConfig({

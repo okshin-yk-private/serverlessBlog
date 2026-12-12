@@ -86,4 +86,33 @@ describe('runCleanup', () => {
     expect(report.categories).toEqual(['[E2E-TEST] cat']);
     expect(calls.filter((c) => c.method === 'DELETE').length).toBe(3);
   });
+
+  test('live run reports partial delete failures to the caller', async () => {
+    const { http } = fakeHttp(
+      routes({ [`DELETE ${API}/admin/posts/p1`]: { status: 500 } })
+    );
+
+    const report = await runCleanup({
+      http,
+      apiBase: API,
+      idToken: 't',
+      dryRun: false,
+    });
+
+    expect(report.posts).toEqual(['[E2E-TEST] draft']);
+    expect(report.failures).toEqual(['post p1: 500']);
+  });
+
+  for (const dryRun of [true, false]) {
+    test(`${dryRun ? 'dry-run' : 'live run'} rejects on a 401 list and issues no DELETE`, async () => {
+      const { http, calls } = fakeHttp(
+        routes({ [list('published')]: { status: 401 } })
+      );
+
+      await expect(
+        runCleanup({ http, apiBase: API, idToken: 't', dryRun })
+      ).rejects.toThrow('returned 401');
+      expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    });
+  }
 });

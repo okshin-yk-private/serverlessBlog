@@ -10,8 +10,8 @@
  * S3 画像掃除も起きなかった。
  *
  * この CLI は #731 で追加した `tests/e2e/utils/awsCleanup.ts` の
- * `cleanupE2ETestData` と、`global-teardown.ts` と同じ Cognito ログイン
- * (`tests/e2e/utils/adminAuth.ts`) をそのまま再利用する。API 経由なので
+ * `cleanupE2ETestData` と、`global-teardown.ts` と同じ Cognito ログイン・
+ * DEV ゲート Cookie 付き API クライアント (`tests/e2e/utils/adminAuth.ts`) を再利用する。API 経由なので
  * 公開記事の削除時にサイト再ビルドが走り、画像 (S3) の掃除も行われる。
  *
  * 環境変数 (global-teardown.ts / playwright.aws.config.ts と共通):
@@ -20,6 +20,7 @@
  * - TEST_ADMIN_EMAIL / TEST_ADMIN_PASSWORD … ログインする管理者アカウント。
  * - DEV_BASIC_AUTH_USERNAME / DEV_BASIC_AUTH_PASSWORD … DEV の CloudFront Basic 認証。
  * - VITE_API_BASE_URL … admin ベース URLからの API 解決に使う相対/絶対 URL (既定 /api)。
+ *   admin と同一オリジンであること (別オリジンには Bearer/Cookie を送らず拒否する)。
  *
  * 使い方:
  *   CLEANUP_TARGET_ENV=dev BASE_URL=https://dev.example.com \
@@ -30,10 +31,11 @@
  * 資格情報 (メール・パスワード・トークン) はログに出さない。
  */
 
-import { request } from '@playwright/test';
 import {
+  assertApiSharesAdminOrigin,
   basicAuthFromEnv,
-  obtainIdToken,
+  createAdminApiClient,
+  obtainAdminSession,
   resolveAdminBaseURL,
   resolveApiBase,
 } from './utils/adminAuth';
@@ -68,7 +70,7 @@ DEV に対して [E2E-TEST] prefix の記事・カテゴリを API 経由で削�
 
 任意の環境変数:
   ADMIN_BASE_URL                admin SPA の URL (既定: \${BASE_URL}/admin)
-  VITE_API_BASE_URL             admin ベース URL からの API 解決 (既定: /api)
+  VITE_API_BASE_URL             admin ベース URL からの API 解決 (既定: /api、admin と同一オリジンのみ)
   DEV_BASIC_AUTH_USERNAME/PASSWORD  DEV の CloudFront Basic 認証
 
 オプション:
@@ -111,29 +113,38 @@ async function main(): Promise<void> {
   }
 
   const apiBase = resolveApiBase(adminBaseURL);
+  try {
+    assertApiSharesAdminOrigin(adminBaseURL, apiBase);
+  } catch (error) {
+    console.error(`❌ ${(error as Error).message}`);
+    process.exitCode = 1;
+    return;
+  }
   console.log(
     `🧹 cleanup:test-data (${args.dryRun ? 'dry-run' : 'live'}) — target: ${adminBaseURL}`
   );
   console.log(`   prefix: ${E2E_TEST_PREFIX}`);
 
-  const idToken = await obtainIdToken(adminBaseURL, email, password, {
+  const session = await obtainAdminSession(adminBaseURL, email, password, {
     basicAuth: basicAuthFromEnv(),
   });
-  if (!idToken) {
+  if (!session) {
     console.error(
-      '❌ Could not authenticate (login did not reach the dashboard; wrong ' +
-        'credentials or an MFA/TOTP challenge is likely). Aborting.'
+      '❌ Could not authenticate (see the warning above: wrong credentials, ' +
+        'an MFA/TOTP challenge or a missing DEV session cookie). Aborting.'
     );
     process.exitCode = 1;
     return;
   }
 
-  const http = await request.newContext();
+  // Bearer と DEV ゲート Cookie を admin オリジンにだけ送る (別オリジンの
+  // apiBase は拒否、リダイレクトは追わない)。一覧取得・認証に失敗したら削除前に throw する。
+  const client = await createAdminApiClient(adminBaseURL, apiBase, session);
   try {
     const report = await runCleanup({
-      http,
+      http: client.http,
       apiBase,
-      idToken,
+      idToken: session.idToken,
       dryRun: args.dryRun,
     });
     const verb = report.dryRun ? 'Would delete' : 'Deleted';
@@ -153,7 +164,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
     }
   } finally {
-    await http.dispose();
+    await client.dispose();
   }
 }
 

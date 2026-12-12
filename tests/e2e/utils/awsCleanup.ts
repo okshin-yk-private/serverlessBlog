@@ -1,8 +1,9 @@
 /**
- * 実 AWS 環境向け [E2E-TEST] データ掃除 (global-teardown から呼ぶ)
+ * 実 AWS 環境向け [E2E-TEST] データの一覧・掃除
+ * (削除は cleanup-test-data.ts、読み取り確認は global-teardown から呼ぶ)
  *
- * 認証は admin SPA と同じ Cognito ID トークンを使う。取得は呼び出し側
- * (global-teardown) が実 UI でログインして行い、ここは API 呼び出しだけを持つ。
+ * 認証は admin SPA と同じ Cognito ID トークンを使う。取得は呼び出し側が
+ * 実 UI でログインして行い (utils/adminAuth.ts)、ここは API 呼び出しだけを持つ。
  * Playwright に依存しない最小インターフェースにしているのは、ページングや
  * 失敗時の扱いをブラウザ無しで単体テストするため。
  */
@@ -75,11 +76,18 @@ export async function listTestPosts(
         );
       }
       const body = (await resp.json()) as {
-        items?: Named[];
+        items?: unknown;
         nextToken?: string;
-      };
+      } | null;
+      // 認証済みの一覧応答であることを確かめる。items が無い 2xx (HTML の
+      // フォールバック等) を「0 件」として扱わない。
+      if (!body || !Array.isArray(body.items)) {
+        throw new Error(
+          `GET /admin/posts (publishStatus=${status}) returned an unexpected body`
+        );
+      }
       found.push(
-        ...(body.items ?? []).filter((p) =>
+        ...(body.items as Named[]).filter((p) =>
           p.title?.startsWith(E2E_TEST_PREFIX)
         )
       );
@@ -102,15 +110,35 @@ export async function listTestCategories(
   if (!catResp.ok()) {
     throw new Error(`GET /categories returned ${catResp.status()}`);
   }
-  return ((await catResp.json()) as Named[]).filter((c) =>
-    c.name?.startsWith(E2E_TEST_PREFIX)
-  );
+  const body = await catResp.json();
+  if (!Array.isArray(body)) {
+    throw new Error('GET /categories returned an unexpected body');
+  }
+  return (body as Named[]).filter((c) => c.name?.startsWith(E2E_TEST_PREFIX));
+}
+
+/**
+ * 認証済みの admin 記事一覧 (draft・published) が取得できることを確かめる。
+ * 削除はしない。閲覧・認証だけのデプロイ後スモーク (global-teardown) が使い、
+ * 401 などの失敗は throw して呼び出し側に検知させる。
+ * 戻り値は残っている `[E2E-TEST]` 記事の件数 (削除は cleanup:test-data で行う)。
+ */
+export async function verifyAdminPostList(
+  http: CleanupHttpClient,
+  apiBase: string,
+  idToken: string
+): Promise<{ leftoverTestPosts: number }> {
+  const posts = await listTestPosts(http, apiBase, {
+    Authorization: `Bearer ${idToken}`,
+  });
+  return { leftoverTestPosts: posts.length };
 }
 
 /**
  * [E2E-TEST] prefix の記事とカテゴリを削除する。
- * 記事を先に消す (カテゴリ削除が参照中の記事で拒否されないように)。
- * 個別の削除失敗は failures に集めて続行し、一覧取得の失敗は throw する。
+ * 記事とカテゴリの一覧を両方取得してから削除を始める (どちらかの一覧取得・認証が
+ * 失敗したら何も消さずに throw する)。記事を先に消す (カテゴリ削除が参照中の記事で
+ * 拒否されないように)。個別の削除失敗は failures に集めて続行する。
  */
 export async function cleanupE2ETestData(
   http: CleanupHttpClient,
@@ -124,7 +152,10 @@ export async function cleanupE2ETestData(
     failures: [],
   };
 
-  for (const post of await listTestPosts(http, apiBase, headers)) {
+  const posts = await listTestPosts(http, apiBase, headers);
+  const categories = await listTestCategories(http, apiBase);
+
+  for (const post of posts) {
     const resp = await http.delete(`${apiBase}/admin/posts/${post.id}`, {
       headers,
     });
@@ -132,7 +163,6 @@ export async function cleanupE2ETestData(
     else result.failures.push(`post ${post.id}: ${resp.status()}`);
   }
 
-  const categories = await listTestCategories(http, apiBase);
   for (const cat of categories) {
     const resp = await http.delete(`${apiBase}/admin/categories/${cat.id}`, {
       headers,
