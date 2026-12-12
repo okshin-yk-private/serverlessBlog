@@ -17,7 +17,8 @@ class DeploymentOrderTest(unittest.TestCase):
         for call in locking:
             self.assertIn('-lock-timeout=10m', call)
 
-    def run_deploy(self, environment='dev', unsafe=False, fail_bootstrap=False, unsafe_backup=False):
+    def run_deploy(self, environment='dev', unsafe=False, fail_bootstrap=False, unsafe_backup=False,
+                   mfa_update=True, sms='create', upgrade=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'scripts').mkdir()
@@ -26,7 +27,7 @@ class DeploymentOrderTest(unittest.TestCase):
             shutil.copy(Path(__file__).parent / 'ci/check_backup_plan.py', root / 'scripts/ci/check_backup_plan.py')
             for name in ('deploy_passkey_infrastructure.sh', 'configure_passkey_mfa.py'):
                 shutil.copy(Path(__file__).parent / name, root / 'scripts' / name)
-            wrapper = '''import json, os, subprocess, sys
+            wrapper = '''import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 kind = Path(sys.argv[0]).name
@@ -40,17 +41,25 @@ if kind == 'python3':
     if '--require-production-mfa' in args and os.environ['FAIL_MFA_BOOTSTRAP'] == 'true':
         sys.exit(1)
     if '--check-plan' in args or '--check-sms-recovery-plan' in args or args[0].endswith('check_backup_plan.py'):
-        sys.exit(subprocess.call([os.environ['REAL_PYTHON'], *args]))
-    print('false' if '--inspect-tier' in args else '{}')
+        os.execv(os.environ['REAL_PYTHON'], [os.environ['REAL_PYTHON'], *args])
+    if '--inspect-tier' in args: print(os.environ['UPGRADE'])
+    if '--inspect-mfa' in args: print(os.environ['MFA_UPDATE'])
+elif 'apply' in args and args[-1].endswith('sms-recovery'):
+    Path(os.environ['RESTORED']).touch()
 elif 'show' in args:
+    sms = os.environ['SMS']
+    if Path(os.environ['RESTORED']).exists() and sms != 'persistent':
+        sms = 'no-op'
+    if sms == 'persistent': sms = 'create'
+    changes = [{'address': address, 'mode': 'managed', 'change': {'actions': [sms]}}
+        for address in ('aws_iam_role.legacy_cognito_sms', 'aws_iam_role_policy.legacy_cognito_sms')]
     if args[-1].endswith('sms-recovery'):
-        changes = [{'address': address, 'mode': 'managed', 'change': {'actions': ['create']}}
-            for address in ('aws_iam_role.legacy_cognito_sms', 'aws_iam_role_policy.legacy_cognito_sms')]
         if os.environ['UNSAFE_PLAN'] == 'true':
             changes.append({'address': 'module.auth.aws_cognito_user_pool.main', 'change': {'actions': ['update']}})
     else:
-        changes = [{'address': 'module.auth.aws_cognito_user_pool.main', 'change': {
-            'actions': ['no-op'], 'before': {'mfa_configuration': 'ON'}, 'after': {'mfa_configuration': 'ON'}}}]
+        if '-chdir=' in args[0] and args[0].endswith('/prd'): changes = []
+        changes.append({'address': 'module.auth.aws_cognito_user_pool.main', 'change': {
+            'actions': ['no-op'], 'before': {'mfa_configuration': 'ON'}, 'after': {'mfa_configuration': 'ON'}}})
     if os.environ['UNSAFE_BACKUP'] == 'true':
         changes.append({'address': 'module.content_backup.aws_s3_bucket.backup', 'type': 'aws_s3_bucket', 'change': {'actions': ['delete', 'create']}})
     print(json.dumps({'format_version': '1.2', 'resource_changes': changes}))
@@ -63,7 +72,8 @@ elif 'show' in args:
             result = subprocess.run(['bash', str(root / 'scripts/deploy_passkey_infrastructure.sh'), environment],
                 env={**os.environ, 'PATH': f'{root / "bin"}{os.pathsep}{os.environ["PATH"]}',
                      'REAL_PYTHON': sys.executable, 'CALL_LOG': str(log), 'UNSAFE_PLAN': str(unsafe).lower(),
-                     'UNSAFE_BACKUP': str(unsafe_backup).lower(),
+                     'UNSAFE_BACKUP': str(unsafe_backup).lower(), 'MFA_UPDATE': str(mfa_update).lower(),
+                     'SMS': sms, 'RESTORED': str(root / 'restored'), 'UPGRADE': str(upgrade).lower(),
                      'FAIL_MFA_BOOTSTRAP': str(fail_bootstrap).lower()},
                 capture_output=True, text=True)
             return result, [json.loads(line) for line in log.read_text().splitlines()]
@@ -79,6 +89,36 @@ elif 'show' in args:
         self.assertTrue(calls[applies[0]][-1].endswith('sms-recovery'))
         self.assertIn('--check-only', calls[-1])
         self.assert_waits_for_state_lock(calls)
+
+    def test_steady_dev_only_runs_one_full_plan_and_still_verifies_mfa(self):
+        result, calls = self.run_deploy(mfa_update=False, sms='no-op')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[2] for c in calls if c[0] == 'terraform'], ['plan', 'show', 'apply'])
+        self.assertFalse(any('sms-recovery' in ' '.join(c) or c[-2:] == ['--environment', 'dev'] for c in calls))
+        self.assertTrue(any('--check-plan' in c for c in calls))
+        self.assertIn('--check-only', calls[-1])
+
+    def test_missing_sms_discards_original_plan_and_replans_after_restore(self):
+        result, calls = self.run_deploy(mfa_update=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[2] for c in calls if c[0] == 'terraform'],
+                         ['plan', 'show', 'plan', 'show', 'apply', 'plan', 'show', 'apply'])
+        self.assertEqual(sum(c[-1].endswith('summarize_plan.py') for c in calls), 1)
+        self.assertIn('--check-only', calls[-1])
+
+    def test_sms_drift_and_persistent_create_block_full_apply(self):
+        for sms in ('update', 'persistent'):
+            result, calls = self.run_deploy(mfa_update=False, sms=sms)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any('apply' in c and c[-1].endswith('/plan') for c in calls))
+
+    def test_tier_upgrade_checks_sms_but_skips_noop_targeted_apply(self):
+        result, calls = self.run_deploy(upgrade=True, sms='no-op')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any('--inspect-mfa' in c for c in calls))
+        self.assertEqual([c[2] for c in calls if c[0] == 'terraform'],
+                         ['plan', 'show', 'plan', 'show', 'apply', 'plan', 'show', 'apply'])
+        self.assertTrue(any('-var=enable_passkeys=false' in c for c in calls))
 
     def test_unsafe_recovery_plan_stops_before_any_apply_or_cognito_update(self):
         result, calls = self.run_deploy(unsafe=True)

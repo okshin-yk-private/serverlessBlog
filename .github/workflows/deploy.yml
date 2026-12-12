@@ -226,10 +226,21 @@ jobs:
         with:
           go-version-file: go-functions/go.mod
           check-latest: false
-          cache-dependency-path: go-functions/go.sum
+          cache: false
+
+      # Keep cross-compiled packages separate from native Go tests and audits.
+      - name: Cache Lambda Go modules and build cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lambda-go
+          key: lambda-go-linux-arm64-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go-functions/go.mod', 'go-functions/go.sum', 'go-functions/Makefile') }}
 
       - name: Build all Lambda binaries
         if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GOMODCACHE: ${{ runner.temp }}/lambda-go/mod
+          GOCACHE: ${{ runner.temp }}/lambda-go/build
         run: |
           echo "========================================="
           echo "Building Lambda binaries (cache miss)"

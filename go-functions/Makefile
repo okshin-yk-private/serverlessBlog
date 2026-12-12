@@ -51,7 +51,13 @@ all: build
 # even when the caller invokes make without -j (CI and Deploy).
 LAMBDA_TARGETS := $(addprefix lambda/,$(FUNCTIONS))
 .PHONY: $(LAMBDA_TARGETS)
+# posts/create imports the shared AWS SDK packages. Finish the first real
+# binary before parallel builds so two cold compilers don't build them twice.
+FIRST_LAMBDA := $(firstword $(LAMBDA_TARGETS))
+$(filter-out $(FIRST_LAMBDA),$(LAMBDA_TARGETS)): $(FIRST_LAMBDA)
+
 build:
+	$(if $(FIRST_LAMBDA),,$(error No Lambda functions to build))
 	@echo "Building all Lambda functions for $(GOOS)/$(GOARCH)..."
 	@$(MAKE) --no-print-directory -j2 $(LAMBDA_TARGETS)
 	@echo "Build complete!"
