@@ -5,6 +5,15 @@ on:
     # Saturday 09:00 Asia/Tokyo. GitHub may delay scheduled execution.
     - cron: '0 0 * * 6'
   workflow_dispatch:
+    inputs:
+      operation:
+        description: 'Request a reviewed fallback only if the scheduled release has not started'
+        type: choice
+        required: true
+        default: diagnostic
+        options:
+          - diagnostic
+          - fallback
 
 permissions:
   contents: read
@@ -12,24 +21,81 @@ permissions:
   actions: read
   checks: read
 
-concurrency:
-  group: weekly-production-release
-  cancel-in-progress: false
+env:
+  WEEKLY_RELEASE_MODE: ${{ vars.WEEKLY_RELEASE_MODE }}
 
 jobs:
-  release:
+  inspect:
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-26.04
-    timeout-minutes: 55
+    timeout-minutes: 10
+    outputs:
+      route: ${{ steps.inspect.outputs.route }}
+      proposal: ${{ steps.inspect.outputs.proposal }}
     steps:
-      - name: Checkout trusted controller only
+      - name: Checkout trusted controller
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: scripts/ci
-      # Same repository-scoped App; no bypass or extra permissions. A manual run
-      # only reads. App authentication is needed to inspect classic protection.
+      - name: Create read-only inspection token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DEPENDABOT_AUTOMERGE_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_AUTOMERGE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-actions: read
+          permission-checks: read
+          permission-administration: read
+      - name: Inspect request and record the snapshot for review
+        id: inspect
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 scripts/ci/weekly_release.py inspect
+
+  approve:
+    needs: inspect
+    if: needs.inspect.outputs.route == 'fallback'
+    environment: weekly-release-fallback
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Record completion of the Environment gate
+        run: echo 'The writer verifies the Environment rule and review history independently.'
+
+  release:
+    needs: [inspect, approve]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/develop' && github.run_attempt == '1' &&
+      vars.WEEKLY_RELEASE_MODE == 'enabled' && needs.inspect.result == 'success' &&
+      ((github.event_name == 'schedule' && github.event.schedule == '0 0 * * 6' &&
+      needs.inspect.outputs.route == 'schedule' && needs.approve.result == 'skipped') ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'fallback' &&
+      needs.inspect.outputs.route == 'fallback' && needs.approve.result == 'success'))
+    concurrency:
+      group: weekly-production-release
+      cancel-in-progress: false
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    env:
+      RELEASE_PROPOSAL: ${{ needs.inspect.outputs.proposal }}
+    steps:
+      - name: Checkout trusted controller
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Verify authorization before issuing write credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/weekly_release.py authorize
       - name: Create repository-scoped release token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -38,13 +104,12 @@ jobs:
           private-key: ${{ secrets.DEPENDABOT_AUTOMERGE_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
-          permission-contents: ${{ github.event_name == 'schedule' && vars.WEEKLY_RELEASE_MODE == 'enabled' && 'write' || 'read' }}
-          permission-pull-requests: ${{ github.event_name == 'schedule' && vars.WEEKLY_RELEASE_MODE == 'enabled' && 'write' || 'read' }}
+          permission-contents: write
+          permission-pull-requests: write
           permission-actions: read
           permission-checks: read
           permission-administration: read
-      - name: Prepare and verify the pinned weekly release
+      - name: Recheck and release the pinned snapshot
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          WEEKLY_RELEASE_MODE: ${{ vars.WEEKLY_RELEASE_MODE }}
-        run: python3 scripts/ci/weekly_release.py
+        run: python3 scripts/ci/weekly_release.py release

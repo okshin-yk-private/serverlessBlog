@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 from dependabot_automerge import Blocked, GitHub, WORKFLOWS, require
 
 JST = timezone(timedelta(hours=9))
+FALLBACK_ENV = "weekly-release-fallback"
 
 
 class Pending(Exception):
@@ -28,6 +30,94 @@ def ref(api, name):
 
 def tree(api, sha):
     return api(f"/git/commits/{sha}")["tree"]["sha"]
+
+
+def snapshot(api):
+    source, base = ref(api, "develop"), ref(api, "main")
+    return {"source": source, "base": base, "tree": tree(api, source), "base_tree": tree(api, base)}
+
+
+def slot_date(now, fallback=False):
+    release_window(now)
+    local = now.astimezone(JST)
+    if fallback:
+        require(local.hour >= 10, "fallback starts at 10:00 Asia/Tokyo")
+    return local.date().isoformat()
+
+
+def run_date(api, run_id, now, fallback):
+    created = datetime.fromisoformat(api(f"/actions/runs/{run_id}")["created_at"].replace("Z", "+00:00"))
+    require(created.utcoffset() is not None, "run creation time is missing its timezone")
+    date = slot_date(now, fallback)
+    require(slot_date(created, fallback) == date, "run was requested outside this release slot")
+    return date
+
+
+def scheduled_writer_not_started(api, date):
+    # Saturday 09:00 JST is Saturday 00:00 UTC. Include every scheduled run,
+    # independent of head SHA, and reject reruns with an unknown earlier outcome.
+    path = f"/actions/workflows/weekly-production-release.yml/runs?branch=develop&event=schedule&created={date}"
+    runs = api.pages(path, "workflow_runs")
+    require(len(runs) < 1000, "scheduled run search may be truncated")
+    for run in runs:
+        require(run["event"] == "schedule" and run["head_branch"] == "develop"
+                and run["run_attempt"] == 1 and run["status"] in {"queued", "in_progress"},
+                "scheduled run has finished, retried, or has unknown state")
+        jobs = api.pages(f"/actions/runs/{run['id']}/attempts/1/jobs", "jobs")
+        writers = [job for job in jobs if job["name"] == "release"]
+        if not writers and run["status"] == "queued" and not jobs:
+            continue
+        require(len(writers) == 1 and writers[0]["status"] == "queued"
+                and writers[0]["started_at"] is None and writers[0]["conclusion"] is None,
+                "scheduled writer started or its state is unknown")
+
+
+def fallback_environment(api):
+    env = api(f"/environments/{FALLBACK_ENV}")
+    require(env["name"] == FALLBACK_ENV and type(env["id"]) is int, "unexpected fallback Environment")
+    rules = [rule for rule in env["protection_rules"] if rule["type"] == "required_reviewers"]
+    require(len(rules) == 1, "fallback Environment must require reviewers")
+    # A named user can be matched to the approval without organization-membership access.
+    users = {item["reviewer"]["id"] for item in rules[0]["reviewers"]
+             if item["type"] == "User" and type(item["reviewer"]["id"]) is int and item["reviewer"]["id"] > 0}
+    require(bool(users), "configure a named human required reviewer for fallback")
+    return env["id"], users
+
+
+def fallback_proposal(api, run_id, now):
+    date = run_date(api, run_id, now, True)
+    target = snapshot(api)
+    if target["tree"] == target["base_tree"]:
+        print("No content difference between develop and main; no release")
+        return None
+    scheduled_writer_not_started(api, date)
+    env_id, _ = fallback_environment(api)
+    return {**target, "date": date, "environment": env_id, "run": run_id}
+
+
+def verify_approval(api, proposal, run_id):
+    env_id, users = fallback_environment(api)
+    require(proposal["environment"] == env_id and proposal["run"] == run_id, "approval target changed")
+    reviews = api(f"/actions/runs/{run_id}/approvals")
+    relevant = [review for review in reviews if any(env["id"] == env_id and env["name"] == FALLBACK_ENV
+                                                     for env in review["environments"])]
+    require(len(relevant) == 1 and relevant[0]["state"] == "approved"
+            and relevant[0]["user"]["type"] == "User" and relevant[0]["user"]["id"] in users,
+            "missing or ambiguous human approval for this run and Environment")
+
+
+def claim_slot(api, date, source):
+    # POST/create is the arbiter, including when both callers observed an empty slot.
+    # Keep the claim after errors: a later run must never resume another run's release.
+    tag = f"refs/tags/weekly-release-slot/{date}"
+    try:
+        created = api("/git/refs", "POST", {"ref": tag, "sha": source})
+    except Blocked:
+        matches = api(f"/git/matching-refs/tags/weekly-release-slot/{date}")
+        require(not any(item["ref"] == tag for item in matches),
+                f"weekly slot {date} is already claimed; inspect the existing release")
+        raise
+    require(created["ref"] == tag and created["object"]["sha"] == source, "unexpected slot creation result")
 
 
 def ancestor(api, older, newer):
@@ -143,41 +233,60 @@ def stable(api, state, repository):
     return pr
 
 
-def prepare(api, repository, run_id, now):
-    release_window(now)
+def prepare(api, repository, run_id, now_fn, proposal=None, date=None):
+    now = now_fn()
+    fallback = proposal is not None
+    slot = slot_date(now, fallback)
+    require(date is None or slot == date, "queued run missed its release slot")
+
+    def check_clock():
+        require(slot_date(now_fn(), fallback) == slot, "release slot expired")
+
     protected(api)
-    source, base = ref(api, "develop"), ref(api, "main")
-    source_tree = tree(api, source)
-    if source_tree == tree(api, base):
+    target = snapshot(api)
+    source, base, source_tree = target["source"], target["base"], target["tree"]
+    if source_tree == target["base_tree"]:
         print("No content difference between develop and main; no release")
         return None
+    if fallback:
+        require(proposal["date"] == slot and all(proposal[k] == v for k, v in target.items()),
+                "develop or main differs from the approved snapshot")
     existing = api.pages("/pulls?state=open&base=main")
     require(not existing, "an open main PR already exists; finish or close it before another release")
     evidence = dev_evidence(api, source)
-    date = now.astimezone(JST).date().isoformat()
+    date = slot
     branch = f"release/weekly-{date}-{run_id}"
+    if fallback:
+        scheduled_writer_not_started(api, date)
     require(ref(api, "develop") == source and ref(api, "main") == base, "source or base changed before preparation")
+    check_clock()
+    claim_slot(api, date, source)
+    check_clock()
     api("/git/refs", "POST", {"ref": f"refs/heads/{branch}", "sha": source})
     require(ref(api, branch) == source, "new release branch changed")
     comparison = api(f"/compare/{base}...{source}")
     if comparison.get("status") not in {"ahead", "identical"}:
+        check_clock()
         api("/merges", "POST", {"base": branch, "head": base, "commit_message": f"Merge main ancestry for weekly release {date}"})
     candidate = ref(api, branch)
     require(tree(api, candidate) == source_tree, "main merge changes develop content; manual reconciliation required")
     ancestor(api, base, candidate)
     ancestor(api, source, candidate)
     require(ref(api, "develop") == source and ref(api, "main") == base, "source or base changed during preparation")
+    trigger = "Approved delay fallback" if fallback else "Weekly schedule"
     body = (f"## Weekly production release\n\n"
             f"Promote the tested develop snapshot to main using a merge commit.\n\n"
+            f"- Trigger: [{trigger}](https://github.com/{repository}/actions/runs/{run_id})\n"
             f"- develop: `{source}`\n- main before release: `{base}`\n"
             f"- Candidate: `{candidate}`\n- Exact develop tree: `{source_tree}`\n"
             f"- DEV evidence: {evidence['url']} (SHA `{evidence['sha']}`)\n\n"
             f"The controller waits for this PR's latest CI, Security Scan and Dependency Update Security. "
             f"Changes to either source branch, failures, conflicts or the release deadline stop automatic merging. "
-            f"Merging starts PRD deployment without human approval. Add `no-automerge` to stop this PR.\n")
+            f"The controller merges after verification. Add `no-automerge` to stop this PR.\n")
+    check_clock()
     pr = api("/pulls", "POST", {"title": f"chore(release): weekly production release {date}", "head": branch, "base": "main", "body": body})
     state = {"source": source, "base": base, "tree": source_tree, "candidate": candidate,
-             "branch": branch, "number": pr["number"], "created_at": now.isoformat(), "dev": evidence}
+             "branch": branch, "number": pr["number"], "slot": slot, "created_at": now.isoformat(), "dev": evidence}
     print(f"Prepared {pr['html_url']}; candidate {candidate}")
     return state
 
@@ -191,15 +300,15 @@ def ready(api, state, repository):
     require(pr.get("mergeable") is True and pr.get("mergeable_state") == "clean", "release PR is not cleanly mergeable")
 
 
-def run_release(api, repository, run_id, now_fn=None, sleep_fn=time.sleep):
+def run_release(api, repository, run_id, now_fn=None, sleep_fn=time.sleep, *, proposal=None, date=None):
     now_fn = now_fn or (lambda: datetime.now(timezone.utc))
-    state = prepare(api, repository, run_id, now_fn())
+    state = prepare(api, repository, run_id, now_fn, proposal, date)
     if state is None:
         return
     deadline = now_fn() + timedelta(minutes=45)
     while True:
         require(now_fn() < deadline, "45-minute check deadline exceeded; no auto-merge reservation remains")
-        release_window(now_fn())
+        require(slot_date(now_fn(), proposal is not None) == state["slot"], "release slot expired")
         try:
             ready(api, state, repository)
             break
@@ -209,7 +318,7 @@ def run_release(api, repository, run_id, now_fn=None, sleep_fn=time.sleep):
     # Repeat all checks immediately before the SHA-guarded, protection-enforced merge.
     ready(api, state, repository)
     stable(api, state, repository)
-    release_window(now_fn())
+    require(slot_date(now_fn(), proposal is not None) == state["slot"], "release slot expired")
     require(now_fn() < deadline, "release deadline exceeded")
     result = api(f"/pulls/{state['number']}/merge", "PUT", {"sha": state["candidate"], "merge_method": "merge"})
     require(result.get("merged") is True, "GitHub did not merge the release")
@@ -217,30 +326,62 @@ def run_release(api, repository, run_id, now_fn=None, sleep_fn=time.sleep):
     print(f"Merged PR #{state['number']} as {result['sha']}; PRD Deploy follows via push")
 
 
-def main():
+def requested_route(event):
+    if (os.environ.get("GITHUB_REF") != "refs/heads/develop"
+            or os.environ.get("WEEKLY_RELEASE_MODE") != "enabled"
+            or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
+        return "diagnostic"
+    name = os.environ["GITHUB_EVENT_NAME"]
+    if name == "schedule" and event.get("schedule") == "0 0 * * 6":
+        return "schedule"
+    if name == "workflow_dispatch" and event.get("inputs", {}).get("operation") == "fallback":
+        return "fallback"
+    return "diagnostic"
+
+
+def main(phase="inspect"):
     repository = os.environ["GITHUB_REPOSITORY"]
     api = GitHub(repository, os.environ["GH_TOKEN"])
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    # Only a first-attempt scheduled run may write. Manual dispatch is read-only.
-    enabled = (os.environ.get("WEEKLY_RELEASE_MODE") == "enabled"
-               and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
-               and event.get("schedule") == "0 0 * * 6"
-               and os.environ.get("GITHUB_RUN_ATTEMPT") == "1")
-    if not enabled:
+    route = requested_route(event)
+    if route == "diagnostic":
+        require(phase == "inspect", "write denied for diagnostic run")
         protected(api)
-        source, base = ref(api, "develop"), ref(api, "main")
-        print(f"READ ONLY: develop={source}, main={base}, content_difference={tree(api, source) != tree(api, base)}")
-        evidence = dev_evidence(api, source)
+        target = snapshot(api)
+        print(f"READ ONLY: develop={target['source']}, main={target['base']}, content_difference={target['tree'] != target['base_tree']}")
+        evidence = dev_evidence(api, target["source"])
         print(f"DEV evidence: {evidence['url']}, SHA {evidence['sha']}")
         return
     run_id = os.environ["GITHUB_RUN_ID"]
     require(re.fullmatch(r"[0-9]+", run_id), "invalid run id")
-    run_release(api, repository, run_id)
+    now = datetime.now(timezone.utc)
+    if phase == "inspect":
+        proposal = fallback_proposal(api, run_id, now) if route == "fallback" else None
+        if route == "fallback" and not proposal:
+            return
+        if proposal:
+            print(f"Approval requested: {json.dumps(proposal)}")
+            with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+                print("### Requested weekly fallback\n\n```json", json.dumps(proposal, indent=2),
+                      "```", sep="\n", file=summary)
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
+            print(f"route={route}", f"proposal={json.dumps(proposal)}", sep="\n", file=outputs)
+        return
+
+    require(phase in {"authorize", "release"}, "unknown release phase")
+    date = run_date(api, run_id, now, route == "fallback")
+    proposal = None
+    if route == "fallback":
+        proposal = json.loads(os.environ["RELEASE_PROPOSAL"])
+        require(proposal["date"] == date, "stale proposal")
+        verify_approval(api, proposal, run_id)
+    if phase == "release":
+        run_release(api, repository, run_id, proposal=proposal, date=date)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        main(*sys.argv[1:])
     except (Blocked, Pending) as error:
         print(f"STOPPED: {error}", flush=True)
         raise SystemExit(1) from None
