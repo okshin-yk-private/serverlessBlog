@@ -30,6 +30,10 @@ class DeploymentOrderTest(unittest.TestCase):
 from pathlib import Path
 args = sys.argv[1:]
 kind = Path(sys.argv[0]).name
+# Keep clock reads out of the deployment command trace.
+if kind == 'python3' and args[:2] == ['-S', '-c']:
+    print(0)
+    sys.exit(0)
 with open(os.environ['CALL_LOG'], 'a') as log:
     log.write(json.dumps([kind, *args]) + '\\n')
 if kind == 'python3':
@@ -96,6 +100,8 @@ elif 'show' in args:
         result, calls = self.run_deploy(environment='prd', unsafe_backup=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Backup deletion/replacement/state removal forbidden', result.stderr)
+        event = json.loads(result.stderr.splitlines()[-1])
+        self.assertEqual((event['phase'], event['status']), ('final-backup-check', 'failed'))
         self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
 
     def test_production_bootstrap_failure_stops_before_terraform_and_passkeys(self):

@@ -277,9 +277,9 @@ aws cloudfront create-invalidation \
 
 #### デプロイ時間短縮
 
-- **S3 Sync**: 変更ファイルのみアップロード（`--delete`オプション）
-- **CloudFront Invalidation**: キャッシュクリアで即座に新バージョン配信
-- **並列実行**: Public SiteとAdmin Siteは順次実行（依存関係なし）
+- インフラ反映後（対象外の場合は変更検出後）、対象の公開サイトと管理画面は並行して処理できる。
+- 管理画面は `aws s3 sync --delete` を使用する。公開サイトは最大16並列でファイルを配置・検証し、全件成功後に CloudFront KVS の配信先を切り替える。
+- Lambda のビルドと Terraform の工程別計測は [デプロイ手順](../../docs/deployment.md) を参照。
 
 ### 設計原則
 

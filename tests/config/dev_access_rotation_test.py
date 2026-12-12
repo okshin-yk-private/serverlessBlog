@@ -191,11 +191,11 @@ class RotationTests(unittest.TestCase):
 
 
 class DeploymentOutputTests(unittest.TestCase):
-    def run_helper(self, rotate=False, fail="", target="dev"):
+    def run_helper(self, rotate=False, fail="", target="dev", upgrade=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts/ci").mkdir(parents=True)
-            (root / "terraform/environments/dev").mkdir(parents=True)
+            (root / "terraform/environments" / target).mkdir(parents=True)
             (root / "bin").mkdir()
             for script in ("deploy_passkey_infrastructure.sh", "ci/check_backup_plan.py", "ci/summarize_plan.py"):
                 shutil.copyfile(Path("scripts") / script, root / "scripts" / script)
@@ -203,7 +203,7 @@ class DeploymentOutputTests(unittest.TestCase):
             # early-exiting reader races the writer's flush on Linux (exit 120).
             (root / "scripts/configure_passkey_mfa.py").write_text(
                 "import sys\n"
-                "if '--inspect-tier' in sys.argv: print('false')\n"
+                f"if '--inspect-tier' in sys.argv: print('{str(upgrade).lower()}')\n"
                 "if '--check-plan' in sys.argv or '--check-sms-recovery-plan' in sys.argv: sys.stdin.read()\n"
             )
             (root / "scripts/rotate_dev_access.py").write_text("import sys\nsys.stdin.read()\n")
@@ -215,7 +215,8 @@ operation = sys.argv[2]
 if operation == 'show': print(json.dumps({'format_version':'1.2','resource_changes':[]}))
 else:
  print('CANARY-UNMARKED-CREDENTIAL')
- if operation == os.environ.get('FAIL_OPERATION'): sys.exit(1)
+print('CANARY-UNMARKED-CREDENTIAL', file=sys.stderr)
+if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
 ''')
             fake.chmod(0o700)
             log = root / "commands"
@@ -227,23 +228,59 @@ else:
             self.assertNotIn("CANARY-UNMARKED-CREDENTIAL", result.stdout + result.stderr)
             return result, commands
 
+    def timings(self, result):
+        events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+        for event in events:
+            self.assertEqual(set(event), {"event", "phase", "durationMs", "status"})
+            self.assertEqual(event["event"], "terraform-deploy-phase")
+            self.assertIsInstance(event["durationMs"], int)
+            self.assertGreaterEqual(event["durationMs"], 0)
+        return events
+
     def test_normal_deploy_suppresses_provider_values_and_does_not_rotate(self):
         result, commands = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(arg.startswith('-replace=') for command in commands for arg in command))
 
+        events = self.timings(result)
+        self.assertEqual([e["phase"] for e in events], [
+            "sms-recovery-plan", "sms-recovery-check", "sms-recovery-apply",
+            "inspect-tier", "configure-mfa", "final-plan", "final-backup-check",
+            "final-mfa-check", "final-summary", "final-apply", "verify-mfa",
+        ])
+        self.assertTrue(all(e["status"] == "succeeded" for e in events))
+
+    def test_upgrade_is_distinct_and_timing_does_not_corrupt_tier_result(self):
+        result, _ = self.run_helper(target="prd", upgrade=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        phases = [e["phase"] for e in self.timings(result)]
+        self.assertEqual(phases[:3], ["require-production-mfa", "inspect-tier", "tier-upgrade-plan"])
+        self.assertLess(phases.index("tier-upgrade-apply"), phases.index("configure-mfa"))
+        self.assertEqual(phases[-2:], ["final-apply", "verify-mfa"])
+
     def test_rotation_replaces_only_credentials_in_final_plan(self):
         result, commands = self.run_helper(rotate=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("final-rotation-capture", [e["phase"] for e in self.timings(result)])
         replaced = [command for command in commands if any(arg.startswith('-replace=') for arg in command)]
         self.assertEqual(len(replaced), 1)
         self.assertEqual({arg for arg in replaced[0] if arg.startswith('-replace=')},
                          {'-replace=' + rotation.E2E_PASSWORD, '-replace=' + rotation.ORIGIN_KEY})
 
     def test_failures_are_fatal_without_leaking_diagnostics(self):
-        for operation in ("plan", "apply"):
-            result, _ = self.run_helper(fail=operation)
-            self.assertNotEqual(result.returncode, 0)
+        for target, operation, phase in (
+            ("dev", "plan", "sms-recovery-plan"),
+            ("dev", "apply", "sms-recovery-apply"),
+            ("prd", "plan", "final-plan"),
+            ("prd", "show", "final-backup-check"),
+            ("prd", "apply", "final-apply"),
+        ):
+            result, commands = self.run_helper(fail=operation, target=target)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            last = self.timings(result)[-1]
+            self.assertEqual(last["phase"], phase)
+            self.assertEqual(last["status"], "failed")
+            self.assertEqual(commands[-1][1], operation)
 
     def test_production_rotation_aborts_before_terraform(self):
         result, commands = self.run_helper(rotate=True, target="prd")

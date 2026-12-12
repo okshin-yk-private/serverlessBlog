@@ -19,8 +19,8 @@ BIN_DIR := bin
 CMD_DIR := cmd
 
 # All Lambda functions (domain/function format)
-# Must stay in sync with the build matrices in .github/workflows/{ci,deploy}.yml
-# and the archive_file sources in terraform/modules/lambda/main.tf.
+# CI and Deploy consume this list via print-functions. Keep it in sync with
+# the archive_file sources in terraform/modules/lambda/main.tf.
 # Intentionally excluded: categories/seed (one-off seeding tool, not deployed),
 # scripts/backfill_post_slugs (CLI, see backfill-slugs target).
 FUNCTIONS := \
@@ -47,32 +47,27 @@ FUNCTIONS := \
 # Default target
 all: build
 
-# Build all Lambda functions
+# Each Go invocation also parallelizes compilation. Bound concurrent builds
+# even when the caller invokes make without -j (CI and Deploy).
+LAMBDA_TARGETS := $(addprefix lambda/,$(FUNCTIONS))
+.PHONY: $(LAMBDA_TARGETS)
 build:
 	@echo "Building all Lambda functions for $(GOOS)/$(GOARCH)..."
-	@for func in $(FUNCTIONS); do \
-		name=$$(echo $$func | tr '/' '-'); \
-		echo "  Building $$name..."; \
-		mkdir -p $(BIN_DIR)/$$name; \
-		CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) GOARM64=$(GOARM64) \
-			go build $(BUILD_FLAGS) -ldflags="$(LDFLAGS)" -tags="$(BUILD_TAGS)" \
-			-o $(BIN_DIR)/$$name/bootstrap ./$(CMD_DIR)/$$func || exit 1; \
-		touch -t $(FIXED_TIMESTAMP) $(BIN_DIR)/$$name/bootstrap; \
-	done
+	@$(MAKE) --no-print-directory -j2 $(LAMBDA_TARGETS)
 	@echo "Build complete!"
 
-# Build a single function: make build-one FUNC=posts/create
-build-one:
-ifndef FUNC
-	$(error FUNC is not set. Usage: make build-one FUNC=posts/create)
-endif
-	@name=$$(echo $(FUNC) | tr '/' '-'); \
-	echo "Building $$name for $(GOOS)/$(GOARCH)..."; \
-	mkdir -p $(BIN_DIR)/$$name; \
-	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) GOARM64=$(GOARM64) \
+# Share the recipe with make build-one FUNC=posts/create. Derive each batch
+# target's path independently, even if FUNC was supplied on the command line.
+$(LAMBDA_TARGETS): override FUNC = $(patsubst lambda/%,%,$@)
+build-one $(LAMBDA_TARGETS): OUTPUT = $(BIN_DIR)/$(subst /,-,$(FUNC))/bootstrap
+build-one $(LAMBDA_TARGETS):
+	$(if $(FUNC),,$(error FUNC is not set. Usage: make build-one FUNC=posts/create))
+	@echo "Building $(FUNC) for $(GOOS)/$(GOARCH)..."
+	@mkdir -p "$(dir $(OUTPUT))"
+	@CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) GOARM64=$(GOARM64) \
 		go build $(BUILD_FLAGS) -ldflags="$(LDFLAGS)" -tags="$(BUILD_TAGS)" \
-		-o $(BIN_DIR)/$$name/bootstrap ./$(CMD_DIR)/$(FUNC); \
-	touch -t $(FIXED_TIMESTAMP) $(BIN_DIR)/$$name/bootstrap
+		-o "$(OUTPUT)" "./$(CMD_DIR)/$(FUNC)"
+	@touch -t $(FIXED_TIMESTAMP) "$(OUTPUT)"
 
 # Print hyphenated function names (one per line): "posts/create" -> "posts-create".
 # CI/deploy workflows read this instead of hardcoding the function list, so
