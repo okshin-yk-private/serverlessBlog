@@ -50,7 +50,7 @@ export function assertCleanupTargetsDev(input: CleanupGuardInput): void {
   if (input.targetEnv !== 'dev') {
     throw new CleanupGuardError(
       `CLEANUP_TARGET_ENV must be exactly "dev" to run cleanup:test-data ` +
-        `(got: ${input.targetEnv === undefined ? 'unset' : JSON.stringify(input.targetEnv)}). ` +
+        `(got: ${input.targetEnv === undefined ? 'unset' : 'a different value (not shown)'}). ` +
         'Refusing to run. Set CLEANUP_TARGET_ENV=dev explicitly when the target is DEV.'
     );
   }
@@ -60,7 +60,8 @@ export function assertCleanupTargetsDev(input: CleanupGuardInput): void {
     hostname = new URL(input.baseURL).hostname;
   } catch {
     throw new CleanupGuardError(
-      `BASE_URL/ADMIN_BASE_URL is not a valid URL: ${JSON.stringify(input.baseURL)}. Refusing to run.`
+      // 入力値そのもの (クエリ等に何が入っているか分からない) は出さない
+      'BASE_URL/ADMIN_BASE_URL is not a valid URL (value not shown). Refusing to run.'
     );
   }
 
@@ -69,7 +70,7 @@ export function assertCleanupTargetsDev(input: CleanupGuardInput): void {
   const normalizedHostname = hostname.replace(/\.$/, '');
   if (KNOWN_PRODUCTION_HOSTNAMES.includes(normalizedHostname)) {
     throw new CleanupGuardError(
-      `The resolved target (${input.baseURL}) is a production domain ` +
+      `The resolved target is a production domain ` +
         `(${normalizedHostname}). Refusing to run cleanup:test-data against prd.`
     );
   }

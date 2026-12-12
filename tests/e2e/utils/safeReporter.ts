@@ -10,7 +10,7 @@
  * 伏せ方は utils/safeErrors.ts の redactSecrets (既知の秘密値 + Bearer/Basic/Cookie 等の形)。
  */
 
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, sep } from 'node:path';
 import type {
   FullConfig,
@@ -23,8 +23,28 @@ import type {
 } from '@playwright/test/reporter';
 import { redactSecrets, secretValuesFromEnv } from './safeErrors';
 
+/**
+ * onBegin で、Playwright が実際にテストを割り当てたプロジェクト名をここに記録する。
+ * global-teardown.ts が admin API 検査を行うかの判定に使う。
+ */
+export const SELECTED_PROJECTS_KEY = Symbol.for(
+  'serverless-blog.e2e.selectedProjects'
+);
+
+/**
+ * サマリーの出力先を実行ごとに分けるための環境変数 (deploy.yml が Public / Admin の
+ * ステップごとに別ファイルを指定する)。設定時は outputFile オプションより優先する。
+ */
+export const SUMMARY_FILE_ENV = 'E2E_SAFE_SUMMARY_FILE';
+/** サマリーに記録する実行の種別 (public / admin)。値はラベルとしてだけ使う。 */
+export const SUMMARY_LABEL_ENV = 'E2E_SUMMARY_LABEL';
+
 interface SafeReporterOptions {
-  /** サマリー JSON の出力先 */
+  /**
+   * サマリー JSON の出力先。開始時に既存ファイルを消し、onBegin で
+   * status: "running" を書き、onEnd で最終結果に置き換える。開始前に失敗した実行は
+   * ファイルを残さず、中断した実行は "running" のまま残る (以前の結果を再掲しない)。
+   */
   outputFile?: string;
   /**
    * true なら実行後に各プロジェクトの outputDir を削除する。失敗時に Playwright が
@@ -55,16 +75,19 @@ export function safeErrorText(
   secrets: string[]
 ): string {
   if (!error) return '';
-  // stack・snippet・value は使わない (呼び出しログや変数値を含みうる)
-  const text = (error.message ?? 'error without message').slice(
+  // stack・snippet・value は使わない (呼び出しログや変数値を含みうる)。
+  // 先に伏せてから切り詰める (切り詰め位置をまたぐ秘密値の一部を残さない)。
+  return redactSecrets(error.message ?? 'error without message', secrets).slice(
     0,
     MAX_ERROR_CHARS
   );
-  return redactSecrets(text, secrets);
 }
 
 export default class SafeReporter implements Reporter {
   private readonly outputFile: string | undefined;
+  private readonly label: string | undefined;
+  private readonly run: { id: string; attempt: string } | undefined;
+  private selectedProjects: string[] = [];
   private readonly purgeOutputDir: boolean;
   private outputDirs: string[] = [];
   private readonly secrets = secretValuesFromEnv();
@@ -73,8 +96,37 @@ export default class SafeReporter implements Reporter {
   private rootDir = '';
 
   constructor(options: SafeReporterOptions = {}) {
-    this.outputFile = options.outputFile;
+    this.outputFile = process.env[SUMMARY_FILE_ENV] || options.outputFile;
+    const label = process.env[SUMMARY_LABEL_ENV];
+    this.label = label && /^[a-z0-9-]{1,32}$/.test(label) ? label : undefined;
+    const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt } = process.env;
+    this.run =
+      id && attempt && /^\d+$/.test(id) && /^\d+$/.test(attempt)
+        ? { id, attempt }
+        : undefined;
     this.purgeOutputDir = options.purgeOutputDir ?? false;
+    // 以前の実行のサマリーを今回の結果として扱わない
+    if (this.outputFile) rmSync(this.outputFile, { force: true });
+  }
+
+  private writeSummary(summary: Record<string, unknown>): void {
+    if (!this.outputFile) return;
+    mkdirSync(dirname(this.outputFile), { recursive: true });
+    const tmp = `${this.outputFile}.tmp-${process.pid}`;
+    writeFileSync(
+      tmp,
+      `${JSON.stringify(
+        {
+          label: this.label ?? null,
+          run: this.run ?? null,
+          selectedProjects: this.selectedProjects,
+          ...summary,
+        },
+        null,
+        2
+      )}\n`
+    );
+    renameSync(tmp, this.outputFile);
   }
 
   printsToStdio(): boolean {
@@ -86,7 +138,15 @@ export default class SafeReporter implements Reporter {
     this.outputDirs = [
       ...new Set((config.projects ?? []).map((p) => p.outputDir)),
     ];
-    console.log(`Running ${suite.allTests().length} test(s) (safe reporter)`);
+    const tests = suite.allTests();
+    this.selectedProjects = [
+      ...new Set(tests.map((t) => t.parent.project()?.name ?? '')),
+    ].filter((name) => name !== '');
+    (globalThis as Record<symbol, unknown>)[SELECTED_PROJECTS_KEY] = [
+      ...this.selectedProjects,
+    ];
+    console.log(`Running ${tests.length} test(s) (safe reporter)`);
+    this.writeSummary({ status: 'running', tests: [], globalErrors: [] });
   }
 
   // テスト中の stdout/stderr は入力値等を含みうるので転記しない
@@ -150,10 +210,7 @@ export default class SafeReporter implements Reporter {
     console.log(
       `${summary.counts.passed} passed, ${summary.counts.failed + summary.counts.timedOut} failed, ${summary.counts.skipped} skipped; ${this.globalErrors.length} global error(s); status: ${result.status}`
     );
-    if (this.outputFile) {
-      mkdirSync(dirname(this.outputFile), { recursive: true });
-      writeFileSync(this.outputFile, `${JSON.stringify(summary, null, 2)}\n`);
-    }
+    this.writeSummary(summary);
     if (this.purgeOutputDir) {
       for (const dir of this.outputDirs.filter(isPurgeableOutputDir)) {
         rmSync(dir, { recursive: true, force: true });

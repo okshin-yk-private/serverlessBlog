@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   adminApiCheckRequired,
-  adminProjectSelected,
+  recordedSelectedProjects,
   verifyAwsAdminApi,
   type AwsTeardownDeps,
 } from '../e2e/global-teardown';
@@ -60,7 +60,7 @@ afterEach(() => {
 
 function harness(opts: {
   env?: NodeJS.ProcessEnv;
-  adminProjectSelected?: boolean;
+  selectedProjects?: readonly string[] | null;
   session?: AdminSession | null;
   listStatus?: number;
   getThrows?: unknown;
@@ -97,7 +97,10 @@ function harness(opts: {
   };
   const deps: AwsTeardownDeps = {
     env: opts.env ?? CREDS,
-    adminProjectSelected: opts.adminProjectSelected ?? true,
+    selectedProjects:
+      opts.selectedProjects === undefined
+        ? ['chromium', 'admin-chromium']
+        : opts.selectedProjects,
     adminBaseURL: ADMIN,
     obtainSession: async (_url, _email, _password, options) => {
       calls.push('login');
@@ -224,20 +227,42 @@ describe('verifyAwsAdminApi', () => {
       },
       { E2E_ADMIN_API_CHECK: 'required', TEST_ADMIN_PASSWORD: 'fake-password' },
     ]) {
-      const { deps, calls } = harness({ env, adminProjectSelected: false });
+      const { deps, calls } = harness({ env, selectedProjects: ['chromium'] });
       const error = await caught(verifyAwsAdminApi(deps));
       expect(error.message).toContain('did not run');
       expect(calls).toEqual([]);
     }
   });
 
-  test('does not touch the admin API when admin-chromium is not selected, even with credentials', async () => {
-    const { deps, calls, logs } = harness({ adminProjectSelected: false });
+  test('does not touch the admin API when admin-chromium did not run, even with credentials', async () => {
+    const { deps, calls, logs } = harness({ selectedProjects: ['chromium'] });
 
     await verifyAwsAdminApi(deps);
 
     expect(calls).toEqual([]);
-    expect(logs.join('\n')).toContain('admin-chromium is not selected');
+    expect(logs.join('\n')).toContain('admin-chromium did not run');
+  });
+
+  test('required runs the check even when only the public project ran', async () => {
+    const { deps, calls } = harness({
+      env: { ...CREDS, E2E_ADMIN_API_CHECK: 'required' },
+      selectedProjects: ['chromium'],
+    });
+
+    await verifyAwsAdminApi(deps);
+
+    expect(calls[0]).toBe('login');
+    expect(calls.some((c) => c.startsWith('GET '))).toBe(true);
+  });
+
+  test('fails instead of skipping when the selected projects are unknown (safe reporter not running)', async () => {
+    const { deps, calls } = harness({ selectedProjects: null });
+
+    const error = await caught(verifyAwsAdminApi(deps));
+    expect(error.message).toContain(
+      'Could not determine which Playwright projects ran'
+    );
+    expect(calls).toEqual([]);
   });
 
   test('refuses a cross-origin API base before logging in', async () => {
@@ -251,18 +276,31 @@ describe('verifyAwsAdminApi', () => {
 });
 
 describe('selection helpers', () => {
-  test('adminProjectSelected reads --project from the runner arguments', () => {
-    expect(adminProjectSelected(['test'])).toBe(true);
-    expect(
-      adminProjectSelected(['test', '--project=admin-chromium', '--workers=1'])
-    ).toBe(true);
-    expect(adminProjectSelected(['test', '--project', 'admin-chromium'])).toBe(
-      true
-    );
-    expect(
-      adminProjectSelected(['test', '--project=chromium', '--project=chromium'])
-    ).toBe(false);
-    expect(adminProjectSelected(['test', '--project', 'chromium'])).toBe(false);
+  test('recordedSelectedProjects reads only the value the safe reporter recorded in this process', () => {
+    const key = Symbol.for('serverless-blog.e2e.selectedProjects');
+    const g = globalThis as Record<symbol, unknown>;
+    const saved = g[key];
+    try {
+      delete g[key];
+      expect(recordedSelectedProjects()).toBeNull();
+      g[key] = ['chromium', 'admin-chromium'];
+      expect(recordedSelectedProjects()).toEqual([
+        'chromium',
+        'admin-chromium',
+      ]);
+      g[key] = 'admin-chromium';
+      expect(recordedSelectedProjects()).toBeNull();
+      g[key] = [1];
+      expect(recordedSelectedProjects()).toBeNull();
+      // 環境変数からは読まない (外から値を持ち込めない)
+      delete g[key];
+      process.env.E2E_SELECTED_PROJECTS = '["admin-chromium"]';
+      expect(recordedSelectedProjects()).toBeNull();
+    } finally {
+      delete process.env.E2E_SELECTED_PROJECTS;
+      if (saved === undefined) delete g[key];
+      else g[key] = saved;
+    }
   });
 
   test('adminApiCheckRequired only accepts the exact value "required"', () => {

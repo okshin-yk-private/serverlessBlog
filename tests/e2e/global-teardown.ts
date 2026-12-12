@@ -28,6 +28,7 @@
 import type { FullConfig } from '@playwright/test';
 import { E2E_TEST_PREFIX, verifyAdminPostList } from './utils/awsCleanup';
 import { SafeE2EError, toSafeMessage } from './utils/safeErrors';
+import { SELECTED_PROJECTS_KEY } from './utils/safeReporter';
 import {
   assertApiSharesAdminOrigin,
   basicAuthFromEnv,
@@ -39,8 +40,11 @@ import {
 
 export interface AwsTeardownDeps {
   env: NodeJS.ProcessEnv;
-  /** 今回の実行で admin-chromium プロジェクトが選ばれているか */
-  adminProjectSelected: boolean;
+  /**
+   * 今回の実行で Playwright が実際にテストを割り当てたプロジェクト名
+   * (utils/safeReporter.ts が onBegin で記録)。記録が無ければ null。
+   */
+  selectedProjects: readonly string[] | null;
   adminBaseURL: string;
   obtainSession: typeof obtainAdminSession;
   createClient: typeof createAdminApiClient;
@@ -56,19 +60,23 @@ export function adminApiCheckRequired(env: NodeJS.ProcessEnv): boolean {
   return env.E2E_ADMIN_API_CHECK === 'required';
 }
 
+export const ADMIN_PROJECT_NAME = 'admin-chromium';
+
 /**
- * `--project` の指定から admin-chromium が今回の実行に含まれるかを判定する。
- * FullConfig.projects は --project で絞っても全プロジェクトを返すため、ランナーの
- * 引数を見る。指定が無ければ全プロジェクトが対象。
+ * safeReporter が onBegin で記録した「実際にテストを割り当てたプロジェクト」を読む
+ * (globalThis 経由。レポーターとグローバル teardown はランナーの同じプロセスで動き、
+ * onBegin は teardown より前に呼ばれる)。--project の複数指定・ワイルドカード・
+ * 大文字小文字の違い、ファイル指定による絞り込みは Playwright 自身が解決した結果
+ * なので、ここで argv を解釈し直さない。環境変数と違い、外から値を持ち込めない。
+ * 記録が無い・壊れている場合は null (判定不能)。
  */
-export function adminProjectSelected(argv: readonly string[]): boolean {
-  const selected: string[] = [];
-  argv.forEach((arg, i) => {
-    if (arg.startsWith('--project='))
-      selected.push(arg.slice('--project='.length));
-    else if (arg === '--project' && argv[i + 1]) selected.push(argv[i + 1]);
-  });
-  return selected.length === 0 || selected.includes('admin-chromium');
+export function recordedSelectedProjects(): string[] | null {
+  const value: unknown = (globalThis as Record<symbol, unknown>)[
+    SELECTED_PROJECTS_KEY
+  ];
+  return Array.isArray(value) && value.every((p) => typeof p === 'string')
+    ? [...value]
+    : null;
 }
 
 /**
@@ -93,13 +101,24 @@ async function runAdminApiCheck(deps: AwsTeardownDeps): Promise<void> {
   const email = deps.env.TEST_ADMIN_EMAIL;
   const password = deps.env.TEST_ADMIN_PASSWORD;
   const required = adminApiCheckRequired(deps.env);
-  if (!required && !deps.adminProjectSelected) {
-    // 公開側だけの実行 (--project=chromium)。手元で管理者の認証情報を export して
-    // いても admin API には触れない。
-    deps.log(
-      'ℹ️  admin-chromium is not selected. Skipping the admin API check.'
-    );
-    return;
+  // 規則:
+  // - required (deploy.yml の Admin ステップ) は、選択に関係なく必ず検査する
+  //   (公開側だけの実行に required を付けた場合も検査し、認証情報が無ければ失敗)。
+  // - required でなければ、admin-chromium に実際にテストが割り当てられたときだけ検査する。
+  // - 選択を判定できない (安全なレポーターが動いていない) ときは、検査を飛ばして
+  //   成功させないよう失敗にする。
+  if (!required) {
+    if (deps.selectedProjects === null) {
+      throw new SafeE2EError(
+        'config',
+        'Could not determine which Playwright projects ran (the safe reporter of playwright.aws.config.ts did not record them); refusing to skip the admin API check silently. Set E2E_ADMIN_API_CHECK=required or run with the configured reporter.'
+      );
+    }
+    if (!deps.selectedProjects.includes(ADMIN_PROJECT_NAME)) {
+      // 公開側だけの実行。手元で管理者の認証情報を export していても admin API には触れない。
+      deps.log('ℹ️  admin-chromium did not run. Skipping the admin API check.');
+      return;
+    }
   }
   if (!email || !password) {
     if (required) {
@@ -159,7 +178,7 @@ async function globalTeardown(config: FullConfig) {
   if (process.env.VITE_ENABLE_MSW_MOCK === 'false') {
     await verifyAwsAdminApi({
       env: process.env,
-      adminProjectSelected: adminProjectSelected(process.argv),
+      selectedProjects: recordedSelectedProjects(),
       adminBaseURL: resolveAdminBaseURL(config),
       obtainSession: obtainAdminSession,
       createClient: createAdminApiClient,

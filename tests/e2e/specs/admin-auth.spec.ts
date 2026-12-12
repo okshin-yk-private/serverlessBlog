@@ -1,4 +1,9 @@
 import { test, expect } from '../fixtures/csp';
+import {
+  ADMIN_SESSION_TOKEN_KEY,
+  assertApiSharesAdminOrigin,
+  resolveApiBase,
+} from '../utils/adminAuth';
 
 /**
  * 管理画面認証フローの最小限E2Eテスト
@@ -58,6 +63,37 @@ test.describe('Admin Authentication - Minimal E2E', () => {
     // Assert: ダッシュボードにリダイレクトされることを確認
     await page.waitForURL('**/dashboard', { timeout: 10000 });
     expect(page.url()).toContain('/dashboard');
+
+    // 実環境では、ログインしたブラウザ自身 (DEV ゲート Cookie + Bearer) から admin API が
+    // 成功することまで確かめる。画面遷移だけでは、Cookie を失った画面の API 呼び出しが
+    // CloudFront で 401 になっていても成功に見える。global-teardown の一覧検査は
+    // 別ブラウザでの独立ログインなので、この確認の代わりにはならない。
+    if (process.env.VITE_ENABLE_MSW_MOCK === 'false') {
+      const adminBase = (test.info().project.use.baseURL ?? '').replace(
+        /\/*$/,
+        '/'
+      );
+      const apiBase = resolveApiBase(adminBase);
+      assertApiSharesAdminOrigin(adminBase, apiBase);
+      const status = await page.evaluate(
+        async ({ url, key }) => {
+          const token = sessionStorage.getItem(key);
+          if (!token) return -1;
+          const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${token}` },
+            credentials: 'same-origin',
+            redirect: 'manual',
+          });
+          return res.status;
+        },
+        {
+          url: `${apiBase}/admin/posts?publishStatus=draft&limit=1`,
+          key: ADMIN_SESSION_TOKEN_KEY,
+        }
+      );
+      // -1: トークン無し、0: リダイレクト (追わない)、401: Cookie か Bearer の欠落
+      expect(status, 'admin API status from the logged-in browser').toBe(200);
+    }
   });
 
   test('should show error message with invalid credentials', async ({

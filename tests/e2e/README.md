@@ -150,19 +150,40 @@ BASE_URL=https://your-dev-site.com bun run test:e2e:aws:public
 BASE_URL=https://your-dev-site.com bun run test:e2e:aws:admin
 ```
 
-実環境用設定 (`playwright.aws.config.ts`) は資格情報を保存しないよう、標準の html / json /
-junit レポーターと trace・video・screenshot を使わない。結果は端末と
-`playwright-report-aws/summary.json` (テスト名・状態・所要時間・伏せたエラーのみ、
-`tests/e2e/utils/safeReporter.ts`) に出る。失敗したテストごとに Playwright が書く
-`error-context.md` (エラー文と、入力欄の値を含むページスナップショット) も残さない:
-スナップショットは `PLAYWRIGHT_NO_COPY_PROMPT=1` で止め、一時出力先 `test-results/aws/`
-は実行後にレポーターが削除する。Basic 認証は対象オリジンに限定した
-`httpCredentials` で渡し、Cognito など他オリジンには送らない。
-spec のログイン (`pages/AdminLoginPage.ts`) も実環境 (`VITE_ENABLE_MSW_MOCK=false`) では
-global-teardown と同じ確認 (`utils/devAuth.ts`) を行う: 開く前にログイン URL の転送先を
-自動追従なしで確かめ、admin オリジン外へのトップレベル遷移を送信前に中止し、メール・
-パスワードの入力と送信の直前にページが admin オリジン上にあることを確かめる。外れていれば
-入力せずにテストを失敗させる。MSW のローカル実行ではこの確認を行わない。
+実環境用設定 (`playwright.aws.config.ts`) の出力と送信先:
+
+- **保存物**: 標準の html / json / junit レポーターと trace・video・screenshot を使わない。
+  結果は端末とサマリー JSON (テスト名・状態・所要時間・伏せたエラーのみ、
+  `tests/e2e/utils/safeReporter.ts`) だけ。サマリーの既定の出力先は
+  `playwright-report-aws/summary.json` で、`E2E_SAFE_SUMMARY_FILE` で実行ごとに変えられる。
+  レポーターは開始時にそのファイルを消し、onBegin で `status: "running"` を書き、終了時に
+  最終結果へ置き換える (開始前に失敗した実行はファイル無し、中断した実行は running のまま)。
+  エラー文は既知の資格情報と Bearer/Basic/Cookie の形を伏せてから 2000 文字に切り詰める。
+  失敗したテストごとに Playwright が書く `error-context.md` (入力欄の値を含むページ
+  スナップショット) は `PLAYWRIGHT_NO_COPY_PROMPT=1` で止め、一時出力先 `test-results/aws/`
+  は実行後にレポーターが削除する。`--reporter` で別のレポーターに差し替えた実行や、
+  デバッグ用に trace を有効にした実行は、この保証の対象外。
+- **接続確認 (global-setup)**: ブラウザを使わず、公開側 baseURL のオリジン直下へ GET を 1 回
+  だけ送る。リダイレクトは追わず、Basic はそのオリジンに限定した `httpCredentials` で渡す。
+  出力は HTTP 状態だけ (URL・元の例外は出さない)。失敗してもテストは止めない。
+- **Basic 認証**: 各プロジェクトも、対象オリジンに限定した `httpCredentials` で渡す
+  (401 チャレンジにだけ応答する)。`extraHTTPHeaders` は使わない。
+- **admin のブラウザ (spec と global-teardown のログイン)**: 実環境
+  (`VITE_ENABLE_MSW_MOCK=false`) では、最初の遷移より前に `utils/devAuth.ts` の境界を
+  コンテキストに設定する。DEV ゲート Cookie はホスト限定でポートを区別しないため、
+  - admin オリジンへのリクエストは Node 側から自動追従なしで送り、3xx をブラウザへ渡さない。
+    転送先は実際の応答で 1 段ずつ確かめ、admin オリジン外なら送信前に中止する
+    (事前確認と実際の遷移で応答が異なっても同じ)
+  - 同じホストの別ポート・別スキームへのリクエストは、画面遷移もサブリソースも送信前に中止する
+  - https の `*.amazonaws.com` (Cognito・画像バケット。admin の CSP と同じ範囲) だけはブラウザに
+    そのまま送らせる。それ以外のホストへのリクエストは中止する
+  - 中止したリクエストが 1 件でもあれば、メール・パスワードを入力せずにテストを失敗させる。
+    入力と送信の直前にもページが admin オリジン上にあることを確かめる
+  - Service Worker は route を迂回するので admin プロジェクトでは `serviceWorkers: 'block'`
+  - MSW のローカル実行ではこの境界を設定しない
+- **admin spec の API 確認**: ログイン成功テストは、画面遷移に加えて、ログインしたブラウザ
+  自身 (DEV ゲート Cookie + Bearer) から `GET /admin/posts` が 200 になることを確かめる。
+  `clearCredentials` は DEV ゲート Cookie を残す (消すと画面の API 呼び出しが 401 になる)。
 
 ### UIモード・デバッグ
 
@@ -189,18 +210,24 @@ bun run test:e2e:admin:ui     # 管理画面UIモード
     `__Host-dev-access` Cookie で admin API (`GET /admin/posts`、下書き・公開済みの全ページ) を呼ぶ。
     DEV は `/api/*` にも Basic か この Cookie を要求するため、Bearer だけでは 401 になる
   - 入力・トークン・Cookie は admin と同じオリジン (scheme・ホスト・ポート) にだけ渡す。
-    ログイン URL が別オリジン (同じホストの別ポートを含む) へ転送されたら、ブラウザを遷移させず
-    入力前に中止する。トークン取得前にも admin オリジン上のダッシュボードにいることを確かめる。
-    API は各リクエストの送信前に admin オリジンと API パスを確かめ、リダイレクトは追わない
+    ログイン用ブラウザには上記「admin のブラウザ」の境界を設定し、中止したリクエストがあれば
+    入力前・トークン取得前に止める。トークン取得前にも admin オリジン上のダッシュボードに
+    いることを確かめる。API は各リクエストの送信前に admin オリジンと API パスを確かめ、
+    リダイレクトは追わない
   - 失敗時のエラーは段階・パス・HTTP 状態だけにし、Bearer・Cookie・入力値を含みうる元の例外は
     出さない (`tests/e2e/utils/safeErrors.ts`)
   - いつ検査するか:
+    「実行したプロジェクト」は、Playwright が実際にテストを割り当てたプロジェクト
+    (`safeReporter` が onBegin で記録)。`--project` の複数指定・ワイルドカード・大文字小文字の
+    違い・ファイル指定による絞り込みは Playwright 自身の解決結果に従う。
+
     | 条件 | 動作 |
     |---|---|
-    | `--project=chromium` だけの実行 (公開側) | 検査しない (管理者の認証情報があっても admin API に触れない) |
-    | admin-chromium を含む実行で `TEST_ADMIN_EMAIL` / `TEST_ADMIN_PASSWORD` の片方でも未設定 | skip (終了 0) |
-    | `E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップ) で認証情報が欠けている | admin-auth のログイン成功テストと teardown が失敗 (非ゼロ) |
-    | ログイン失敗・別オリジン・Cookie 未発行・一覧の 401 / 3xx / 通信切断 / 形式不正 | throw し Playwright が非ゼロで終了 |
+    | `E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップ) | 実行したプロジェクトに関係なく必ず検査する。認証情報が欠けていれば admin-auth のログイン成功テストと teardown が失敗 (非ゼロ)。公開側だけの実行に付けた場合も検査する |
+    | required なし、admin-chromium にテストが割り当てられなかった (公開側だけ) | 検査しない (管理者の認証情報があっても admin API に触れない) |
+    | required なし、admin-chromium を実行、`TEST_ADMIN_EMAIL` / `TEST_ADMIN_PASSWORD` の片方でも未設定 | skip (終了 0。手元での実行用) |
+    | required なし、実行したプロジェクトが分からない (`--reporter` で安全なレポーターを差し替えた等) | 検査を飛ばして成功させず、失敗 (非ゼロ) |
+    | ログイン失敗・境界外への送信を中止・Cookie 未発行・一覧の 401 / 3xx / 通信切断 / 形式不正 | throw し Playwright が非ゼロで終了 |
   - 残っている `[E2E-TEST]` 記事は件数だけ表示する。削除は下記 CLI で明示的に行う
 - 明示的な掃除: `bun run cleanup:test-data` (`tests/e2e/cleanup-test-data.ts`)
   - `global-teardown.ts` と同じログイン・API クライアント (`utils/adminAuth.ts`) を使い、
@@ -293,7 +320,8 @@ export TEST_ADMIN_EMAIL=$(aws ssm get-parameter --name /serverless-blog/dev/e2e/
 export TEST_ADMIN_PASSWORD=$(aws ssm get-parameter --name /serverless-blog/dev/e2e/admin-password --with-decryption --query Parameter.Value --output text)
 ```
 
-未設定の場合、ログインを要するテストは失敗ではなく skip される。
+未設定の場合、ログインを要するテストは失敗ではなく skip される。ただし
+`E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップが設定) のときは skip せず失敗する。
 
 ## CI/CD統合
 
@@ -326,7 +354,10 @@ post-deploy-e2e-dev
 方が適した層であり、PR CI 側で全 spec がゲートされているため実環境では二重に持たない。
 
 デプロイ後検証は読み取りのみで、`global-teardown.ts` は認証済み admin 一覧の取得を検査するだけ
-(失敗すると Admin ステップが非ゼロで落ちる)。`[E2E-TEST]` データは削除しない。
+(失敗すると Admin ステップが非ゼロで落ちる)。各ステップは `E2E_SAFE_SUMMARY_FILE` で
+`$RUNNER_TEMP/e2e-safe-summary/{public,admin}.json` に書き、そのファイルだけを
+`e2e-summary-{public,admin}-attempt-<試行番号>` としてアップロードする (開始前に失敗した
+ステップは何も上げない)。`[E2E-TEST]` データは削除しない。
 掃除は `bun run cleanup:test-data` で明示的に行う (DEV 専用ガード・`--dry-run` は上記「テストデータ管理」参照)。
 
 #### 実環境に接続しないローカル再現
@@ -334,10 +365,16 @@ post-deploy-e2e-dev
 DEV の CloudFront ゲート (Basic または `__Host-dev-access` Cookie) を模したローカル HTTP
 サーバーと架空の値で、teardown / CLI の認証経路・失敗時の動作・出力の安全性を確かめられる。
 実環境・実認証情報は不要 (CLI と Chromium はループバックの模擬サーバーにだけ接続する)。
+`e2e-admin-auth` / `e2e-cleanup` は Chromium を起動するので、先に
+`bunx playwright install chromium` が必要 (PR CI の lint ジョブは自分で導入する。
+ブラウザが無い場合は skip ではなく失敗する)。
 
 ```bash
 bun test tests/config/e2e-admin-auth.test.ts \
+  tests/config/e2e-global-setup.test.ts \
   tests/config/e2e-global-teardown.test.ts \
+  tests/config/e2e-project-selection.test.ts \
+  tests/config/ci-secure.test.ts \
   tests/config/e2e-cleanup.test.ts \
   tests/config/e2e-aws-cleanup.test.ts \
   tests/config/cleanup-test-data-runner.test.ts \
@@ -346,28 +383,38 @@ bun test tests/config/e2e-admin-auth.test.ts \
 
 - `e2e-admin-auth.test.ts`: 実 Playwright で、Bearer だけなら 401、Cookie 付きなら成功。
   別ホスト・同じホストの別ポート・API パス外への送信を送信前に拒否、リダイレクトを追わない、
-  読み取り専用で DELETE を送らない、通信切断の例外に Bearer/Cookie が残らない。実 Chromium で
-  ログイン URL が別ポートへ転送されたら入力前に中止し、転送先へ何も送らない。
-  `utils/devAuth.ts` の転送確認・遷移遮断と、`AdminLoginPage` の入力前確認の配線
+  読み取り専用で DELETE を送らない、通信切断の例外に Bearer/Cookie が残らない。実 Chromium で、
+  実際の遷移だけで現れる別ポートへの転送、admin オリジン内の転送の次の段での別ポート転送、
+  同じホストの別ポートへのサブリソース (直接・転送経由)、別ポート・別ホストへの直接遷移の
+  どれでも転送先へ何も送らない (`utils/devAuth.ts`)。`AdminLoginPage` の境界設定・入力前確認・
+  DEV ゲート Cookie を残す `clearCredentials` の配線
+- `e2e-global-setup.test.ts`: 接続確認が Basic をオリジン直下の 1 回にだけ付け、サブリソースや
+  別ポート・別ホストへの転送先に送らない。失敗時に URL・元の例外を出さない
+- `e2e-project-selection.test.ts`: 実際の Playwright ランナーで、`--project` の複数指定・
+  ワイルドカード・大文字小文字・ファイル絞り込み・公開側だけ・required・レポーター差し替えの
+  各場合に、admin API 検査を行うかが実行したプロジェクトと一致する
+- `ci-secure.test.ts`: PR CI の lint ジョブが tests/config より前に Chromium を導入する
 - `e2e-global-teardown.test.ts`: 成功時に削除しない、401・通信切断・ログイン失敗で安全な例外を
   投げる、`E2E_ADMIN_API_CHECK=required` で認証情報の欠落を失敗にする、公開側だけの実行では
-  admin API に触れない
+  admin API に触れない、実行したプロジェクトが分からなければ失敗する
 - `e2e-aws-cleanup.test.ts` / `cleanup-test-data-runner.test.ts`: ID 欠落・不正なパス成分・
   ページ循環・上限到達・一覧の取得失敗で DELETE 0 件、DELETE は 204 だけを成功とし、200・拒否・
   全失敗・結果不明 (再試行なし) を区別して返す
 - `e2e-cleanup.test.ts`: 実際の CLI を模擬 DEV に対して起動し、一覧中の切断で DELETE 0 件・
   終了 1、DELETE の切断で「結果不明」と終了 1、200 HTML で終了 1、どの場合も出力に架空の
-  資格情報が残らない
-- `e2e-report-safety.test.ts`: 伏せ字処理、安全なレポーターの端末出力と summary.json、
-  実環境用設定 (レポーター・trace 無効・error-context.md を残さない・オリジン限定の Basic)、
-  deploy.yml の Admin ステップ
+  資格情報が残らない。不正な URL・`CLEANUP_TARGET_ENV`・prd ホストの設定ミスは入力値を
+  表示せずに拒否する
+- `e2e-report-safety.test.ts`: 伏せ字処理 (切り詰め位置をまたぐ値を含む)、安全なレポーターの
+  端末出力とサマリー (開始時の削除・running・最終結果)、実環境用設定 (レポーター・trace 無効・
+  error-context.md を残さない・オリジン限定の Basic・Service Worker 無効)、deploy.yml が
+  各ステップの新しいサマリーファイルだけをアップロードすること
 
 ## トラブルシューティング
 
 ### テストが失敗する場合
 
 1. **スクリーンショットを確認**: `test-results/` に保存 (ローカル・MSW 設定。実環境用設定は保存しない)
-2. **トレースを確認**: `playwright-report/` のHTMLレポート (同上。実環境は `playwright-report-aws/summary.json`)
+2. **トレースを確認**: `playwright-report/` のHTMLレポート (同上。実環境はサマリー JSON だけ。CI では `e2e-summary-*` アーティファクト)
 3. **デバッグモード**: `bun run test:e2e:debug`
 
 ### 実環境テストの認証エラー

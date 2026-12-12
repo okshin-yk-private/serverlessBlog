@@ -16,8 +16,8 @@ import {
 } from '../e2e/utils/adminAuth';
 import { verifyAdminPostList } from '../e2e/utils/awsCleanup';
 import {
-  blockForeignNavigation,
-  loginRedirectsStayOnAdmin,
+  classifyRequest,
+  guardAdminBrowserContext,
 } from '../e2e/utils/devAuth';
 import { SafeE2EError } from '../e2e/utils/safeErrors';
 
@@ -47,7 +47,15 @@ type Seen = {
 };
 
 const seen: Seen[] = [];
-let mode: 'normal' | 'foreignLogin' | 'reset' | 'html' = 'normal';
+let mode:
+  | 'normal'
+  | 'foreignLogin'
+  | 'secondRedirect'
+  | 'hopChain'
+  | 'subresources'
+  | 'reset'
+  | 'html' = 'normal';
+let loginRequests = 0;
 const servers: http.Server[] = [];
 let adminURL: string;
 let otherHostURL: string;
@@ -115,12 +123,37 @@ beforeAll(async () => {
             'set-cookie': `${DEV_SESSION_COOKIE_NAME}=${SESSION_VALUE}; Path=/; Secure; HttpOnly; SameSite=Strict`,
           }
         : {};
+      const toOtherPort = (path: string) => {
+        res.writeHead(302, { ...cookie, location: `${otherPortURL}${path}` });
+        res.end();
+      };
+      if (url.pathname.endsWith('/login')) loginRequests++;
       if (mode === 'foreignLogin' && url.pathname.endsWith('/login')) {
-        res.writeHead(302, {
-          ...cookie,
-          location: `${otherPortURL}/admin/login`,
-        });
-        return res.end();
+        return toOtherPort('/admin/login');
+      }
+      // 事前確認などで先に 1 回だけ正常に応答し、その後のリクエストだけ別ポートへ転送する
+      if (
+        mode === 'secondRedirect' &&
+        url.pathname.endsWith('/login') &&
+        loginRequests > 1
+      ) {
+        return toOtherPort('/admin/login');
+      }
+      // admin オリジン内の転送の次の段で別ポートへ転送する
+      if (mode === 'hopChain') {
+        if (url.pathname === '/admin/hop') {
+          res.writeHead(302, { ...cookie, location: '/admin/login' });
+          return res.end();
+        }
+        if (url.pathname.endsWith('/login')) return toOtherPort('/admin/login');
+      }
+      if (url.pathname === '/admin/img-redirect') return toOtherPort('/img');
+      if (mode === 'subresources' && url.pathname.endsWith('/login')) {
+        return page(
+          res,
+          `${loginHtml}<img src="${otherPortURL}/logo"><img src="/admin/img-redirect">`,
+          cookie
+        );
       }
       return page(
         res,
@@ -439,76 +472,177 @@ describe('obtainAdminSession (local HTTP, Chromium)', () => {
   }, 30000);
 });
 
-describe('devAuth helpers shared with the spec login (local HTTP, Chromium)', () => {
-  test('loginRedirectsStayOnAdmin checks each redirect hop without following it', async () => {
+describe('guardAdminBrowserContext (local HTTP, Chromium)', () => {
+  test('classifyRequest: admin origin, allowed AWS endpoints, everything else blocked', () => {
+    const admin = 'https://dev.example.test/admin/';
+    expect(classifyRequest('https://dev.example.test/api/x', admin)).toBe(
+      'admin'
+    );
+    expect(
+      classifyRequest(
+        'https://cognito-idp.ap-northeast-1.amazonaws.com/',
+        admin
+      )
+    ).toBe('external');
+    expect(
+      classifyRequest('https://bucket.s3.ap-northeast-1.amazonaws.com/a', admin)
+    ).toBe('external');
+    // 同じホストの別ポート・別スキーム (ホスト限定 Cookie が送られる)
+    expect(classifyRequest('https://dev.example.test:8443/x', admin)).toBe(
+      'block'
+    );
+    expect(classifyRequest('http://dev.example.test/x', admin)).toBe('block');
+    // 似た名前・平文・ポート付きの AWS 名、その他のホスト
+    expect(classifyRequest('https://amazonaws.com.evil.test/', admin)).toBe(
+      'block'
+    );
+    expect(
+      classifyRequest('http://cognito-idp.ap-northeast-1.amazonaws.com/', admin)
+    ).toBe('block');
+    expect(
+      classifyRequest(
+        'https://cognito-idp.ap-northeast-1.amazonaws.com:8443/',
+        admin
+      )
+    ).toBe('block');
+    expect(classifyRequest('https://cdn.example.org/a.js', admin)).toBe(
+      'block'
+    );
+    expect(classifyRequest('not a url', admin)).toBe('block');
+  });
+
+  async function guarded<T>(
+    fn: (
+      pg: import('@playwright/test').Page,
+      guard: Awaited<ReturnType<typeof guardAdminBrowserContext>>
+    ) => Promise<T>
+  ): Promise<T> {
     const browser = await chromium.launch();
     try {
       const context = await browser.newContext({
+        serviceWorkers: 'block',
         httpCredentials: {
           username: BASIC_USER,
           password: BASIC_PASS,
           origin: adminURL,
         },
       });
-      const admin = `${adminURL}/admin/`;
-      seen.length = 0;
-      mode = 'normal';
-      expect(
-        await loginRedirectsStayOnAdmin(context, `${admin}login`, admin)
-      ).toBe(true);
-      mode = 'foreignLogin';
-      expect(
-        await loginRedirectsStayOnAdmin(context, `${admin}login`, admin)
-      ).toBe(false);
-      // 開始 URL が admin 外なら送信しない
-      expect(
-        await loginRedirectsStayOnAdmin(
-          context,
-          `${otherPortURL}/admin/login`,
-          admin
-        )
-      ).toBe(false);
-      expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
+      const guard = await guardAdminBrowserContext(
+        context,
+        `${adminURL}/admin/`
+      );
+      return await fn(await context.newPage(), guard);
     } finally {
       mode = 'normal';
       await browser.close();
     }
+  }
+
+  test('a normal login page loads through the guard and keeps the DEV cookie on the admin origin', async () => {
+    mode = 'normal';
+    seen.length = 0;
+    await guarded(async (pg, guard) => {
+      await pg.goto(`${adminURL}/admin/login`);
+      await pg.goto(`${adminURL}/admin/login`);
+      expect(guard.violated()).toBe(false);
+      expect(await pg.locator('[data-testid=email-input]').count()).toBe(1);
+      // 2 回目は Cookie だけで通る (ログイン時に発行された DEV ゲート Cookie を保持している)
+      const admin = seen.filter((x) => x.server === 'admin');
+      expect(admin.some((x) => x.cookie?.includes(SESSION_VALUE))).toBe(true);
+    });
+    expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
   }, 30000);
 
-  test('blockForeignNavigation aborts a top-level navigation to another port before it is sent', async () => {
-    const browser = await chromium.launch();
-    try {
-      const context = await browser.newContext();
-      const nav = await blockForeignNavigation(context, `${adminURL}/admin/`);
-      const pg = await context.newPage();
-      seen.length = 0;
+  test('a redirect that appears only on the actual navigation is not followed (no cookie to the other port)', async () => {
+    mode = 'secondRedirect';
+    loginRequests = 0;
+    seen.length = 0;
+    await guarded(async (pg, guard) => {
+      // 1 回目は正常 (旧実装ならここで「確認済み」になっていた)
+      await pg.goto(`${adminURL}/admin/login`);
+      expect(guard.violated()).toBe(false);
+      // 2 回目の実際の遷移で別ポートへの 302 が返る
+      await pg.goto(`${adminURL}/admin/login`).catch(() => undefined);
+      expect(guard.violations().navigation).toBe(1);
+    });
+    expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
+  }, 30000);
+
+  test('an in-origin redirect whose next hop leaves the origin is checked hop by hop', async () => {
+    mode = 'hopChain';
+    seen.length = 0;
+    await guarded(async (pg, guard) => {
+      await pg.goto(`${adminURL}/admin/hop`).catch(() => undefined);
+      await pg.waitForTimeout(300);
+      expect(guard.violated()).toBe(true);
+    });
+    expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
+  }, 30000);
+
+  test('subresources to the same host on another port, direct or via a redirect, are not sent', async () => {
+    mode = 'subresources';
+    seen.length = 0;
+    await guarded(async (pg, guard) => {
+      await pg.goto(`${adminURL}/admin/login`);
+      await pg.waitForLoadState('load');
+      expect(guard.violations().subresource).toBe(2);
+      expect(guard.violations().navigation).toBe(0);
+    });
+    expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
+  }, 30000);
+
+  test('a direct navigation to another port or another host is aborted before it is sent', async () => {
+    seen.length = 0;
+    await guarded(async (pg, guard) => {
       await pg.goto(`${otherPortURL}/admin/login`).catch(() => undefined);
-      expect(nav.blocked()).toBe(true);
-      expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
-    } finally {
-      await browser.close();
-    }
+      await pg.goto(`${otherHostURL}/x`).catch(() => undefined);
+      expect(guard.violations().navigation).toBe(2);
+    });
+    expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
   }, 30000);
 
-  test('AdminLoginPage checks the origin before navigating, typing and submitting (real environment only)', () => {
+  test('obtainAdminSession stops when the actual navigation (not a pre-check) redirects to another port', async () => {
+    mode = 'hopChain';
+    seen.length = 0;
+    const warnings: string[] = [];
+    const warn = console.warn;
+    console.warn = (m: string) => warnings.push(m);
+    try {
+      const result = await obtainAdminSession(
+        `${adminURL}/admin/`,
+        EMAIL,
+        PASSWORD,
+        { basicAuth: { username: BASIC_USER, password: BASIC_PASS } }
+      );
+      expect(result).toBeNull();
+    } finally {
+      console.warn = warn;
+      mode = 'normal';
+    }
+    expect(seen.filter((x) => x.server !== 'admin')).toEqual([]);
+    expectNoSecrets(warnings.join('\n'));
+  }, 30000);
+
+  test('AdminLoginPage installs the guard before the first navigation and checks before typing (real environment only)', () => {
     // spec のログインは Playwright のテストランナー (test.info()) 上でだけ動くので、
-    // 実ブラウザでの確認は README の手順 (架空サーバー) で行い、ここでは配線を固定する
+    // ブラウザでの確認は README の手順 (架空サーバー) で行い、ここでは配線を固定する
     const src = readFileSync(
       resolve(import.meta.dir, '../e2e/pages/AdminLoginPage.ts'),
       'utf8'
     );
     expect(src).toContain("process.env.VITE_ENABLE_MSW_MOCK !== 'false'");
-    expect(src).toMatch(/loginRedirectsStayOnAdmin\(/);
-    expect(src).toMatch(/blockForeignNavigation\(context, base\)/);
+    expect(src).toMatch(
+      /if \(base\) await guardFor\(this\.page\.context\(\), base\);\s*\/\/[^\n]*\n\s*await this\.goto\('\/login'\)/
+    );
+    expect(src).not.toContain('loginRedirectsStayOnAdmin');
     for (const stage of [
       'filling the form',
       'entering the email',
       'entering the password',
       'submitting the form',
     ]) {
-      expect(src).toContain(`this.assertOnAdmin('${stage}')`);
+      expect(src).toContain(`await this.assertOnAdmin('${stage}')`);
     }
-    // 入力・送信の直前に確認している
     expect(src).toMatch(
       /assertOnAdmin\('entering the email'\);\s*await this\.fill\(this\.selectors\.emailInput/
     );
@@ -517,6 +651,10 @@ describe('devAuth helpers shared with the spec login (local HTTP, Chromium)', ()
     );
     expect(src).toMatch(
       /assertOnAdmin\('submitting the form'\);\s*await this\.click\(this\.selectors\.loginButton/
+    );
+    // clearCredentials は DEV ゲート Cookie を残す
+    expect(src).toMatch(
+      /clearCredentials[\s\S]*DEV_SESSION_COOKIE_NAME[\s\S]*addCookies\(keep\)/
     );
   });
 });

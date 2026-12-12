@@ -160,7 +160,8 @@ jobs:
   lint:
     name: ESLint & Prettier Check
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    # Chromium のインストール (キャッシュ無しの初回) を含めて余裕を持たせる
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
@@ -185,6 +186,39 @@ jobs:
 
       - name: Run Prettier check
         run: bun run format:check
+
+      # tests/config の E2E 補助テスト (e2e-admin-auth / e2e-cleanup ほか) は、
+      # 送信先の境界や Cookie の扱いを実際の Chromium で確かめる。ランナーの事前配置に
+      # 頼らず、このジョブ自身でブラウザを用意する (キャッシュが空でも必ず入る)。
+      # テストを skip して通すことはしない。
+      - name: Get Playwright version
+        id: playwright-version
+        run: |
+          PLAYWRIGHT_VERSION=$(bunx playwright --version | awk '{print $2}')
+          echo "version=$PLAYWRIGHT_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright browsers and dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: bunx playwright install --with-deps chromium
+
+      - name: Install Playwright system dependencies only
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: |
+          # Disable Microsoft package repositories that may cause 403 errors
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list || true
+          sudo rm -f /etc/apt/sources.list.d/azure-cli.list || true
+          bunx playwright install-deps chromium
+
+      # Chromium が使えない場合はここで明示的に失敗させる (テスト側の skip にしない)
+      - name: Verify Chromium is available for the config tests
+        run: bun -e "const { chromium } = await import('@playwright/test'); const b = await chromium.launch(); await b.close(); console.log('chromium ok');"
 
       - name: Test CI configuration guards
         run: bun run test:unit:config

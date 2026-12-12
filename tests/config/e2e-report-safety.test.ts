@@ -18,6 +18,9 @@ import {
 import SafeReporter, {
   isPurgeableOutputDir,
   safeErrorText,
+  SELECTED_PROJECTS_KEY,
+  SUMMARY_FILE_ENV,
+  SUMMARY_LABEL_ENV,
 } from '../e2e/utils/safeReporter';
 
 /**
@@ -296,6 +299,11 @@ describe('playwright.aws.config.ts output and credentials', () => {
       expect(p.use?.extraHTTPHeaders).toBeUndefined();
     }
   });
+
+  test('the admin project blocks service workers (they would bypass the request guard)', () => {
+    const admin = config.projects?.find((p) => p.name === 'admin-chromium');
+    expect(admin?.use?.serviceWorkers).toBe('block');
+  });
 });
 
 describe('deploy.yml post-deploy E2E wiring', () => {
@@ -329,5 +337,158 @@ describe('deploy.yml post-deploy E2E wiring', () => {
     expect(config).toMatch(
       /add-mask::\$\(printf '%s:%s' "\$BASIC_USER" "\$BASIC_PASS" \| base64/
     );
+  });
+});
+
+describe('SafeReporter summary file lifecycle (per run, no stale content)', () => {
+  let dir: string;
+  const saved: Record<string, string | undefined> = {};
+  const keys = [
+    SUMMARY_FILE_ENV,
+    SUMMARY_LABEL_ENV,
+    'GITHUB_RUN_ID',
+    'GITHUB_RUN_ATTEMPT',
+    ...Object.keys(ENV),
+  ];
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'safe-summary-'));
+    for (const k of keys) saved[k] = process.env[k];
+    Object.assign(process.env, ENV);
+  });
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  function quiet<T>(fn: () => T): T {
+    const log = console.log;
+    const err = console.error;
+    console.log = () => {};
+    console.error = () => {};
+    try {
+      return fn();
+    } finally {
+      console.log = log;
+      console.error = err;
+    }
+  }
+
+  const fakeTest = (project: string) => ({
+    parent: { project: () => ({ name: project }) },
+    titlePath: () => ['', project, 'x.spec.ts', 'case'],
+    location: { file: join(ROOT, 'x.spec.ts'), line: 1 },
+  });
+
+  test('the env path wins, a stale file is removed at start, running is written at onBegin', () => {
+    const file = join(dir, 'step', 'admin.json');
+    mkdirSync(join(dir, 'step'), { recursive: true });
+    writeFileSync(file, 'STALE-MARKER-r5');
+    process.env[SUMMARY_FILE_ENV] = file;
+    process.env[SUMMARY_LABEL_ENV] = 'admin';
+    process.env.GITHUB_RUN_ID = '123';
+    process.env.GITHUB_RUN_ATTEMPT = '2';
+    const reporter = new SafeReporter({
+      outputFile: join(dir, 'ignored.json'),
+    });
+    // 開始前 (onBegin 前) に失敗した実行は、以前の内容を残さない
+    expect(existsSync(file)).toBe(false);
+    quiet(() =>
+      reporter.onBegin(
+        { rootDir: ROOT, projects: [] } as never,
+        { allTests: () => [fakeTest('admin-chromium')] } as never
+      )
+    );
+    // 中断した実行は running のまま残る
+    const running = JSON.parse(readFileSync(file, 'utf8'));
+    expect(running).toMatchObject({
+      status: 'running',
+      label: 'admin',
+      run: { id: '123', attempt: '2' },
+      selectedProjects: ['admin-chromium'],
+    });
+    expect(
+      (globalThis as Record<symbol, unknown>)[SELECTED_PROJECTS_KEY]
+    ).toEqual(['admin-chromium']);
+    quiet(() =>
+      reporter.onEnd({
+        status: 'passed',
+        startTime: new Date(0),
+        duration: 1,
+      } as never)
+    );
+    const done = readFileSync(file, 'utf8');
+    expect(done).not.toContain('STALE-MARKER-r5');
+    expect(JSON.parse(done).status).toBe('passed');
+    expect(existsSync(join(dir, 'ignored.json'))).toBe(false);
+  });
+
+  test('labels and run ids are only accepted in a safe shape', () => {
+    const file = join(dir, 'label.json');
+    process.env[SUMMARY_FILE_ENV] = file;
+    process.env[SUMMARY_LABEL_ENV] = `admin ${ENV.TEST_ADMIN_PASSWORD}`;
+    process.env.GITHUB_RUN_ID = 'not-a-number';
+    const reporter = new SafeReporter();
+    quiet(() =>
+      reporter.onEnd({
+        status: 'failed',
+        startTime: new Date(0),
+        duration: 1,
+      } as never)
+    );
+    const text = readFileSync(file, 'utf8');
+    expectClean(text);
+    expect(JSON.parse(text)).toMatchObject({ label: null, run: null });
+  });
+
+  test('secrets crossing the truncation boundary are redacted before truncating', () => {
+    const secrets = secretValuesFromEnv(ENV);
+    for (const offset of [1, 4, 10, ENV.TEST_ADMIN_PASSWORD.length - 1]) {
+      const message = `${'x'.repeat(2000 - offset)}${ENV.TEST_ADMIN_PASSWORD}`;
+      const text = safeErrorText({ message }, secrets);
+      expect(text.length).toBeLessThanOrEqual(2000);
+      expect(text).not.toContain(ENV.TEST_ADMIN_PASSWORD.slice(0, offset));
+    }
+  });
+});
+
+describe('deploy.yml uploads only the summary each step wrote', () => {
+  const yml = readFileSync(
+    resolve(ROOT, '.github/workflows/deploy.yml'),
+    'utf8'
+  );
+  const step = (name: string) => {
+    const start = yml.indexOf(`- name: ${name}`);
+    expect(start).toBeGreaterThan(-1);
+    const next = yml.indexOf('\n      - name:', start + 1);
+    return yml.slice(start, next === -1 ? undefined : next);
+  };
+
+  for (const [kind, label] of [
+    ['Public', 'public'],
+    ['Admin', 'admin'],
+  ] as const) {
+    test(`${kind}: a dedicated summary file is cleared, written and uploaded alone`, () => {
+      const file = `\${{ runner.temp }}/e2e-safe-summary/${label}.json`;
+      const run = step(`Run Post-Deploy E2E Tests (${kind})`);
+      expect(run).toContain(`E2E_SAFE_SUMMARY_FILE: ${file}`);
+      expect(run).toContain(`E2E_SUMMARY_LABEL: ${label}`);
+      expect(run).toMatch(/rm -f "\$E2E_SAFE_SUMMARY_FILE"\s*\n\s*bun run /);
+      const upload = step(`Upload ${kind} E2E Test Summary`);
+      expect(upload).toContain(`path: ${file}`);
+      expect(upload).toContain(
+        `name: e2e-summary-${label}-attempt-\${{ github.run_attempt }}`
+      );
+      expect(upload).toContain('if-no-files-found: warn');
+      expect(upload).toContain('if: always()');
+      // 共有ディレクトリ (以前の HTML や他ステップの結果) はアップロードしない
+      expect(upload).not.toContain('playwright-report-aws');
+    });
+  }
+
+  test('no step uploads the shared playwright-report-aws directory', () => {
+    expect(yml).not.toMatch(/path:\s*playwright-report-aws/);
   });
 });

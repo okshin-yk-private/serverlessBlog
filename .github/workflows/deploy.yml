@@ -1298,27 +1298,34 @@ jobs:
           fi
           echo "✓ BASE_URL resolved"
 
+      # playwright.aws.config.ts は資格情報を含みうる html / json レポートや trace を
+      # 出さず、合否と伏せたエラーだけのサマリー JSON を書く
+      # (tests/e2e/utils/safeReporter.ts)。出力先は E2E_SAFE_SUMMARY_FILE で
+      # ステップごとに別ファイルにし、アップロードはそのファイルだけを対象にする
+      # (playwright-report-aws/ の既存ファイルや他ステップの結果を含めない)。
+      # レポーターは開始時に同じファイルを消して status: running を書き、終了時に
+      # 最終結果へ置き換える。開始前に失敗した実行はファイルが無く、アップロードは
+      # 警告だけで何も上げない。中断した実行は running のまま上がる。
       - name: Run Post-Deploy E2E Tests (Public)
-        run: bun run test:e2e:aws -- --project=chromium --workers=1
+        run: |
+          rm -f "$E2E_SAFE_SUMMARY_FILE"
+          bun run test:e2e:aws -- --project=chromium --workers=1
         env:
           CI: true
           BASE_URL: ${{ steps.config.outputs.base_url }}
           DEV_BASIC_AUTH_USERNAME: ${{ steps.config.outputs.basic_user }}
           DEV_BASIC_AUTH_PASSWORD: ${{ steps.config.outputs.basic_pass }}
           VITE_ENABLE_MSW_MOCK: 'false'
+          E2E_SAFE_SUMMARY_FILE: ${{ runner.temp }}/e2e-safe-summary/public.json
+          E2E_SUMMARY_LABEL: public
 
-      # playwright.aws.config.ts は資格情報を含みうる html / json レポートや trace を
-      # 出さず、合否と伏せたエラーだけの summary.json を playwright-report-aws/ に書く
-      # (tests/e2e/utils/safeReporter.ts)。この出力先は
-      # chromium / admin-chromium 両プロジェクトで共有されている。次のステップで
-      # admin スイートを実行すると同じディレクトリが上書きされるため、この
-      # Public 実行分は admin を走らせる前に必ずアップロードしておく。
-      - name: Upload Public E2E Test Report
+      - name: Upload Public E2E Test Summary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: playwright-report-aws-public
-          path: playwright-report-aws/
+          name: e2e-summary-public-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-safe-summary/public.json
+          if-no-files-found: warn
           retention-days: 3
 
       # デプロイされた admin が実際に動くかの smoke (admin-auth のみ)。
@@ -1329,7 +1336,9 @@ jobs:
       # public 側と同じく continue-on-error は付けない。post-deploy 検証が
       # 落ちたなら、そのデプロイは検証できていないという意味なのでジョブを落とす。
       - name: Run Post-Deploy E2E Tests (Admin)
-        run: bun run test:e2e:aws:admin -- --workers=1
+        run: |
+          rm -f "$E2E_SAFE_SUMMARY_FILE"
+          bun run test:e2e:aws:admin -- --workers=1
         env:
           CI: true
           BASE_URL: ${{ steps.config.outputs.base_url }}
@@ -1342,13 +1351,16 @@ jobs:
           # admin-auth.spec のログイン成功テストと global-teardown の認証済み一覧検査
           # (読み取りのみ・削除なし) が未実施のまま緑になるのを防ぐ。
           E2E_ADMIN_API_CHECK: required
+          E2E_SAFE_SUMMARY_FILE: ${{ runner.temp }}/e2e-safe-summary/admin.json
+          E2E_SUMMARY_LABEL: admin
 
-      - name: Upload Admin E2E Test Report
+      - name: Upload Admin E2E Test Summary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: playwright-report-aws-admin
-          path: playwright-report-aws/
+          name: e2e-summary-admin-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-safe-summary/admin.json
+          if-no-files-found: warn
           retention-days: 3
 
       # 手動で確認していた公開契約 (#683: API/RSS が内部フィールドを漏らさない、

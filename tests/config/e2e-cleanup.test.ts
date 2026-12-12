@@ -204,6 +204,28 @@ describe('cleanup-test-data CLI against a local fake DEV (fictional values)', ()
     expect(requests).toEqual([]);
     expectNoSecrets(output);
   }, 15000);
+
+  test('configuration mistakes are refused without echoing the raw input', async () => {
+    // 設定ミスの生入力 (クエリ等に何が入るか分からない) を端末に出さない
+    const marker = 'fake-marker-in-config-c9';
+    const cases: Record<string, string>[] = [
+      { BASE_URL: `http://[invalid-${marker}` },
+      { CLEANUP_TARGET_ENV: `prod-${marker}` },
+      { BASE_URL: `https://boneofmyfallacy.net/?token=${marker}` },
+      { VITE_API_BASE_URL: `http://[invalid-${marker}` },
+    ];
+    for (const over of cases) {
+      requests.length = 0;
+      const { exitCode, output } = await runCli(['--dry-run'], {
+        ...fakeEnv(),
+        ...over,
+      });
+      expect(exitCode).not.toBe(0);
+      expect(output).not.toContain(marker);
+      expect(requests).toEqual([]);
+      expectNoSecrets(output);
+    }
+  }, 30000);
 });
 
 function report(over: Partial<RunCleanupReport> = {}): RunCleanupReport {

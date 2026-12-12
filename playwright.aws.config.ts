@@ -39,7 +39,7 @@ function basicCredentials(baseURL: string) {
  * - 標準の html / json / junit レポーター、trace・video・screenshot は、入力値
  *   (管理者のメール・パスワード)・設定・送信ヘッダーを保存するため使わない。
  *   合否と伏せたエラーだけを utils/safeReporter.ts が端末と
- *   playwright-report-aws/summary.json に出す。失敗時に Playwright が書く
+ *   playwright-report-aws/summary.json (E2E_SAFE_SUMMARY_FILE で実行ごとに変更可) に出す。失敗時に Playwright が書く
  *   error-context.md はページスナップショットを止め、出力先ごと実行後に削除する。
  *
  * テストデータ:
@@ -142,6 +142,9 @@ export default defineConfig({
         baseURL: adminBaseURL,
         // DEV環境Basic認証 (admin のオリジンに限定)
         httpCredentials: basicCredentials(adminBaseURL),
+        // Service Worker 経由のリクエストは route を通らず、AdminLoginPage が設定する
+        // 送信先の境界 (tests/e2e/utils/devAuth.ts) を迂回できるので使わせない
+        serviceWorkers: 'block',
         contextOptions: {
           storageState: process.env.STORAGE_STATE,
         },

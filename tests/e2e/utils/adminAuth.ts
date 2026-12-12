@@ -29,9 +29,9 @@ import {
 import { AdminLoginPage } from '../pages/AdminLoginPage';
 import type { CleanupHttpClient, CleanupHttpResponse } from './awsCleanup';
 import {
-  blockForeignNavigation,
+  DEV_SESSION_COOKIE_NAME,
+  guardAdminBrowserContext,
   isWithinAdmin,
-  loginRedirectsStayOnAdmin,
 } from './devAuth';
 import { SafeE2EError, safePath } from './safeErrors';
 
@@ -39,12 +39,11 @@ import { SafeE2EError, safePath } from './safeErrors';
 export const ADMIN_SESSION_TOKEN_KEY = 'auth_session_token';
 
 /**
- * DEV の CloudFront が Basic 認証成功時に発行する環境ゲート Cookie
- * (terraform/modules/cdn/main.tf の dev_session、検査は functions/viewer-guard.js.tftpl)。
- * Basic と Cognito の Bearer はどちらも Authorization ヘッダーを使うため、
- * Bearer を送る /api/* リクエストはこの Cookie で DEV ゲートを通る必要がある。
+ * DEV の環境ゲート Cookie 名 (utils/devAuth.ts)。Basic と Cognito の Bearer はどちらも
+ * Authorization ヘッダーを使うため、Bearer を送る /api/* リクエストはこの Cookie で
+ * DEV ゲートを通る必要がある。
  */
-export const DEV_SESSION_COOKIE_NAME = '__Host-dev-access';
+export { DEV_SESSION_COOKIE_NAME };
 
 export { isWithinAdmin };
 
@@ -117,6 +116,8 @@ export async function obtainAdminSession(
   try {
     const context = await browser.newContext({
       baseURL: adminBaseURL,
+      // Service Worker 経由のリクエストは route (送信先の境界) を通らない
+      serviceWorkers: 'block',
       // extraHTTPHeaders と違いオリジンを限定でき、Cognito や他オリジンへの
       // リクエストに Basic 認証情報を載せない。
       httpCredentials: options.basicAuth
@@ -127,29 +128,31 @@ export async function obtainAdminSession(
           }
         : undefined,
     });
-    const navigation = await blockForeignNavigation(context, adminBaseURL);
+    // 最初の遷移より前に、全リクエストの送信先の境界を設定する (utils/devAuth.ts)。
+    // admin オリジンへの転送は実際の応答で 1 段ずつ確かめ、同じホストの別ポートなど
+    // admin オリジン外 (Cognito 等の amazonaws.com を除く) へは送信前に中止する。
+    const guard = await guardAdminBrowserContext(context, adminBaseURL);
     const page = await context.newPage();
     const loginPage = new AdminLoginPage(page);
     const onAdmin = () =>
-      !navigation.blocked() && isWithinAdmin(page.url(), adminBaseURL);
+      !guard.violated() && isWithinAdmin(page.url(), adminBaseURL);
 
-    // AdminLoginPage.navigate() は baseURL からの相対 'login' を開く (BasePage.goto)
-    const loginURL = new URL('login', adminBaseURL).href;
-    if (!(await loginRedirectsStayOnAdmin(context, loginURL, adminBaseURL))) {
-      return fail('the login page redirects outside the admin origin');
-    }
     try {
       await loginPage.navigate();
     } catch {
       return fail(
-        navigation.blocked()
-          ? 'the login page redirected to another origin'
+        guard.violated()
+          ? 'a request outside the admin origin was blocked'
           : 'could not open the login page'
       );
     }
-    // 入力前: ログイン画面が admin オリジン上にあること
+    // 入力前: ログイン画面が admin オリジン上にあり、境界外への送信が無いこと
     if (!onAdmin()) {
-      return fail('the login page is not on the admin origin');
+      return fail(
+        guard.violated()
+          ? 'a request outside the admin origin was blocked'
+          : 'the login page is not on the admin origin'
+      );
     }
     try {
       await loginPage.login(email, password);
@@ -158,7 +161,11 @@ export async function obtainAdminSession(
     }
     // トークン取得前: 遷移が admin オリジン内に留まり、ダッシュボードにいること
     if (!onAdmin()) {
-      return fail('the login flow left the admin origin');
+      return fail(
+        guard.violated()
+          ? 'a request outside the admin origin was blocked'
+          : 'the login flow left the admin origin'
+      );
     }
     if (!new URL(page.url()).pathname.endsWith('/dashboard')) {
       return fail(
