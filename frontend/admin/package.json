@@ -67,7 +67,7 @@
     "source-map-js": "^1.2.2",
     "prosemirror-model": "1.25.12",
     "cross-spawn": "^7.1.1",
-    "minimatch@^10": "^11.0.8",
+    "minimatch@^11": "^11.0.10",
     "ws": "^8.23.0"
   },
   "devDependencies": {
