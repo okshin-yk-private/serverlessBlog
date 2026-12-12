@@ -45,7 +45,7 @@ export const REQUIRED_FILES = [
   'sitemap-0.xml',
 ] as const;
 const MAX_PROMOTION_ATTEMPTS = 3;
-const UPLOAD_CONCURRENCY = 8;
+const UPLOAD_CONCURRENCY = 16;
 const RELEASE_PATTERN = /^r\d+(?:-[a-z0-9][a-z0-9._-]*)?$/;
 
 export enum DeployErrorCode {

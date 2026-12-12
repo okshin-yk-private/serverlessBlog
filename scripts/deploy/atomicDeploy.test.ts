@@ -456,7 +456,7 @@ describe('atomicDeploy', () => {
 
   test('bounds parallel work and verifies every asset before documents and promotion', async () => {
     await createDist();
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 20; i++) {
       await fs.promises.writeFile(
         path.join(testDir, '_astro', `font-${i}.woff2`),
         'x'
@@ -483,7 +483,7 @@ describe('atomicDeploy', () => {
       if (!key.startsWith('_astro/') && !key.endsWith(RELEASE_PLAN_PATH))
         expect(
           [...verified].filter((k) => k.startsWith('_astro/'))
-        ).toHaveLength(13);
+        ).toHaveLength(21);
       active++;
       peak = Math.max(peak, active);
       try {
@@ -505,7 +505,7 @@ describe('atomicDeploy', () => {
       }
     });
     const kvsSend = vi.fn(async (command: unknown) => {
-      expect(verified.size).toBe(13 + REQUIRED_FILES.length + 3);
+      expect(verified.size).toBe(21 + REQUIRED_FILES.length + 3);
       expect(active).toBe(0);
       if (command instanceof DescribeKeyValueStoreCommand)
         return { ETag: 'etag' };
@@ -520,16 +520,16 @@ describe('atomicDeploy', () => {
       revision: 'r2-new',
       clients: { s3: { send: s3Send }, kvs: { send: kvsSend } },
     });
-    await vi.waitFor(() => expect(active).toBe(8));
+    await vi.waitFor(() => expect(active).toBe(16));
     expect(kvsSend).not.toHaveBeenCalled();
     release();
     expect((await pending).success).toBe(true);
-    expect(peak).toBe(8);
+    expect(peak).toBe(16);
   });
 
   test('stops scheduling after failure and drains in-flight requests before returning', async () => {
     await createDist();
-    for (let i = 0; i < 12; i++)
+    for (let i = 0; i < 20; i++)
       await fs.promises.writeFile(
         path.join(testDir, '_astro', `font-${i}.woff2`),
         'x'
@@ -584,14 +584,14 @@ describe('atomicDeploy', () => {
       returned = true;
       return result;
     });
-    await vi.waitFor(() => expect(started).toBe(8));
+    await vi.waitFor(() => expect(started).toBe(16));
     fail();
     await vi.waitFor(() => expect(failureObserved).toBe(true));
     expect(returned).toBe(false);
-    expect(started).toBe(8);
+    expect(started).toBe(16);
     drain();
     expect((await pending).success).toBe(false);
-    expect(started).toBe(8);
+    expect(started).toBe(16);
     expect(kvsSend).not.toHaveBeenCalled();
   });
 

@@ -429,6 +429,64 @@ describe('workflow permissions and wiring', () => {
       );
     });
 
+    test('Lambda builds overlap and compiler errors stop both make targets', () => {
+      fixture((dir) => {
+        put(dir, 'Makefile', read('go-functions/Makefile'));
+        put(dir, '.golangci-version', read('go-functions/.golangci-version'));
+        // Neither mock compiler can finish until the other has started.
+        put(
+          dir,
+          'go',
+          `#!/bin/sh
+set -eu
+while [ "$1" != "-o" ]; do shift; done
+if [ "$3" = "$FAIL_PACKAGE" ]; then exit 42; fi
+touch "$2.started"
+for i in $(seq 1 100); do
+  if [ -e bin/posts-get/bootstrap.started ] && [ -e bin/posts-list/bootstrap.started ]; then
+    echo "$3" > "$2"
+    exit 0
+  fi
+  sleep 0.02
+done
+exit 1
+`
+        );
+        chmodSync(join(dir, 'go'), 0o755);
+        const run = (target: string, failPackage = '') =>
+          spawnSync(
+            'make',
+            [target, 'FUNCTIONS=posts/get posts/list', 'FUNC=posts/get'],
+            {
+              cwd: dir,
+              encoding: 'utf8',
+              env: {
+                ...process.env,
+                PATH: dir + ':' + process.env.PATH,
+                FAIL_PACKAGE: failPackage,
+              },
+            }
+          );
+        const build = run('build');
+        expect(build.status, build.stderr).toBe(0);
+        for (const name of ['get', 'list']) {
+          expect(
+            readFileSync(
+              join(dir, 'bin/posts-' + name + '/bootstrap'),
+              'utf8'
+            ).trim()
+          ).toBe('./cmd/posts/' + name);
+        }
+        rmSync(join(dir, 'bin/posts-get/bootstrap'));
+        for (const target of ['build', 'build-one']) {
+          const failed = run(target, './cmd/posts/get');
+          expect(failed.status).not.toBe(0);
+          expect(failed.stdout).not.toContain('Build complete!');
+          expect(existsSync(join(dir, 'bin/posts-get/bootstrap'))).toBe(false);
+        }
+      });
+    });
+
     test('go-functions/Makefile print-functions is the single source of the function list', () => {
       const result = spawnSync(
         'make',
