@@ -110,7 +110,7 @@ E2E Test Environment
 │   │   └── mockData.ts     # テストデータ（記事 / カテゴリ）
 │   ├── utils/              # テストヘルパー
 │   ├── global-setup.ts     # グローバルセットアップ（MSW/AWS環境対応）
-│   └── global-teardown.ts  # グローバルティアダウン（記事 / カテゴリの [E2E-TEST] データを清掃）
+│   └── global-teardown.ts  # グローバルティアダウン（実環境: 認証済み admin 一覧の読み取り検査。削除しない）
 ├── playwright.config.ts       # 公開サイトテスト設定（astro preview で dist を配信）
 ├── playwright.admin.config.ts # 管理画面MSWテスト設定
 └── playwright.aws.config.ts   # 実環境テスト設定（Basic認証対応）
@@ -163,17 +163,25 @@ bun run test:e2e:admin:ui     # 管理画面UIモード
 
 ### [E2E-TEST] prefix規約
 
-実環境テストで作成されるテストデータは `[E2E-TEST]` prefixを持ちます。
+検証のために実環境へ作るデータは `[E2E-TEST]` prefix を付け、slug なしの下書きに留めます
+(公開や slug はサイト再ビルドを起動する)。`playwright.aws.config.ts` が実環境で流す spec
+(home / article / admin-auth) はデータを作りません。
 
 - 作成例: `[E2E-TEST] New Test Article`
-- `global-teardown.ts` で自動クリーンアップ
+- `global-teardown.ts` は読み取りのみの検査で、データを削除しない
   - 実 AWS 環境では admin SPA に実 UI でログイン (Amplify SRP → Cognito) し、SPA が
-    sessionStorage に置いた ID トークンで admin API を呼ぶ。`TEST_ADMIN_EMAIL` /
-    `TEST_ADMIN_PASSWORD` が未設定、またはログインがダッシュボードに到達しない
-    (TOTP MFA が必須のユーザー等) 場合は警告を出して掃除を skip する
-  - 下書き・公開済みの両方をページングして探す
+    sessionStorage に置いた ID トークンと、DEV の CloudFront がログイン時に発行する
+    `__Host-dev-access` Cookie で admin API (`GET /admin/posts`、下書き・公開済み) を呼ぶ。
+    DEV は `/api/*` にも Basic か この Cookie を要求するため、Bearer だけでは 401 になる
+  - トークンと Cookie はメモリ内だけで扱い、admin と同一オリジンにだけ送る
+    (別オリジンの `VITE_API_BASE_URL` は拒否、リダイレクトは追わない)。ログに値を出さない
+  - `TEST_ADMIN_EMAIL` / `TEST_ADMIN_PASSWORD` が未設定 (公開側だけの実行) なら検査を skip。
+    設定済みでログイン失敗・Cookie 未発行・一覧の 401 / 3xx / 想定外の応答のいずれかなら
+    throw し、Playwright が非ゼロで終了する (デプロイ後ジョブが失敗する)
+  - 残っている `[E2E-TEST]` 記事は件数だけ表示する。削除は下記 CLI で明示的に行う
 - 手動クリーンアップ: `bun run cleanup:test-data` (`tests/e2e/cleanup-test-data.ts`)
-  - `global-teardown.ts` と同じ `cleanupE2ETestData` / ログイン処理を使う CLI。
+  - `global-teardown.ts` と同じログイン・API クライアント (`utils/adminAuth.ts`) を使い、
+    `[E2E-TEST]` prefix の記事・カテゴリだけを `cleanupE2ETestData` で削除する CLI。
     記事・カテゴリの両方を API 経由で削除するので、公開記事削除時のサイト再ビルドと
     S3 画像掃除も動く (Issue #737 — 旧 `scripts/cleanup-test-data.js` は DynamoDB を
     直接叩いていたためこれらが起きなかった)
@@ -186,13 +194,18 @@ bun run test:e2e:admin:ui     # 管理画面UIモード
   - 必要な環境変数は AWS E2E / `global-teardown.ts` と共通:
     `BASE_URL` (または `ADMIN_BASE_URL`), `TEST_ADMIN_EMAIL`, `TEST_ADMIN_PASSWORD`、
     DEV の Basic 認証を使う場合は `DEV_BASIC_AUTH_USERNAME` / `DEV_BASIC_AUTH_PASSWORD`
-  - 削除せず対象の記事・カテゴリ名を表示するだけなら `bun run cleanup:test-data -- --dry-run`
+  - 記事・カテゴリの一覧取得または認証に失敗した場合は何も削除せずに終了コード 1。
+    個別の削除失敗 (部分失敗) も終了コード 1 で、失敗した ID を表示する
+  - 削除せず対象の記事・カテゴリ名を表示するだけなら `bun run cleanup:test-data -- --dry-run`。
+    実行前に必ず dry-run の一覧を確認し、自分が作ったデータだけであることを確かめる
   - 例:
     ```bash
     export CLEANUP_TARGET_ENV=dev
     export BASE_URL=$(aws ssm get-parameter --name /serverless-blog/dev/cdn/public-url --query Parameter.Value --output text)
     export TEST_ADMIN_EMAIL=$(aws ssm get-parameter --name /serverless-blog/dev/e2e/admin-email --with-decryption --query Parameter.Value --output text)
     export TEST_ADMIN_PASSWORD=$(aws ssm get-parameter --name /serverless-blog/dev/e2e/admin-password --with-decryption --query Parameter.Value --output text)
+    export DEV_BASIC_AUTH_USERNAME=$(aws ssm get-parameter --name /serverless-blog/dev/basic-auth/username --with-decryption --query Parameter.Value --output text)
+    export DEV_BASIC_AUTH_PASSWORD=$(aws ssm get-parameter --name /serverless-blog/dev/basic-auth/password --with-decryption --query Parameter.Value --output text)
     bun run cleanup:test-data -- --dry-run   # まず対象を確認
     bun run cleanup:test-data                # 実際に削除
     ```
@@ -267,8 +280,29 @@ post-deploy-e2e-dev
 エディタ・画像・autosave といった UI の振る舞いは、データが決定的で速い MSW 環境の
 方が適した層であり、PR CI 側で全 spec がゲートされているため実環境では二重に持たない。
 
-`[E2E-TEST]` プレフィックスの記事 / カテゴリは `global-teardown.ts` が自動削除する。
-手動掃除は `bun run cleanup:test-data` (DEV 専用ガード・`--dry-run` は上記「テストデータ管理」参照)。
+デプロイ後検証は読み取りのみで、`global-teardown.ts` は認証済み admin 一覧の取得を検査するだけ
+(失敗すると Admin ステップが非ゼロで落ちる)。`[E2E-TEST]` データは削除しない。
+掃除は `bun run cleanup:test-data` で明示的に行う (DEV 専用ガード・`--dry-run` は上記「テストデータ管理」参照)。
+
+#### 実環境に接続しないローカル再現
+
+DEV の CloudFront ゲート (Basic または `__Host-dev-access` Cookie) を模したローカル Bun
+サーバーと架空の値で、teardown / CLI の認証経路を確かめられる。実環境・実認証情報は不要。
+
+```bash
+bun test tests/config/e2e-admin-auth.test.ts \
+  tests/config/e2e-global-teardown.test.ts \
+  tests/config/e2e-cleanup.test.ts \
+  tests/config/e2e-aws-cleanup.test.ts \
+  tests/config/cleanup-test-data-runner.test.ts
+```
+
+- `e2e-admin-auth.test.ts`: 実 Playwright APIRequestContext で、Bearer だけなら 401、
+  Cookie 付きなら成功、別オリジンへのリダイレクト・送信で Bearer/Cookie が渡らないこと
+- `e2e-global-teardown.test.ts`: 成功時に削除しないこと、401・ログイン失敗で throw すること、
+  認証情報なしで skip すること
+- `e2e-aws-cleanup.test.ts` / `cleanup-test-data-runner.test.ts`: 一覧取得失敗時に DELETE を
+  発行しないこと、部分失敗が呼び出し側に返ること
 
 ## トラブルシューティング
 
