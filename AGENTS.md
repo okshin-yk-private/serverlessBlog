@@ -23,9 +23,10 @@ repository rules, and completion. Keep CLI-specific instructions here.
 
 ## Instructions for the paths you edit
 
-Starting at the Git root loads only the root instruction file. Before editing a path, check
-each directory from the root down to it, for example with
-`git ls-files '*AGENTS.override.md' '*AGENTS.md'`. In each directory `AGENTS.override.md`
-replaces `AGENTS.md`; a file closer to the path refines farther ones.
-A closer file may add checks, not drop approval, verification or completion rules.
+Codex started at the Git root loads project instructions only from the root, not from the
+directories you edit. Before editing a file, list each directory from the root to its parent
+on disk (e.g. `ls -a <dir>`; untracked and ignored files count). Per directory, use a non-empty
+`AGENTS.override.md` if present, else a non-empty `AGENTS.md`; skip empty files. Apply them
+root first; where they conflict the deeper file wins, but none drops approval, verification
+or completion rules.
 Pick checks by path from `docs/ai-verification.md`.
