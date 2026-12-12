@@ -12,6 +12,7 @@ import {
   DEV_SESSION_COOKIE_NAME,
   guardAdminBrowserContext,
   guardPublicBrowserContext,
+  withoutCredentialHeaders,
   type BrowserBoundaryGuard,
 } from '../e2e/utils/devAuth';
 
@@ -47,6 +48,17 @@ const SECRETS = [
   PASSWORD,
 ];
 
+/** 別ホストへ向かう画像 (直接、302、307、同一オリジン内 1 段 + 別ホスト、多段の別ホスト、別ホストから戻る) */
+const OFFSITE_IDS = [
+  'offDirect',
+  'off302',
+  'off307',
+  'offTwo',
+  'offMulti',
+  'offBack',
+] as const;
+let OFFSITE_IMAGES = '';
+
 // 1x1 の透明 PNG
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
@@ -54,7 +66,7 @@ const PNG = Buffer.from(
 );
 
 type Hit = {
-  server: 'site' | 'otherPort' | 'otherHost';
+  server: 'site' | 'otherPort' | 'otherHost' | 'otherHost2';
   path: string;
   auth: string | null;
   cookie: string | null;
@@ -64,10 +76,17 @@ const servers: http.Server[] = [];
 let site = '';
 let otherPort = '';
 let otherHost = '';
+/** 多段の別ホスト転送の 2 段目 (localhost の別ポート = 別オリジン) */
+let otherHost2 = '';
 /** 実ランナー用の架空サイトの挙動 */
 let siteMode:
-  'normal' | 'publicSub' | 'uiRedirect' | 'uiHTML' | 'uiJSON' | 'teardown401' =
-  'normal';
+  | 'normal'
+  | 'publicSub'
+  | 'offsite'
+  | 'uiRedirect'
+  | 'uiHTML'
+  | 'uiJSON'
+  | 'teardown401' = 'normal';
 /** ブラウザ単体試験用の管理 API の挙動 */
 let apiMode: 'ok' | 'redirect' | 'html' | 'noItems' | 'badJson' | '401' = 'ok';
 
@@ -128,11 +147,22 @@ beforeAll(async () => {
   otherPort = await listen('otherPort', '127.0.0.1', (_req, res, url) =>
     url.pathname.endsWith('.png') ? png(res) : html(res, '<h1>other port</h1>')
   );
+  otherHost2 = await listen('otherHost2', 'localhost', (_req, res, url) =>
+    url.pathname.endsWith('.png')
+      ? png(res)
+      : html(res, '<h1>other host 2</h1>')
+  );
   otherHost = await listen('otherHost', 'localhost', (_req, res, url) => {
     // 別ホストからの転送で、公開サイトと同じホストの別ポートへ向かう
     if (url.pathname === '/to-other-port.png') {
       return redirect(res, `${otherPort}/via-other-host.png`);
     }
+    // 別ホスト → さらに別のホスト (多段の別ホスト転送)
+    if (url.pathname === '/chain.png') {
+      return redirect(res, `${otherHost2}/multi.png`);
+    }
+    // 別ホスト → 公開サイトへ戻る (ゲート Cookie が必要な画像)
+    if (url.pathname === '/back.png') return redirect(res, `${site}/img/a.png`);
     if (url.pathname.endsWith('.png')) return png(res);
     html(res, '<h1>other host</h1>');
   });
@@ -205,6 +235,26 @@ beforeAll(async () => {
     if (path === '/img/to-other-port.png') {
       return redirect(res, `${otherPort}/via-site.png`, setCookie);
     }
+    // 同一オリジンの画像が別ホストへ転送される (元の Cookie を引き継いではいけない)
+    if (path === '/img/off302.png') {
+      return redirect(res, `${otherHost}/x302.png`, setCookie);
+    }
+    if (path === '/img/off307.png') {
+      res.writeHead(307, { location: `${otherHost}/x307.png`, ...setCookie });
+      return res.end();
+    }
+    if (path === '/img/off-two.png') {
+      return redirect(res, '/img/off-two-b.png', setCookie);
+    }
+    if (path === '/img/off-two-b.png') {
+      return redirect(res, `${otherHost}/xtwo.png`, setCookie);
+    }
+    if (path === '/img/off-multi.png') {
+      return redirect(res, `${otherHost}/chain.png`, setCookie);
+    }
+    if (path === '/img/off-back.png') {
+      return redirect(res, `${otherHost}/back.png`, setCookie);
+    }
     if (path === '/nav-to-other-port') {
       return redirect(res, `${otherPort}/landing`, setCookie);
     }
@@ -230,7 +280,9 @@ beforeAll(async () => {
     const extra =
       siteMode === 'publicSub'
         ? `<img src="${otherPort}/public-logo.png">`
-        : '';
+        : siteMode === 'offsite'
+          ? OFFSITE_IMAGES
+          : '';
     return html(
       res,
       '<img id="same" src="/img/a.png"><img id="sameHop" src="/img/hop.png">' +
@@ -243,11 +295,28 @@ beforeAll(async () => {
   });
 });
 
+beforeAll(() => {
+  OFFSITE_IMAGES =
+    `<img id="offDirect" src="${otherHost}/direct.png">` +
+    '<img id="off302" src="/img/off302.png">' +
+    '<img id="off307" src="/img/off307.png">' +
+    '<img id="offTwo" src="/img/off-two.png">' +
+    '<img id="offMulti" src="/img/off-multi.png">' +
+    '<img id="offBack" src="/img/off-back.png">';
+});
+
 afterAll(() => {
   for (const s of servers) s.close();
 });
 
 const foreignHits = () => hits.filter((h) => h.server === 'otherPort');
+/** 別ホスト (2 台) に届いた、公開サイトの資格情報 (ゲート Cookie・Basic・Bearer) の件数 */
+const leakedToOtherHosts = () =>
+  hits.filter(
+    (h) =>
+      (h.server === 'otherHost' || h.server === 'otherHost2') &&
+      ((h.cookie ?? '').includes(SESSION_VALUE) || h.auth !== null)
+  ).length;
 
 async function withContext<T>(
   fn: (context: BrowserContext, page: Page) => Promise<T>
@@ -362,6 +431,60 @@ describe('guardPublicBrowserContext (local HTTP, Chromium)', () => {
     });
     expect(foreignHits()).toEqual([]);
   }, 30000);
+
+  test('same-origin images redirected to other hosts (302, 307, in-origin hop, multi-host, back) load without carrying the original credentials', async () => {
+    hits.length = 0;
+    siteMode = 'offsite';
+    await withContext(async (context, page) => {
+      const guard = await guardPublicBrowserContext(context, `${site}/`);
+      await page.goto(`${site}/`);
+      await page.waitForLoadState('load');
+      // 許可する画像はすべて実際に表示される
+      for (const id of OFFSITE_IDS) expect(await loaded(page, id)).toBe(1);
+      expect(guard.violated()).toBe(false);
+    });
+    // 各転送先へ実際に届いている (到達ゼロでの見かけの合格ではない)
+    const paths = hits
+      .filter((h) => h.server === 'otherHost' || h.server === 'otherHost2')
+      .map((h) => `${h.server}${h.path}`);
+    for (const p of [
+      'otherHost/direct.png',
+      'otherHost/x302.png',
+      'otherHost/x307.png',
+      'otherHost/xtwo.png',
+      'otherHost/chain.png',
+      'otherHost2/multi.png',
+      'otherHost/back.png',
+    ]) {
+      expect(paths).toContain(p);
+    }
+    // 送信先での一致ゼロ (Cookie・Authorization)
+    expect(leakedToOtherHosts()).toBe(0);
+    expect(foreignHits()).toEqual([]);
+    // 公開サイトへ戻る段は、同一オリジンの認証 (ゲート Cookie) で通る
+    const back = hits.filter(
+      (h) => h.server === 'site' && h.path === '/img/a.png'
+    );
+    expect(back.length).toBeGreaterThan(0);
+    expect(back.every((h) => (h.cookie ?? '').includes(SESSION_VALUE))).toBe(
+      true
+    );
+  }, 30000);
+
+  test('withoutCredentialHeaders drops Cookie, Authorization, Proxy-Authorization and connection headers only', () => {
+    expect(
+      withoutCredentialHeaders({
+        Cookie: 'a=b',
+        authorization: 'Basic x',
+        'Proxy-Authorization': 'Basic y',
+        host: 'dev.example.test',
+        'content-length': '3',
+        ':authority': 'dev.example.test',
+        accept: 'image/*',
+        referer: 'https://dev.example.test/',
+      })
+    ).toEqual({ accept: 'image/*', referer: 'https://dev.example.test/' });
+  });
 
   test('pre-fix shape: without the guard the browser sends the host-only cookie to another port', async () => {
     hits.length = 0;
@@ -547,6 +670,20 @@ describe('real Playwright runner against a local fake DEV (public and admin)', (
     siteMode = 'normal';
     expect(r.code).not.toBe(0);
     expect(r.out).toContain('same host on another port or scheme');
+    expect(foreignHits()).toEqual([]);
+  }, 120000);
+
+  test('public: same-origin images redirected to other hosts pass and no credential reaches them', async () => {
+    siteMode = 'offsite';
+    const r = await runSpecs('public');
+    siteMode = 'normal';
+    expect(r.code).toBe(0);
+    expect(passedCount(r.out)).toBe(3);
+    expect(
+      hits.filter((h) => h.server === 'otherHost' && h.path === '/x302.png')
+        .length
+    ).toBeGreaterThan(0);
+    expect(leakedToOtherHosts()).toBe(0);
     expect(foreignHits()).toEqual([]);
   }, 120000);
 

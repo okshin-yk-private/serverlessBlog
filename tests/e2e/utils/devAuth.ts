@@ -18,6 +18,9 @@
  * - 画面遷移の 3xx: 転送先が許可範囲なら location.replace だけの HTML を返し、
  *   次の遷移も route を通す。許可範囲外なら中止する。
  * - サブリソースの 3xx: 転送先を 1 段ずつ確かめて Node 側で追い、最終応答を返す。
+ *   元のリクエストと異なるオリジンへ進む段では、ブラウザが元の送信先向けに付けた
+ *   Cookie・Authorization・Proxy-Authorization を除いて送る (withoutCredentialHeaders)。
+ *   送信先向けの Cookie はコンテキストの Cookie ストアから付く (ブラウザの通常の転送と同じ)。
  * - admin の fetch / XHR (管理 API 呼び出し) の 3xx: 追わずに中止する。API が
  *   ログインページ等へ転送されたのに、転送先の 200 を API の成功として返さないため。
  *
@@ -28,8 +31,10 @@
  * | 同じホスト名の別オリジン (別ポート・別スキーム) | 送信前に中止 | 送信前に中止 |
  * | https の `*.amazonaws.com` (Cognito / 画像バケット) | ブラウザにそのまま送らせる | Node 側から送る |
  * | その他のホスト | 送信前に中止 | Node 側から送る (転送先も確かめる) |
- * 公開側の別ホスト (画像 CDN 等) は Cookie が付かないので送ってよいが、その転送先が
- * 同じホストの別ポートだと Cookie が付くため、Node 側で 1 段ずつ確かめる。
+ * 公開側の別ホスト (画像 CDN 等) へは、ゲート Cookie (ホスト限定) を持たない要求として送る:
+ * 直接の参照ならブラウザが付けない。同一オリジンの画像が別ホストへ転送された場合も、
+ * 上記のとおり元の資格情報を除いて次の段を送る。転送先が同じホストの別ポートに戻ると
+ * Cookie が付くため、その段は送信前に中止する。
  * Service Worker は route を迂回するので、呼び出し側のコンテキストで serviceWorkers: 'block' にする。
  * WebSocket は route の対象外 (公開 SPA / admin SPA とも使わない)。
  */
@@ -147,6 +152,28 @@ function redirectTarget(resp: FetchedResponse, from: string): string | null {
   }
 }
 
+/** 転送先へ引き継がないヘッダー (資格情報と、送信先から決まる接続ヘッダー) */
+const NON_FORWARDED_HEADERS = new Set([
+  'cookie',
+  'authorization',
+  'proxy-authorization',
+  'host',
+  'content-length',
+]);
+
+/** 元のリクエストのヘッダーから、別オリジンへ引き継がないものを除く */
+export function withoutCredentialHeaders(
+  headers: Record<string, string>
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const key = name.toLowerCase();
+    if (key.startsWith(':') || NON_FORWARDED_HEADERS.has(key)) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
 interface BoundaryPolicy {
   /** 最初のリクエストの扱い。'fetch' は Node 側から送って転送を確かめる */
   decide: (url: string) => 'fetch' | 'passthrough' | 'block';
@@ -187,9 +214,19 @@ async function installBoundary(
     if (decision === 'passthrough') return route.fallback();
 
     let url = req.url();
+    const requestOrigin = new URL(url).origin;
     try {
       for (let hop = 0; hop <= MAX_HOPS; hop++) {
-        const resp = await route.fetch({ url, maxRedirects: 0 });
+        // route.fetch は headers を省略すると元のリクエストのヘッダー (ブラウザが元の
+        // 送信先向けに付けた Cookie・Authorization を含む) をそのまま使う。転送で別の
+        // オリジンへ進むときは、資格情報のヘッダーを除いて送る (送信先向けの Cookie は
+        // コンテキストの Cookie ストアから Playwright が付ける)。元のオリジンへ戻る段は
+        // 元のヘッダーのままでよい。
+        const headers =
+          new URL(url).origin === requestOrigin
+            ? undefined
+            : withoutCredentialHeaders(await req.allHeaders());
+        const resp = await route.fetch({ url, maxRedirects: 0, headers });
         const next = redirectTarget(resp, url);
         if (next === null) {
           // 最終応答。元の URL のまま返す (サブリソースの追従時のみ URL が異なる)
