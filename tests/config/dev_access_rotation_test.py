@@ -199,12 +199,12 @@ class DeploymentOutputTests(unittest.TestCase):
             (root / "bin").mkdir()
             for script in ("deploy_passkey_infrastructure.sh", "ci/check_backup_plan.py", "ci/summarize_plan.py"):
                 shutil.copyfile(Path("scripts") / script, root / "scripts" / script)
-            # Model the real guard's consumption of the entire JSON plan. An
-            # early-exiting reader races the writer's flush on Linux (exit 120).
             (root / "scripts/configure_passkey_mfa.py").write_text(
                 "import sys\n"
                 f"if '--inspect-tier' in sys.argv: print('{str(upgrade).lower()}')\n"
-                "if '--check-plan' in sys.argv or '--check-sms-recovery-plan' in sys.argv: sys.stdin.read()\n"
+                "if '--inspect-mfa' in sys.argv: print('false')\n"
+                "if '--check-sms-recovery-plan' in sys.argv: sys.stdin.read(); print('recover')\n"
+                "if '--check-plan' in sys.argv: sys.stdin.read(); print('ready')\n"
             )
             (root / "scripts/rotate_dev_access.py").write_text("import sys\nsys.stdin.read()\n")
             fake = root / "bin/terraform"
@@ -212,8 +212,12 @@ class DeploymentOutputTests(unittest.TestCase):
 import json, os, sys
 with open(os.environ['COMMAND_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')
 operation = sys.argv[2]
-if operation == 'show': print(json.dumps({'format_version':'1.2','resource_changes':[]}))
+if operation == 'show':
+ assert os.fstat(1).st_mode & 0o777 == 0o600
+ assert os.stat(os.path.dirname(sys.argv[-1])).st_mode & 0o777 == 0o700
+ print(json.dumps({'format_version':'1.2','resource_changes':[], 'secret':'CANARY-UNMARKED-CREDENTIAL'}))
 else:
+ if operation == 'apply': assert not os.path.exists(os.path.join(os.path.dirname(sys.argv[-1]), 'plan.json'))
  print('CANARY-UNMARKED-CREDENTIAL')
 print('CANARY-UNMARKED-CREDENTIAL', file=sys.stderr)
 if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
@@ -225,6 +229,9 @@ if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
                      "ROTATE_DEV_ACCESS": str(rotate).lower(), "COMMAND_LOG": str(log), "FAIL_OPERATION": fail},
                 capture_output=True, text=True)
             commands = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            for command in commands:
+                if command[1] == "plan":
+                    self.assertFalse(Path(command[-1].split("=", 1)[1]).parent.exists())
             self.assertNotIn("CANARY-UNMARKED-CREDENTIAL", result.stdout + result.stderr)
             return result, commands
 
@@ -244,8 +251,7 @@ if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
 
         events = self.timings(result)
         self.assertEqual([e["phase"] for e in events], [
-            "sms-recovery-plan", "sms-recovery-check", "sms-recovery-apply",
-            "inspect-tier", "configure-mfa", "final-plan", "final-backup-check",
+            "inspect-tier", "inspect-mfa", "final-plan", "final-show", "final-backup-check",
             "final-mfa-check", "final-summary", "final-apply", "verify-mfa",
         ])
         self.assertTrue(all(e["status"] == "succeeded" for e in events))
@@ -255,12 +261,14 @@ if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
         self.assertEqual(result.returncode, 0, result.stderr)
         phases = [e["phase"] for e in self.timings(result)]
         self.assertEqual(phases[:3], ["require-production-mfa", "inspect-tier", "tier-upgrade-plan"])
+        self.assertEqual([p for p in phases if p.endswith("-show")], ["tier-upgrade-show", "final-show"])
         self.assertLess(phases.index("tier-upgrade-apply"), phases.index("configure-mfa"))
         self.assertEqual(phases[-2:], ["final-apply", "verify-mfa"])
 
     def test_rotation_replaces_only_credentials_in_final_plan(self):
         result, commands = self.run_helper(rotate=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(c[1] == "show" for c in commands), 1)
         self.assertIn("final-rotation-capture", [e["phase"] for e in self.timings(result)])
         replaced = [command for command in commands if any(arg.startswith('-replace=') for arg in command)]
         self.assertEqual(len(replaced), 1)
@@ -270,12 +278,13 @@ if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
     def test_failures_are_fatal_without_leaking_diagnostics(self):
         for target, operation, phase in (
             ("dev", "plan", "sms-recovery-plan"),
+            ("dev", "show", "sms-recovery-show"),
             ("dev", "apply", "sms-recovery-apply"),
             ("prd", "plan", "final-plan"),
-            ("prd", "show", "final-backup-check"),
+            ("prd", "show", "final-show"),
             ("prd", "apply", "final-apply"),
         ):
-            result, commands = self.run_helper(fail=operation, target=target)
+            result, commands = self.run_helper(fail=operation, target=target, upgrade=(target == "dev"))
             self.assertEqual(result.returncode, 42, result.stderr)
             last = self.timings(result)[-1]
             self.assertEqual(last["phase"], phase)

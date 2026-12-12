@@ -213,7 +213,7 @@ GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）
 
 **主な特徴**:
 - ✅ **Terraform管理インフラ**: dev/prd環境を`terraform/environments/`で管理
-- ✅ **Go Lambdaビルド**: キャッシュミス時に単一ジョブ内の `make -C go-functions build` で最大2関数を並列ビルド
+- ✅ **Go Lambdaビルド**: バイナリの完全一致キャッシュがない場合、`make -C go-functions build` で先頭の `posts/create` をビルドして AWS SDK などの共通依存をコンパイルし、残りを最大2関数ずつ並列ビルドする。CI と Deploy では Lambda 専用の `lambda-go-linux-arm64-*` キーで Go モジュールとビルドキャッシュを保存する。キーにはランナーの OS・アーキテクチャと `go.mod`・`go.sum`・`Makefile` のハッシュを含め、依存監査のキャッシュと分離する。
 - ✅ **動的な環境判定**: ブランチ名から環境を自動決定（develop → dev, main → prd）
 - ✅ **共通のSecret名**: 各環境で`AWS_ROLE_ARN`という同じ名前を使用
 
@@ -234,7 +234,11 @@ main ブランチ push → Environment: prd → secrets.AWS_ROLE_ARN (prd環境�
 
 `Terraform Apply` ステップの `terraform-deploy-phase` ログには工程名（`phase`）、経過ミリ秒（`durationMs`）、成否（`status`）を出力する。DEV の SMS 復旧は `sms-recovery-*`、必要時の Cognito ティア変更は `tier-upgrade-*`、本適用は `final-*` で区別する。MFA の設定・再確認も個別に記録する。
 
-`*-backup-check`、`*-mfa-check`、`*-summary` などにはそれぞれ `terraform show -json` と後続の検査・集計を含む。plan と apply はロック待ちを含む処理全体の所要時間。リソースごとの内訳、引数、plan 本文、プロバイダーの診断情報は計測ログに含めない。
+`*-show` は保存した plan ごとに1回の `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。
+
+DEV で tier と MFA の変更が不要かつ全体 plan で SMS 用 IAM 2件がともに `no-op` の場合、`sms-recovery-*` と `configure-mfa` は実行しない。適用後の `verify-mfa` は常に実行する。復旧が必要な場合は [DEV の SMS ロール復元](security/admin-passkey-rollout.md#dev-の-sms-ロール復元) を参照。
+
+plan と apply はロック待ちを含む処理全体の所要時間。リソースごとの内訳、引数、plan 本文、プロバイダーの診断情報は計測ログに含めない。
 
 ### 手動承認の手順
 
