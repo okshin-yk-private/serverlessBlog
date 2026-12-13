@@ -32,6 +32,7 @@ import (
 
 // Constants for pagination
 const (
+	nextTokenKey = "nextToken"
 	DefaultLimit = 10
 	MaxLimit     = 100
 	MinLimit     = 1
@@ -112,6 +113,9 @@ func handleRequest(ctx context.Context, request events.APIGatewayProxyRequest) (
 		return middleware.ServerError(ctx, "server error", err)
 	}
 
+	if request.QueryStringParameters["view"] == "journey" {
+		return listJourney(ctx, request, dynamoClient, tableName)
+	}
 	// Parse query parameters
 	queryParams := request.QueryStringParameters
 	if queryParams == nil {
@@ -140,7 +144,7 @@ func handleRequest(ctx context.Context, request events.APIGatewayProxyRequest) (
 		return middleware.MessageResponse(400, "invalid publishStatus value")
 	}
 
-	exclusiveStartKey := parseNextTokenForIndex(queryParams["nextToken"], category, publishStatus)
+	exclusiveStartKey := parseNextTokenForIndex(queryParams[nextTokenKey], category, publishStatus)
 
 	// Normalize the search query the same way matchesSearch/filterBySearch
 	// do: a whitespace-only "q" is treated as "no search" so it takes the
@@ -742,4 +746,37 @@ func executeCountQueryWithAuthor(ctx context.Context, client DynamoDBClientInter
 
 func main() {
 	lambda.Start(Handler)
+}
+
+// listJourney fetches only the signed-in author's published article metadata.
+// The journal does not need the full HTML or a count scan for each page.
+func listJourney(ctx context.Context, request events.APIGatewayProxyRequest, db DynamoDBClientInterface, table string) (events.APIGatewayProxyResponse, error) {
+	user := auth.UserID(request)
+	if user == "" {
+		return middleware.MessageResponse(401, "unauthorized")
+	}
+	start := parseNextTokenForIndex(request.QueryStringParameters[nextTokenKey], "", domain.PublishStatusPublished)
+	query := buildQueryInputWithProjection(table, MaxLimit, "", domain.PublishStatusPublished, start, false, user)
+	query.ProjectionExpression = aws.String("id, title, publishedAt, excerpt, slug")
+	query.ExpressionAttributeNames = nil
+	result, err := db.Query(ctx, query)
+	if err != nil {
+		return middleware.ServerError(ctx, "failed to retrieve journey articles", err)
+	}
+	type article struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		PublishedAt string `json:"publishedAt"`
+		Excerpt     string `json:"excerpt,omitempty"`
+		Slug        string `json:"slug,omitempty"`
+	}
+	items := make([]article, 0, len(result.Items))
+	if err = attributevalue.UnmarshalListOfMaps(result.Items, &items); err != nil {
+		return middleware.ServerError(ctx, "invalid journey articles", err)
+	}
+	next := ""
+	if len(result.LastEvaluatedKey) > 0 {
+		next = generateNextToken(result.LastEvaluatedKey)
+	}
+	return middleware.JSONResponse(200, map[string]any{"items": items, nextTokenKey: next})
 }
