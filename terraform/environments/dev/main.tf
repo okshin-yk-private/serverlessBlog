@@ -61,11 +61,25 @@ module "auth" {
   # post-deploy の admin E2E がログインに使うテストユーザー (Issue #520)。
   # 認証情報は SSM SecureString 経由で CI に渡る。
   create_e2e_test_user = true
-  # サインインは無効のまま維持する。ユーザー・グループ所属・SSM パラメータは
-  # 残し、通常の apply で再有効化させない。有効化はこの値の明示的な変更で行う。
-  e2e_test_user_enabled = false
+  # サインインを有効にし、post-deploy の Admin E2E を毎回実行する。
+  # deploy.yml の DEV_E2E_ADMIN_SIGN_IN と一致させる (plan ガードが不一致を拒否)。
+  # 無効から有効への遷移は、下の承認値を同じ PR で新しい値にしたときだけ許可される。
+  e2e_test_user_enabled = true
 
   tags = local.common_tags
+}
+
+# E2E テストユーザーを無効から有効へ戻す、レビュー済みの一回限りの承認
+# (scripts/rotate_dev_access.py guard-plan)。この値が state と異なる plan だけが
+# disabled -> enabled を適用できる。適用後は同じ値のままでは再有効化できないため、
+# 後から (緊急時に Terraform 外で) 無効化されたユーザーを通常の Deploy が勝手に
+# 戻すことはない (Deploy はガードで停止する)。再び有効化するときは、理由を
+# レビューしたうえで新しい値に変える。秘密値や環境固有の ID は書かない。
+# depends_on: ユーザーの更新が失敗した apply では承認を記録しない (同じ値で再試行可)。
+resource "terraform_data" "e2e_admin_sign_in_approval" {
+  input = "2026-12-13-reenable-after-password-update"
+
+  depends_on = [module.auth]
 }
 
 #------------------------------------------------------------------------------

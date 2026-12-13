@@ -70,6 +70,41 @@ interface SummaryTest {
 
 const MAX_ERROR_CHARS = 2000;
 
+/** global-teardown.ts と同じ名前 (循環 import を避けて定義を分ける)。 */
+const ADMIN_PROJECT = 'admin-chromium';
+
+/**
+ * `E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップ) の実行で、
+ * admin-chromium のテストが実際に通ったかを判定する。問題があれば固定文言を返す。
+ * 各テストは最後の試行の結果で判定する (retry で通ったものは passed)。
+ * 1 件も実行されない (filter・grep・設定漏れ)、skip を含む、1 件も passed が無い
+ * 場合は、検査を実行しないまま成功に見えるので失敗にする。
+ */
+export function requiredAdminRunProblem(
+  tests: readonly Pick<
+    SummaryTest,
+    'project' | 'title' | 'location' | 'status'
+  >[]
+): string | null {
+  const last = new Map<string, TestResult['status']>();
+  for (const t of tests) {
+    if (t.project === ADMIN_PROJECT) {
+      last.set(`${t.location}\u0000${t.title}`, t.status);
+    }
+  }
+  const statuses = [...last.values()];
+  if (statuses.length === 0) {
+    return 'E2E_ADMIN_API_CHECK=required but no admin-chromium test ran';
+  }
+  if (statuses.includes('skipped')) {
+    return 'E2E_ADMIN_API_CHECK=required but an admin-chromium test was skipped';
+  }
+  if (!statuses.includes('passed')) {
+    return 'E2E_ADMIN_API_CHECK=required but no admin-chromium test passed';
+  }
+  return null;
+}
+
 export function safeErrorText(
   error: TestError | undefined,
   secrets: string[]
@@ -190,11 +225,21 @@ export default class SafeReporter implements Reporter {
     console.error(`Error: ${text}`);
   }
 
-  onEnd(result: FullResult): void {
+  onEnd(result: FullResult): { status?: FullResult['status'] } | undefined {
     const count = (s: TestResult['status']) =>
       this.tests.filter((t) => t.status === s).length;
+    // Admin ステップ (required) で admin のテストが通っていなければ、全体を失敗にする
+    let status = result.status;
+    if (process.env.E2E_ADMIN_API_CHECK === 'required') {
+      const problem = requiredAdminRunProblem(this.tests);
+      if (problem) {
+        this.globalErrors.push(problem);
+        console.error(`Error: ${problem}`);
+        if (status === 'passed') status = 'failed';
+      }
+    }
     const summary = {
-      status: result.status,
+      status,
       startTime: result.startTime.toISOString(),
       durationMs: result.duration,
       counts: {
@@ -208,7 +253,7 @@ export default class SafeReporter implements Reporter {
       globalErrors: this.globalErrors,
     };
     console.log(
-      `${summary.counts.passed} passed, ${summary.counts.failed + summary.counts.timedOut} failed, ${summary.counts.skipped} skipped; ${this.globalErrors.length} global error(s); status: ${result.status}`
+      `${summary.counts.passed} passed, ${summary.counts.failed + summary.counts.timedOut} failed, ${summary.counts.skipped} skipped; ${this.globalErrors.length} global error(s); status: ${status}`
     );
     this.writeSummary(summary);
     if (this.purgeOutputDir) {
@@ -216,6 +261,7 @@ export default class SafeReporter implements Reporter {
         rmSync(dir, { recursive: true, force: true });
       }
     }
+    return status === result.status ? undefined : { status };
   }
 }
 

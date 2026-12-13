@@ -391,7 +391,20 @@ post-deploy-e2e-dev
 そのサマリーのアップロードは実行しない。代わりに Verify が Enabled=false を確認できたときだけ、
 管理ログイン・認証済み管理 API・Admin スイートが未実施であることをジョブサマリーに明示する
 (確認できなければ失敗)。`enabled` のときは Admin ステップが `E2E_ADMIN_API_CHECK=required` で動き、
-資格情報の欠落や一覧検査の 401 などは非ゼロ終了になる。以下の Admin ステップの記述は `enabled` 時のもの。
+資格情報の欠落や一覧検査の 401 などは非ゼロ終了になる。現在の DEV は `enabled` で、毎回の Deploy で Admin まで実行する。
+無効→有効の切り替えはレビュー済みの承認値を伴う一回限りの遷移で、手順・無効化・緊急停止は
+`terraform/modules/auth/README.md` の「E2E テストユーザーのサインイン可否」を参照。以下の Admin ステップの記述は `enabled` 時のもの。
+
+`E2E_ADMIN_API_CHECK=required` の実行は、次のどれでも非ゼロ終了になる (検査を実行しないまま成功に見せない)。
+
+- 資格情報の欠落 (admin-auth のログイン成功テストと teardown が失敗)
+- ログイン失敗、ログイン後の画面からの管理 API 一覧の失敗 (3xx・HTML・`items` 欠落など)
+- 後処理 (`global-teardown.ts`) の認証済み一覧検査の失敗 (401 を含む)。読み取り専用で削除はしない
+- admin-chromium のテストが 1 件も実行されない・skip を含む・1 件も成功しない (`safeReporter.ts`)、
+  または admin-chromium が実行されていない (`global-teardown.ts`)
+
+アップロードは対応する実行ステップが実際に動いたときだけ行い (`steps.<id>.outcome != 'skipped'`)、
+開始前に `$RUNNER_TEMP/e2e-safe-summary` を空にするため、skip されたステップの同名の古いサマリーは上がらない。
 
 実環境に対して流すのは「デプロイされたものが動くか」の確認に絞っている
 （admin SPA が `/admin` 配下で配信され、実 Cognito で認証でき、API に到達できる）。

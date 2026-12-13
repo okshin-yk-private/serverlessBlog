@@ -18,6 +18,15 @@ E2E_PREFLIGHT = {"e2e_username": "test-user", "user_pool_id": "test-pool", "e2e_
                  "e2e_ssm_version": 4, "e2e_ssm_key_id": "alias/fixture-key", "e2e_ssm_tier": "Advanced",
                  "e2e_resume": False}
 DISABLED = {"DEV_E2E_ADMIN_SIGN_IN": "disabled"}
+ENABLED = {"DEV_E2E_ADMIN_SIGN_IN": "enabled"}
+APPROVAL = "fixture-approval-2"
+
+
+def approval_change(actions=("no-op",), before="fixture-approval-1", after="fixture-approval-1"):
+    """terraform_data approval entry; a None input means the resource is absent on that side."""
+    return {"actions": list(actions),
+            "before": None if before is None else {"input": before, "output": before},
+            "after": None if after is None else {"input": after, "output": after}}
 
 
 def user_change(actions=("no-op",), before=None, after=None, unknown=None):
@@ -50,11 +59,17 @@ def e2e_changes(mode="normal"):
     return changes
 
 
-def e2e_plan(mode="normal", **overrides):
+def e2e_plan(mode="normal", approval=None, **overrides):
     changes = e2e_changes(mode)
     changes.update(overrides)
+    if approval is not None:
+        changes[rotation.E2E_SIGN_IN_APPROVAL] = approval
     return {"resource_changes": [{"address": address, "change": change}
                                  for address, change in changes.items() if change is not None]}
+
+
+REENABLE = user_change(["update"], before={"enabled": False}, after={"enabled": True})
+STAY_ENABLED = user_change(before={"enabled": True}, after={"enabled": True})
 
 
 class RotationTests(unittest.TestCase):
@@ -350,6 +365,121 @@ class E2EPlanGuardTests(unittest.TestCase):
             self.assertNotIn("fixture-generation", result.stdout + result.stderr)
 
 
+class E2ESignInApprovalTests(unittest.TestCase):
+    """disabled -> enabled needs a NEW reviewed approval in the same normal plan (fictitious values)."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, ENABLED)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def accept(self, plan, mode="normal"):
+        rotation.guard_e2e_plan(plan, mode)
+
+    def reject(self, plan, mode="normal", message=None):
+        with self.assertRaises(rotation.RotationError) as caught:
+            rotation.guard_e2e_plan(plan, mode)
+        if message:
+            self.assertIn(message, str(caught.exception))
+
+    def test_first_reviewed_transition_is_accepted_once(self):
+        # First introduction of the approval, a changed approval value, or a replacement.
+        for approval in (approval_change(["create"], before=None, after=APPROVAL),
+                         approval_change(["update"], after=APPROVAL),
+                         approval_change(["delete", "create"], after=APPROVAL),
+                         approval_change(["create", "delete"], after=APPROVAL)):
+            self.accept(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE}))
+
+    def test_re_enable_without_a_new_approval_is_refused(self):
+        message = "needs a new reviewed sign-in approval"
+        for approval in (None,  # absent from the plan
+                         approval_change(),  # unchanged: already consumed by an earlier enable
+                         approval_change(["update"], before=APPROVAL, after=APPROVAL),
+                         approval_change(["update"], after=""),
+                         approval_change(["update"], after="   "),
+                         approval_change(["create"], before=None, after=None),
+                         approval_change(["delete"], after=None)):
+            self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE}), message=message)
+        # An unknown previous state counts as not enabled.
+        unknown = user_change(["update"], before={"enabled": None}, after={"enabled": True})
+        self.reject(e2e_plan(**{rotation.E2E_USER: unknown}), message=message)
+
+    def test_emergency_disable_is_not_undone_by_a_later_deploy(self):
+        # Applied once (approval recorded), then disabled outside Terraform: the
+        # next normal plan shows false -> true with the unchanged approval.
+        self.reject(e2e_plan(approval=approval_change(before=APPROVAL, after=APPROVAL),
+                             **{rotation.E2E_USER: REENABLE}))
+
+    def test_enabled_stays_enabled_without_an_approval(self):
+        for approval in (None, approval_change(), approval_change(["update"], after=APPROVAL)):
+            self.accept(e2e_plan(approval=approval, **{rotation.E2E_USER: STAY_ENABLED}))
+
+    def test_intended_state_must_match_the_workflow_mode(self):
+        # enabled mode never keeps or moves the user to disabled ...
+        self.reject(e2e_plan(approval=approval_change(["update"], after=APPROVAL)))
+        self.reject(e2e_plan(**{rotation.E2E_USER: user_change(["update"], before={"enabled": True})}))
+        # ... and disabled mode never enables, even with a new approval.
+        with patch.dict(os.environ, DISABLED):
+            self.reject(e2e_plan(approval=approval_change(["update"], after=APPROVAL),
+                                 **{rotation.E2E_USER: REENABLE}))
+            self.reject(e2e_plan(**{rotation.E2E_USER: STAY_ENABLED}))
+            # Returning to disabled needs no approval and keeps the credentials.
+            self.accept(e2e_plan(approval=approval_change(),
+                                 **{rotation.E2E_USER: user_change(["update"], before={"enabled": True})}))
+        for mode in ("", "Enabled", "true"):
+            with patch.dict(os.environ, {"DEV_E2E_ADMIN_SIGN_IN": mode}):
+                self.reject(e2e_plan(approval=approval_change(["update"], after=APPROVAL),
+                                     **{rotation.E2E_USER: REENABLE}))
+
+    def test_re_enable_never_writes_credentials_or_changes_the_target(self):
+        approval = approval_change(["update"], after=APPROVAL)
+        for user in (user_change(["update"], before={"enabled": False}, after={"enabled": True, "password": "fixture-generation-c"}),
+                     user_change(["update"], before={"enabled": False, "password": "fixture-generation-b"}, after={"enabled": True}),
+                     user_change(["update"], before={"enabled": False}, after={"enabled": True, "temporary_password": "fixture-temporary"}),
+                     user_change(["update"], before={"enabled": False}, after={"enabled": True, "username": "other-user"}),
+                     user_change(["update"], before={"enabled": False}, after={"enabled": True, "sub": "other-sub"}),
+                     user_change(["update"], before={"enabled": False}, after={"enabled": True, "user_pool_id": "other-pool"}),
+                     user_change(["delete", "create"], before={"enabled": False}, after={"enabled": True}),
+                     user_change(["create"], before={"enabled": False}, after={"enabled": True})):
+            self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: user}))
+        self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE,
+                                                   rotation.E2E_PASSWORD: e2e_changes("rotation")[rotation.E2E_PASSWORD]}))
+        self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE, rotation.E2E_SSM_PASSWORD: ssm_change(
+            rotation.E2E_SSM_NAME, "fixture-generation-b", ["update"], after={"value": "fixture-generation-a"})}))
+        self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE,
+                                                   rotation.E2E_MEMBERSHIP: {"actions": ["delete", "create"]}}))
+        self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE, rotation.E2E_SSM_EMAIL: None}))
+
+    def test_ambiguous_approval_addresses_are_refused(self):
+        plan = e2e_plan(approval=approval_change(["update"], after=APPROVAL), **{rotation.E2E_USER: REENABLE})
+        for extra in ("terraform_data.e2e_admin_sign_in_approval[0]", rotation.E2E_SIGN_IN_APPROVAL):
+            ambiguous = json.loads(json.dumps(plan))
+            ambiguous["resource_changes"].append({"address": extra, "change": approval_change(["update"], after=APPROVAL)})
+            self.reject(ambiguous, message="target is ambiguous")
+
+    def test_rotation_and_targeted_plans_never_enable_or_record_an_approval(self):
+        new = approval_change(["update"], after=APPROVAL)
+        rotated = user_change(["update"], before={"enabled": True}, after={"enabled": True, "password": None},
+                              unknown={"password": True})
+        self.accept(e2e_plan("rotation", approval=approval_change(), **{rotation.E2E_USER: rotated}), "rotation")
+        self.reject(e2e_plan("rotation", approval=new, **{rotation.E2E_USER: rotated}), "rotation",
+                    message="Only a normal deploy may record")
+        self.reject(e2e_plan("rotation", approval=new, **{rotation.E2E_USER: user_change(
+            ["update"], before={"enabled": False}, after={"enabled": True, "password": None},
+            unknown={"password": True})}), "rotation")
+        self.accept({"resource_changes": [{"address": rotation.E2E_SIGN_IN_APPROVAL, "change": approval_change()}]},
+                    "targeted")
+        self.reject({"resource_changes": [{"address": rotation.E2E_SIGN_IN_APPROVAL, "change": new}]}, "targeted")
+
+    def test_cli_guard_reports_the_refusal_without_values(self):
+        for approval, code in ((approval_change(["update"], after=APPROVAL), 0), (approval_change(), 1)):
+            result = subprocess.run(["python3", "scripts/rotate_dev_access.py", "guard-plan", "--mode", "normal"],
+                                    input=json.dumps(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE})),
+                                    capture_output=True, text=True, env={**os.environ, **ENABLED})
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertNotIn("fixture-generation", result.stdout + result.stderr)
+
+
 class PreflightTests(unittest.TestCase):
     def state(self, **overrides):
         state = {
@@ -401,6 +531,12 @@ class PreflightTests(unittest.TestCase):
                               (self.state(), {"ssm": missing})):
             with self.assertRaises(rotation.RotationError):
                 self.run_preflight(state, **kwargs)
+
+    def test_enabled_mode_rotates_only_a_live_enabled_user(self):
+        self.assertEqual(self.run_preflight(self.state(), enabled=True, mode="enabled"), E2E_PREFLIGHT)
+        # Disabled outside Terraform (e.g. an emergency stop): stop before any write.
+        with self.assertRaises(rotation.RotationError):
+            self.run_preflight(self.state(), enabled=False, mode="enabled")
 
     def test_e2e_parameter_requires_one_secure_string_with_key_and_tier(self):
         good = {"Type": "SecureString", "KeyId": "alias/fixture-key", "Tier": "Advanced"}

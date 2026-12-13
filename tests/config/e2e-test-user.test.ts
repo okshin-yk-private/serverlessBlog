@@ -49,11 +49,33 @@ const prdAuth = code(
   )
 );
 
-describe('DEV E2E Cognito user stays disabled on a normal apply', () => {
-  test('DEV keeps the user and pins sign-in to a literal false', () => {
+const devMain = code(
+  readFileSync('terraform/environments/dev/main.tf', 'utf8')
+);
+
+describe('DEV E2E Cognito user sign-in is explicit and reviewed', () => {
+  test('DEV keeps the user and pins sign-in to a literal (enabled)', () => {
     expect(devAuth).toMatch(/^\s*create_e2e_test_user\s*=\s*true\s*$/m);
-    // A literal, not a root variable: TF_VAR_* or -var must not re-enable it.
-    expect(devAuth).toMatch(/^\s*e2e_test_user_enabled\s*=\s*false\s*$/m);
+    // A literal, not a root variable: TF_VAR_* or -var must not flip it.
+    expect(devAuth).toMatch(/^\s*e2e_test_user_enabled\s*=\s*true\s*$/m);
+  });
+
+  test('re-enabling is gated by a reviewed literal approval recorded after the user update', () => {
+    const approval = block(
+      devMain,
+      'resource "terraform_data" "e2e_admin_sign_in_approval" {'
+    );
+    // A non-empty literal only: no variable, secret or environment-specific id.
+    expect(approval).toMatch(/^\s*input\s*=\s*"[0-9a-z-]{8,80}"\s*$/m);
+    expect(approval).not.toMatch(/var\.|local\.|data\.|module\.auth\./);
+    expect(approval).not.toMatch(/\b\d{12}\b|ap-northeast-1_|arn:aws/);
+    expect(approval).toMatch(/^\s*depends_on\s*=\s*\[module\.auth\]\s*$/m);
+    expect(approval).not.toMatch(/count|for_each|lifecycle|triggers_replace/);
+    expect(devMain.match(/e2e_admin_sign_in_approval/g)).toHaveLength(1);
+    // The guard watches exactly this address.
+    expect(readFileSync('scripts/rotate_dev_access.py', 'utf8')).toContain(
+      'E2E_SIGN_IN_APPROVAL = "terraform_data.e2e_admin_sign_in_approval"'
+    );
   });
 
   test('the module manages enabled explicitly and defaults to disabled', () => {

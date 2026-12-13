@@ -104,8 +104,15 @@ esac`;
 describe('DEV E2E admin while sign-in is intentionally disabled', () => {
   test('the workflow mode matches the Terraform literal and username', () => {
     const devMain = readFileSync('terraform/environments/dev/main.tf', 'utf8');
-    expect(devMain).toMatch(/^\s*e2e_test_user_enabled\s*=\s*false\s*$/m);
-    expect(workflow).toMatch(/^ {2}DEV_E2E_ADMIN_SIGN_IN: 'disabled'$/m);
+    const literal = devMain.match(
+      /^\s*e2e_test_user_enabled\s*=\s*(true|false)\s*$/m
+    )?.[1];
+    expect(literal).toBeTruthy();
+    const mode = literal === 'true' ? 'enabled' : 'disabled';
+    expect(workflow).toMatch(
+      new RegExp(`^ {2}DEV_E2E_ADMIN_SIGN_IN: '${mode}'$`, 'm')
+    );
+    expect(workflow.match(/^ {2}DEV_E2E_ADMIN_SIGN_IN:/gm)).toHaveLength(1);
     const variables = readFileSync(
       'terraform/modules/auth/variables.tf',
       'utf8'
@@ -217,8 +224,23 @@ describe('DEV E2E admin while sign-in is intentionally disabled', () => {
     );
     expect(admin).toContain('E2E_ADMIN_API_CHECK: required');
     const upload = stepBlock('Upload Admin E2E Test Summary');
+    // 実行ステップが skip されたら (無効時・前段の失敗時) 同名ファイルを上げない
     expect(upload).toContain(
-      "if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'"
+      "if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled' && steps.e2e_admin.outcome != 'skipped'"
+    );
+    expect(admin).toContain('id: e2e_admin');
+    expect(stepBlock('Upload Public E2E Test Summary')).toContain(
+      "if: always() && steps.e2e_public.outcome != 'skipped'"
+    );
+    expect(stepBlock('Run Post-Deploy E2E Tests (Public)')).toContain(
+      'id: e2e_public'
+    );
+    // 開始前に出力先を空にする (以前の同名サマリーを残さない)
+    expect(stepBlock('Reset E2E safe summaries')).toContain(
+      'run: rm -rf "$RUNNER_TEMP/e2e-safe-summary"'
+    );
+    expect(e2eJob.indexOf('- name: Reset E2E safe summaries')).toBeLessThan(
+      e2eJob.indexOf('- name: Run Post-Deploy E2E Tests (Public)')
     );
     // 今回の Admin 実行が書いたサマリーだけを上げる (共有レポートは上げない)
     expect(upload).toContain(

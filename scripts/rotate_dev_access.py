@@ -5,7 +5,8 @@ The receipt stays on the runner until the always-run cleanup step. A failed appl
 must be recovered by deploying the NEW SSM value, never restoring an exposed one.
 An interrupted E2E rotation is recovered by another explicit rotation only in the
 cases e2e_preflight accepts; other cases stop before any write and need a
-separate, explicitly approved recovery. The E2E user is never re-enabled.
+separate, explicitly approved recovery. Rotation never re-enables the E2E user;
+only a normal deploy that carries a new reviewed sign-in approval may.
 """
 
 import argparse
@@ -37,6 +38,11 @@ E2E_MEMBERSHIP = "module.auth.aws_cognito_user_in_group.e2e_admin[0]"
 E2E_SSM_PASSWORD = "module.auth.aws_ssm_parameter.e2e_admin_password[0]"
 E2E_SSM_EMAIL = "module.auth.aws_ssm_parameter.e2e_admin_email[0]"
 E2E_ADDRESSES = (E2E_PASSWORD, E2E_USER, E2E_MEMBERSHIP, E2E_SSM_PASSWORD, E2E_SSM_EMAIL)
+# Reviewed, one-shot approval for moving the disabled E2E user to enabled
+# (terraform/environments/dev/main.tf). Only a plan that records a NEW approval
+# value may re-enable; an unchanged approval never re-authorizes a later disable.
+E2E_SIGN_IN_APPROVAL = "terraform_data.e2e_admin_sign_in_approval"
+APPROVAL_WRITES = (["create"], ["update"], ["delete", "create"], ["create", "delete"])
 USER_POOL = "module.auth.aws_cognito_user_pool.main"
 # Anchored on this file: the Deploy workflow runs the deploy script (and so this
 # helper) from terraform/environments/dev, prepare/verify run from the repo root.
@@ -284,26 +290,45 @@ def changed_keys(change):
     return {key for key in keys if before.get(key) != after.get(key) or unknown.get(key)}
 
 
+def approval_recorded(change):
+    """True only when this plan writes a new, non-empty approval value."""
+    if not change or change.get("actions") not in APPROVAL_WRITES:
+        return False
+    before, after = change.get("before") or {}, change.get("after") or {}
+    value = after.get("input")
+    return isinstance(value, str) and bool(value.strip()) and value != before.get("input")
+
+
 def guard_e2e_plan(plan, mode):
     """Refuse any plan that could write an older E2E generation or touch the user's identity.
 
     Terraform never writes the E2E password parameter after creation in any mode:
     it must stay no-op (tag-only updates allowed), so it is neither rewritten nor
     deleted/recreated. normal: the generator is kept and the user may only move
-    to the intended sign-in state. rotation: the generator is replaced and the
-    existing user's password is updated in place; sync-e2e later overwrites the
-    same SSM parameter. targeted: E2E resources may be absent, and must be no-op
-    when present. Values are compared in memory and never printed.
+    to the intended sign-in state; disabled -> enabled additionally needs a new
+    reviewed approval in the same plan, while enabled -> enabled and any move to
+    disabled need none. rotation: the generator is replaced and the existing
+    user's password is updated in place; sync-e2e later overwrites the same SSM
+    parameter. targeted: E2E resources may be absent, and must be no-op when
+    present. rotation and targeted plans never re-enable the user or record an
+    approval. Values are compared in memory and never printed.
     """
     require(mode in ("normal", "rotation", "targeted"), "Unknown E2E plan guard mode")
-    families = {address.rsplit("[", 1)[0] for address in E2E_ADDRESSES}
-    changes = {}
+    families = {address.rsplit("[", 1)[0] for address in (*E2E_ADDRESSES, E2E_SIGN_IN_APPROVAL)}
+    changes, approval = {}, None
     for item in plan.get("resource_changes", []):
         address = item.get("address", "")
         if address.split("[", 1)[0] in families:
-            require(address in E2E_ADDRESSES and address not in changes,
+            require(address in (*E2E_ADDRESSES, E2E_SIGN_IN_APPROVAL) and address not in changes and
+                    not (address == E2E_SIGN_IN_APPROVAL and approval is not None),
                     "Unexpected E2E resource instance in plan; target is ambiguous")
-            changes[address] = item.get("change") or {}
+            if address == E2E_SIGN_IN_APPROVAL:
+                approval = item.get("change") or {}
+            else:
+                changes[address] = item.get("change") or {}
+    if mode != "normal":
+        require(approval is None or approval.get("actions") == ["no-op"],
+                "Only a normal deploy may record an E2E sign-in approval")
     if mode == "targeted":
         require(all(change.get("actions") == ["no-op"] for change in changes.values()),
                 "Targeted plan must not change E2E resources")
@@ -328,8 +353,13 @@ def guard_e2e_plan(plan, mode):
             "E2E user identity must not change")
     require(after.get("enabled") is expected_sign_in(),
             "Planned E2E sign-in state differs from the intended state")
-    require(before.get("enabled") is not False or after.get("enabled") is False,
-            "A deploy must never re-enable the E2E user")
+    if before.get("enabled") is not True and after.get("enabled") is True:
+        # A disabled (or unknown) user may become enabled only through a reviewed,
+        # one-shot approval recorded in this same normal plan. An unchanged
+        # approval cannot re-enable a user disabled later (e.g. in an emergency).
+        require(mode == "normal", "Only a normal deploy may re-enable the E2E user")
+        require(approval_recorded(approval),
+                "Re-enabling the E2E user needs a new reviewed sign-in approval in the same plan")
     require(not after.get("temporary_password") and "temporary_password" not in changed_keys(user),
             "E2E user must not receive a temporary password")
     user_changes = changed_keys(user) - USER_COMPUTED

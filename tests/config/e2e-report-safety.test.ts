@@ -17,6 +17,7 @@ import {
 } from '../e2e/utils/safeErrors';
 import SafeReporter, {
   isPurgeableOutputDir,
+  requiredAdminRunProblem,
   safeErrorText,
   SELECTED_PROJECTS_KEY,
   SUMMARY_FILE_ENV,
@@ -490,5 +491,134 @@ describe('deploy.yml uploads only the summary each step wrote', () => {
 
   test('no step uploads the shared playwright-report-aws directory', () => {
     expect(yml).not.toMatch(/path:\s*playwright-report-aws/);
+  });
+});
+
+describe('E2E_ADMIN_API_CHECK=required: the admin project must actually run and pass', () => {
+  const t = (
+    project: string,
+    status: 'passed' | 'failed' | 'skipped' | 'timedOut' | 'interrupted',
+    title = 'login',
+    location = 'tests/e2e/specs/admin-auth.spec.ts:35'
+  ) => ({ project, title, location, status });
+
+  test('no run, a skip or no pass is a problem; a retry that passes is not', () => {
+    expect(requiredAdminRunProblem([])).toContain('no admin-chromium test ran');
+    expect(requiredAdminRunProblem([t('chromium', 'passed')])).toContain(
+      'no admin-chromium test ran'
+    );
+    expect(
+      requiredAdminRunProblem([
+        t('admin-chromium', 'passed'),
+        t('admin-chromium', 'skipped', 'other'),
+      ])
+    ).toContain('skipped');
+    expect(requiredAdminRunProblem([t('admin-chromium', 'failed')])).toContain(
+      'no admin-chromium test passed'
+    );
+    expect(
+      requiredAdminRunProblem([
+        t('admin-chromium', 'failed'),
+        t('admin-chromium', 'passed'),
+      ])
+    ).toBeNull();
+    expect(
+      requiredAdminRunProblem([
+        t('admin-chromium', 'passed'),
+        t('admin-chromium', 'passed', 'invalid credentials', 'x.spec.ts:87'),
+      ])
+    ).toBeNull();
+  });
+
+  test('onEnd overrides a passed result, records why, and keeps credentials out', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'safe-required-'));
+    const saved = {
+      check: process.env.E2E_ADMIN_API_CHECK,
+      file: process.env[SUMMARY_FILE_ENV],
+    };
+    const log = console.log;
+    const err = console.error;
+    const printed: string[] = [];
+    console.log = (m: string) => printed.push(String(m));
+    console.error = (m: string) => printed.push(String(m));
+    try {
+      const file = join(dir, 'admin.json');
+      process.env[SUMMARY_FILE_ENV] = file;
+      const end = (required: boolean, tests: [string, string][]) => {
+        if (required) process.env.E2E_ADMIN_API_CHECK = 'required';
+        else delete process.env.E2E_ADMIN_API_CHECK;
+        const reporter = new SafeReporter();
+        for (const [project, status] of tests) {
+          reporter.onTestEnd(
+            {
+              parent: { project: () => ({ name: project }) },
+              titlePath: () => ['', project, 'admin-auth.spec.ts', 'login'],
+              location: { file: join(ROOT, 'admin-auth.spec.ts'), line: 1 },
+            } as never,
+            { status, errors: [], retry: 0, duration: 1 } as never
+          );
+        }
+        const override = reporter.onEnd({
+          status: 'passed',
+          startTime: new Date(0),
+          duration: 1,
+        } as never);
+        return { override, summary: JSON.parse(readFileSync(file, 'utf8')) };
+      };
+      const skipped = end(true, [['admin-chromium', 'skipped']]);
+      expect(skipped.override).toEqual({ status: 'failed' });
+      expect(skipped.summary.status).toBe('failed');
+      expect(skipped.summary.globalErrors.join('\n')).toContain('skipped');
+      const none = end(true, [['chromium', 'passed']]);
+      expect(none.override).toEqual({ status: 'failed' });
+      const ok = end(true, [['admin-chromium', 'passed']]);
+      expect(ok.override).toBeUndefined();
+      expect(ok.summary.status).toBe('passed');
+      // required でない実行 (公開側・手元) は従来どおり
+      const notRequired = end(false, [['chromium', 'passed']]);
+      expect(notRequired.override).toBeUndefined();
+      expectClean(printed.join('\n'));
+    } finally {
+      console.log = log;
+      console.error = err;
+      for (const [k, v] of [
+        ['E2E_ADMIN_API_CHECK', saved.check],
+        [SUMMARY_FILE_ENV, saved.file],
+      ] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('deploy.yml never uploads a summary from a step that did not run', () => {
+  const yml = readFileSync(
+    resolve(ROOT, '.github/workflows/deploy.yml'),
+    'utf8'
+  );
+  const step = (name: string) => {
+    const start = yml.indexOf(`- name: ${name}`);
+    expect(start).toBeGreaterThan(-1);
+    const next = yml.indexOf('\n      - name:', start + 1);
+    return yml.slice(start, next === -1 ? undefined : next);
+  };
+
+  test('each upload is tied to its run step id and the summary dir is reset first', () => {
+    for (const [kind, id] of [
+      ['Public', 'e2e_public'],
+      ['Admin', 'e2e_admin'],
+    ] as const) {
+      expect(step(`Run Post-Deploy E2E Tests (${kind})`)).toContain(
+        `id: ${id}`
+      );
+      expect(step(`Upload ${kind} E2E Test Summary`)).toContain(
+        `steps.${id}.outcome != 'skipped'`
+      );
+    }
+    expect(yml.indexOf('- name: Reset E2E safe summaries')).toBeLessThan(
+      yml.indexOf('- name: Run Post-Deploy E2E Tests (Public)')
+    );
   });
 });

@@ -160,6 +160,17 @@ async function runAdminApiCheck(deps: AwsTeardownDeps): Promise<void> {
       session.idToken
     );
     deps.log('✅ Authenticated admin post list succeeded (draft, published)');
+    // required (deploy.yml の Admin ステップ) は admin-chromium の実行が前提。一覧検査だけ
+    // 通っても、ログイン画面と画面からの管理 API 検査が実行されていなければ失敗にする。
+    if (
+      required &&
+      !(deps.selectedProjects ?? []).includes(ADMIN_PROJECT_NAME)
+    ) {
+      throw new SafeE2EError(
+        'config',
+        'E2E_ADMIN_API_CHECK=required but admin-chromium did not run (or the safe reporter did not record it); the admin login and browser API checks did not run.'
+      );
+    }
     if (leftoverTestPosts > 0) {
       deps.log(
         `ℹ️  ${leftoverTestPosts} ${E2E_TEST_PREFIX} post(s) remain. ` +

@@ -740,6 +740,76 @@ run "e2e_user_disabled_in_place_without_touching_credentials" {
   }
 }
 
+# Test 36a-36b: 無効のまま apply された既存ユーザーを、置換・資格情報の書き換えなしに
+# in-place で有効へ戻す (DEV の再有効化。承認の検査は rotate_dev_access.py guard-plan)。
+run "e2e_user_existing_disabled_state" {
+  command   = apply
+  state_key = "e2e_sign_in_toggle"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  override_resource {
+    target = aws_cognito_user_pool.main
+    values = { id = "ap-northeast-1_Fixture00" }
+  }
+
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_password
+    values = { version = 3 }
+  }
+
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_email
+    values = { version = 1 }
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "Fixture must start from a disabled user in state"
+  }
+}
+
+run "e2e_user_re_enabled_in_place_without_touching_credentials" {
+  command   = plan
+  state_key = "e2e_sign_in_toggle"
+
+  variables {
+    user_pool_name        = "test-blog-user-pool"
+    environment           = "dev"
+    create_e2e_test_user  = true
+    e2e_test_user_enabled = true
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == true
+    error_message = "e2e_test_user_enabled = true must enable the existing user"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].id != "" && aws_cognito_user.e2e_admin[0].sub != ""
+    error_message = "Re-enabling must update the existing user in place, never replace it"
+  }
+
+  assert {
+    condition     = aws_cognito_user_in_group.e2e_admin[0].id != "" && aws_cognito_user_in_group.e2e_admin[0].group_name == aws_cognito_user_group.admin.name
+    error_message = "Re-enabling must keep the existing admin group membership"
+  }
+
+  assert {
+    condition     = aws_ssm_parameter.e2e_admin_password[0].version == 3 && aws_ssm_parameter.e2e_admin_email[0].version == 1
+    error_message = "Re-enabling must not rewrite or recreate the SSM parameters"
+  }
+
+  assert {
+    condition     = nonsensitive(length(random_password.e2e_admin[0].result) > 0 && aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "Re-enabling must not regenerate or change the password"
+  }
+}
+
 # =============================================================================
 # E2E credential generations (fictitious local values only)
 # =============================================================================

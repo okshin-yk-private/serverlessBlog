@@ -243,16 +243,33 @@ describe('verifyAwsAdminApi', () => {
     expect(logs.join('\n')).toContain('admin-chromium did not run');
   });
 
-  test('required runs the check even when only the public project ran', async () => {
+  test('required runs the check even when only the public project ran, then fails the run', async () => {
+    for (const selectedProjects of [['chromium'], [], null]) {
+      const { deps, calls } = harness({
+        env: { ...CREDS, E2E_ADMIN_API_CHECK: 'required' },
+        selectedProjects,
+      });
+
+      const error = await caught(verifyAwsAdminApi(deps));
+
+      // 一覧検査そのものは実行し (読み取りのみ)、admin-chromium が動いていないことで失敗する
+      expect(calls[0]).toBe('login');
+      expect(calls.some((c) => c.startsWith('GET '))).toBe(true);
+      expect(calls.some((c) => c.startsWith('DELETE '))).toBe(false);
+      expect(error.message).toContain('admin-chromium did not run');
+    }
+  });
+
+  test('required passes when admin-chromium ran and the list succeeds', async () => {
     const { deps, calls } = harness({
       env: { ...CREDS, E2E_ADMIN_API_CHECK: 'required' },
-      selectedProjects: ['chromium'],
+      selectedProjects: ['admin-chromium'],
     });
 
     await verifyAwsAdminApi(deps);
 
     expect(calls[0]).toBe('login');
-    expect(calls.some((c) => c.startsWith('GET '))).toBe(true);
+    expect(calls.some((c) => c.startsWith('DELETE '))).toBe(false);
   });
 
   test('fails instead of skipping when the selected projects are unknown (safe reporter not running)', async () => {

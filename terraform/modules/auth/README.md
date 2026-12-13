@@ -106,9 +106,58 @@ App Clientで有効な認証フロー（管理画面はAmplify経由でCognito�
   他の差分が同時にある plan については、次節の世代管理と plan ガードを参照してください。
 - 新規作成時は、`AdminCreateUser` の直後に `AdminDisableUser` が呼ばれます。このため作成から無効化までの
   短い間はユーザーが有効です。無効化が失敗した場合の扱い（tainted 判定と次回 apply での置換）は未検証です。
-- DEV のデプロイは、サインインの再有効化を plan ガードで拒否します（後述）。再有効化するには
-  `e2e_test_user_enabled = true` への変更とあわせて、ガード・workflow の `DEV_E2E_ADMIN_SIGN_IN`・
-  対応するテストを同じ PR でレビューを受けて変更します。
+- DEV の意図した状態は 2 か所で同じ値にします。`terraform/environments/dev/main.tf` の
+  `e2e_test_user_enabled`（リテラル）と、`.github/workflows/deploy.yml` の `DEV_E2E_ADMIN_SIGN_IN`
+  （`enabled` / `disabled`）です。plan ガードは、計画後の `enabled` がこの値と異なる plan を apply 前に拒否します。
+
+### DEV の無効→有効（レビュー済みの一回限りの遷移）
+
+plan ガード（`scripts/rotate_dev_access.py guard-plan`）は、状態の遷移ごとに次のように扱います。
+
+| 計画前 → 計画後 | 扱い |
+|---|---|
+| 無効（または不明）→ 有効 | 通常の Deploy で、かつ同じ plan が承認 `terraform_data.e2e_admin_sign_in_approval` に**新しい値**を記録する場合だけ許可（作成・値の変更・置換）。承認が無い、値が変わらない、空の値の場合は拒否 |
+| 有効 → 有効 | 承認なしで許可（毎回の Admin E2E のための定常状態） |
+| 有効 → 無効 | 承認なしで常に許可（`disabled` 設定時） |
+| 明示回転・targeted の plan | 再有効化も承認の記録も拒否（承認は no-op か不在のみ） |
+
+いずれの場合も、パスワード・一時パスワード・SSM の書込み、ユーザーの置換や識別子（username・pool・sub）の変更、
+グループ所属の変更は従来どおり拒否します。再有効化の差分は `enabled` だけです。
+
+- 承認値は秘密値・環境固有の ID を含まないリテラルで、`depends_on = [module.auth]` によりユーザーの更新が成功した apply
+  でだけ state に記録されます。ユーザーの更新が失敗した場合は記録されないため、同じ値のまま再試行できます。
+- 承認値は一度 state に記録されると、同じ値では再有効化を許可しません。このため、後から Terraform 外で無効化
+  （緊急停止）したユーザーを通常の Deploy が戻すことはありません。その Deploy は、計画後 `enabled = true` と計画前
+  `false` の差を承認なしの再有効化として拒否し、apply 前に停止します。
+
+**有効化の手順（DEV）**
+
+1. 1 つの PR で次の 3 点をまとめて変更し、レビューを受けます。
+   - `e2e_test_user_enabled = true`
+   - `DEV_E2E_ADMIN_SIGN_IN: 'enabled'`
+   - 承認値を、未使用の新しい値（日付と理由など）に変更
+2. merge 後の DEV Deploy で、plan ガードが遷移と承認を確認し、`AdminEnableUser` による in-place 更新だけを適用します。
+3. 続く post-deploy E2E が、Public に続いて Admin（ログイン成功 → ログイン後の画面からの管理 API 一覧 → 後処理の
+   認証済み一覧検査）を必須で実行します。資格情報の欠落・ログイン失敗・401・実行漏れはいずれもジョブ失敗です。
+
+前提として、SSM `/serverless-blog/dev/e2e/admin-password` の値で Cognito にログインできる必要があります。Cognito は
+パスワードを返さないため、この一致は Deploy 前には確認できません（不一致なら手順 3 のログインが失敗し、Deploy は失敗します）。
+
+**無効に戻す手順**
+
+1. PR で `e2e_test_user_enabled = false` と `DEV_E2E_ADMIN_SIGN_IN: 'disabled'` に変更します（承認値は変えなくてよい）。
+2. Deploy が `AdminDisableUser` で無効化します。post-deploy は資格情報を読まず、`Enabled=false` を確認して
+   Admin 系が未実施であることを明示します。
+
+**緊急停止と復旧**
+
+- 即時に止める場合は、権限のある運用者が Terraform 外で `AdminDisableUser` を実行します（workflow・スクリプトには
+  有効化の経路はありません）。その後の通常 Deploy は、上記のとおりガードで停止します（意図した fail-closed）。
+- 続けて PR で無効設定（上記「無効に戻す手順」）を merge し、Deploy を復旧させます。漏えいの疑いがある場合は、無効の
+  まま明示回転（`rotate_dev_access=true`）でパスワードを新しい世代にします（回転は計画前後とも意図した状態に一致する
+  ことを要求し、再有効化はしません）。
+- 再び有効にするときは、有効化の手順を新しい承認値でやり直します。
+
 
 ## E2E パスワードの世代管理
 
@@ -128,7 +177,7 @@ App Clientで有効な認証フロー（管理画面はAmplify経由でCognito�
 - **明示回転:**
   1. `rotate_dev_access.py prepare` が、Basic 認証のパスワードを変える前に次を確認します。
      - E2E ユーザー、pool、ユーザー名パラメータが一致すること。
-     - `Enabled` が意図した状態（DEV では `false`）であること。
+     - `Enabled` が意図した状態（`DEV_E2E_ADMIN_SIGN_IN` の値）であること。
      - SSM パラメータが 1 件だけ存在する SecureString であること。現在の値・版・KeyId・Tier を記録します。
      - state 上の生成器と Cognito のパスワード記録が、後述の再開可能な関係にあること。
   2. 最終 plan では、生成器が置換され、既存ユーザーのパスワードだけが in-place で更新されます。
@@ -149,9 +198,9 @@ App Clientで有効な認証フロー（管理画面はAmplify経由でCognito�
   - SSM の書込み・削除・再作成・型変更（タグのみの更新は許可）。
   - 通常段階での生成器・Cognito パスワードの変更。
   - ユーザーの識別子（username、pool、sub）の変更。
-  - 意図した状態（`DEV_E2E_ADMIN_SIGN_IN`）と異なる `enabled`。
+  - 意図した状態（`DEV_E2E_ADMIN_SIGN_IN`）と異なる `enabled`、および新しい承認を伴わない無効→有効。
   - E2E リソースの作成・削除・欠落。
-- **途中で止まった場合（ユーザーは無効のまま、旧値への復帰はしない）:**
+- **途中で止まった場合（サインイン状態は変えず、旧値への復帰はしない）:**
 
   | 状態 | 扱い |
   |------|------|
