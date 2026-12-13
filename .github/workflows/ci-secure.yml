@@ -941,6 +941,11 @@ jobs:
             echo "Backup protection rejected the plan. No summary will be published."
             exit 1
           fi
+          # Advisory only. Keep the Plan and summary available for maintenance
+          # reviews. Deploy independently checks its own saved binary.
+          if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py < tfplan.json >> tfplan_output.txt 2>&1; then
+            echo "::warning::DEV routine deployment not confirmed. Review before merging."
+          fi
           python3 ../../../scripts/ci/summarize_plan.py < tfplan.json > tfplan-summary.md
           cat tfplan-summary.md
           echo "exitcode=$exitcode" >> "$GITHUB_OUTPUT"

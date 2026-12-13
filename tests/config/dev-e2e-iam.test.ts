@@ -7,7 +7,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -1262,14 +1261,13 @@ describe('DEV Plan and routine deployment separation', () => {
       );
       expect(guard).toBeGreaterThan(list.indexOf(prod));
       expect(guard).toBeLessThan(first);
-      expect(list[guard].if).toBeUndefined();
+      expect(gate(list[guard].if!, devContext)).toBe(true);
+      expect(gate(list[guard].if!, prodContext)).toBe(false);
       for (const TARGET of ['dev', 'prd']) {
         for (const DEV of ['success', 'failure', 'skipped']) {
           for (const PROD of ['success', 'failure', 'skipped']) {
             const ok =
-              TARGET === 'dev'
-                ? DEV === 'success' && PROD === 'skipped'
-                : DEV === 'skipped' && PROD === 'success';
+              TARGET === 'dev' && DEV === 'success' && PROD === 'skipped';
             expect(
               spawnSync('bash', ['-e', '-c', list[guard].run!], {
                 env: { TARGET, DEV, PROD },
@@ -1337,89 +1335,101 @@ describe('DEV Plan and routine deployment separation', () => {
   }
 });
 
-test('routine Apply checks the saved plan before touching KVS or applying', () => {
-  const script = deploy.jobs['deploy-infrastructure-dev'].steps!.find(
+test('real DEV Apply shell uses the same saved-plan rules as the advisory CI check', () => {
+  const infrastructure = deploy.jobs['deploy-infrastructure-dev'];
+  const apply = infrastructure.steps!.find(
     (s) => s.name === 'Terraform Apply'
   )!.run!;
-  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'routine-'));
-  try {
-    const workspace = join(dir, 'repo');
-    const cwd = join(workspace, 'terraform/environments/dev');
-    mkdirSync(cwd, { recursive: true });
-    mkdirSync(join(workspace, 'scripts'));
-    writeFileSync(
-      join(workspace, 'scripts/deploy_passkey_infrastructure.sh'),
-      readFileSync('scripts/deploy_passkey_infrastructure.sh')
-    );
-    const commands: Record<string, string> = {
-      python3: `case "$*" in
-        *--inspect-tier*) echo "$TIER" ;;
-        *--inspect-mfa*) echo "$MFA" ;;
-        *--check-plan*) cat >/dev/null; echo "$SMS" ;;
-        *-c*) echo 100 ;;
-        *) cat >/dev/null ;;
-      esac`,
-      terraform: `case "$2" in
-        show) echo "$PLAN" ;;
-        apply) echo apply >> "$LOG" ;;
-      esac`,
-      aws: 'echo fixture',
-      bun: 'echo routes >> "$LOG"',
-    };
-    for (const [name, body] of Object.entries(commands)) {
-      writeFileSync(join(dir, name), '#!/bin/bash\n' + body + '\n', {
-        mode: 0o700,
+  const plan = ciSecure.jobs['terraform-plan-dev'].steps!.find(
+    (s) => s.id === 'plan'
+  )!.run!;
+  expect(plan).toContain(
+    'if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py < tfplan.json'
+  );
+  expect(plan).toContain('::warning::DEV routine deployment not confirmed');
+  expect(apply).toContain('check_dev_routine_plan.py');
+  expect(JSON.stringify(infrastructure)).not.toMatch(
+    /prepareRoutes|release-kvs-arn/
+  );
+  const result = spawnSync(
+    'python3',
+    ['-IS', 'scripts/ci/check_dev_routine_plan.test.py'],
+    {
+      encoding: 'utf8',
+      timeout: 90000,
+    }
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toMatch(/Ran [1-9]\d* tests/);
+  expect(result.stderr).toContain('OK');
+}, 95000);
+
+for (const id of ['build-frontend-admin', 'build-astro']) {
+  test(
+    id +
+      ' keeps the original PRD infrastructure success/skipped rule and step order',
+    () => {
+      const job = deploy.jobs[id];
+      const admin = id === 'build-frontend-admin';
+      for (const event of ['push', 'workflow_dispatch']) {
+        for (const selected of ['true', 'false']) {
+          for (const dev of ['success', 'skipped', 'failure', 'cancelled']) {
+            for (const prd of ['success', 'skipped', 'failure', 'cancelled']) {
+              const baseAllowed = [dev, prd].every(
+                (result) => result === 'success' || result === 'skipped'
+              );
+              expect(
+                gate(job.if!, {
+                  ...prodContext,
+                  'github.event_name': event,
+                  'needs.detect-changes.outputs.deploy-infrastructure':
+                    selected,
+                  'needs.deploy-infrastructure-dev.result': dev,
+                  'needs.deploy-infrastructure-prd.result': prd,
+                })
+              ).toBe(baseAllowed);
+            }
+          }
+        }
+      }
+      const enabled = (ctx: Record<string, string>) =>
+        job.steps!.filter((s) => !s.if || gate(s.if, ctx));
+      const prod = enabled(prodContext);
+      expect(prod.map((s) => s.name)).toEqual([
+        'Checkout code',
+        ...(admin ? [] : ['Allocate public release revision before building']),
+        'Configure AWS credentials (OIDC) (PRD)',
+        admin ? 'Get Cognito Config from SSM' : 'Get API URL from SSM',
+        'Setup Node.js',
+        admin
+          ? 'Setup Bun + Install Dependencies (admin)'
+          : 'Setup Bun + Install Dependencies (public-astro)',
+        ...(admin
+          ? ['Set CloudFront URL', 'Build', 'Verify build artifact']
+          : [
+              'Cache public image transformations',
+              'Set site URL',
+              'Build Astro project',
+              'Validate build output',
+            ]),
+        'Upload build artifact',
+      ]);
+      expect(
+        prod.find((s) => s.id === 'prod-auth')?.with?.['role-session-name']
+      ).toBe(
+        admin ? 'GitHubActions-FrontendBuild-Admin' : 'GitHubActions-AstroBuild'
+      );
+      const install = (s: Step) => s.uses?.endsWith('/setup-bun-deps');
+      expect(prod.find(install)?.env).toBeUndefined();
+      const dev = enabled(devContext);
+      expect(dev.filter(install)).toHaveLength(1);
+      expect(dev.findIndex(install)).toBeLessThan(
+        dev.findIndex((s) => s.id === 'dev-auth')
+      );
+      expect(dev.find(install)?.env).toEqual({
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: '',
+        ACTIONS_ID_TOKEN_REQUEST_URL: '',
       });
     }
-    const log = join(dir, 'effects');
-    const plan = (action: string) =>
-      JSON.stringify({
-        complete: true,
-        errored: false,
-        resource_changes: [
-          {
-            type: 'aws_iam_role',
-            mode: 'managed',
-            change: { actions: [action] },
-          },
-          {
-            type: 'aws_lambda_function',
-            mode: 'managed',
-            change: { actions: ['update'] },
-          },
-        ],
-      });
-    for (const override of [
-      {},
-      { TIER: 'true' },
-      { MFA: 'true' },
-      { SMS: 'recover' },
-      { PLAN: '{}' },
-      ...['create', 'update', 'delete'].map((action) => ({
-        PLAN: plan(action),
-      })),
-    ]) {
-      writeFileSync(log, '');
-      const result = spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
-        cwd,
-        encoding: 'utf8',
-        input: '',
-        env: {
-          PATH: dir + ':' + process.env.PATH,
-          GITHUB_WORKSPACE: workspace,
-          TIER: 'false',
-          MFA: 'false',
-          SMS: 'ready',
-          LOG: log,
-          PLAN: plan('no-op'),
-          ...override,
-        },
-      });
-      const ok = !Object.keys(override).length;
-      expect(result.status === 0, result.stderr).toBe(ok);
-      expect(readFileSync(log, 'utf8')).toBe(ok ? 'routes\napply\n' : '');
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}, 30000);
+  );
+}

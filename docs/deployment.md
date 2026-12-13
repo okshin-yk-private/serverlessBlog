@@ -113,7 +113,8 @@ terraform apply -target=module.cdn
 
 `target-env` は `dev` / `prd`。共用ビルドの `github-env` だけを `dev-apply` / `prod` に対応させる。
 手動の DEV は `environment=dev`、`components` は `all`、`infrastructure`、`frontend`、`astro` のいずれかで、回転は無効にする。
-共用ジョブでは PRD のみ従来の認証 action を実行し、指定した側の認証だけが成功したことを SSM 参照前に検査する。
+共用ビルドの DEV は依存導入後に専用認証を実行し、DEV のみ成功したことを SSM 参照前に検査する。
+PRD は従来の認証 action、SSM、依存導入の順序を維持する。
 
 DEV Plan と Apply は `scripts/ci/dev_oidc_auth.py` が GitHub OIDC のみで認証する。
 `scripts/rotate_dev_access.py` の DEV 定数を使い、リポジトリと旧ロール名の一致を SHA-256 で検査する。
@@ -137,10 +138,18 @@ STS で1時間のセッションを要求し、応答の subject・audience・�
 たとえば `pull_request_target` は base ref を使う。ブランチ制約だけでは防げないため workflow、依存、キャッシュの変更に独立した審査を強制する。
 5ジョブが同じ権限を共有し、job 内の `id-token: write` はステップ間で隔離されない。環境変数の除去だけに依存しない。
 
+### DEV の定常適用範囲
+
+- PR と merge queue の DEV Plan は `scripts/ci/check_dev_routine_plan.py` を早期検査として使う。範囲外や判定不能なら警告を出し、従来の保全検査と要約を維持する。Plan が成功しても定常配信できるとは限らない。警告を確認した場合は統合前に保守担当と調整する。
+- DEV の Apply はまずティア・MFA を検査し、`configure_passkey_mfa.py --environment dev --check-only` で既存のパスキー、サインイン方式、アプリクライアントも確認する。段階適用スクリプトによる保全・E2E・MFA の検査と適用後の再確認を残す。実際に適用する保存 plan を直前にもう一度 JSON に変換し、同じ検査を必須とする。判定不能なら全件を停止する。CI の plan は再利用しない。
+- 許容するのは変更なし、列挙したデータソースの読取と、既存の東京リージョンの DEV アプリ Lambda 16件の純粋なコード更新だけ。アドレス、AWS provider、DEV アカウント、関数識別子、ZIP のパス、`source_code_hash` と適用直前のファイルの SHA-256 を照合する。差分はハッシュと限定した provider 計算属性の未確定値だけを許す。実行ロール、環境変数、タグ、設定、他リソース、外部 DNS、移動・取込・置換、ドリフトも保守対象。コード自体が実行ロールの権限で動くので、変更内容とビルド成果物の出所は別途審査する。
+- 保全用 `module.content_backup.aws_lambda_function.export` は既存ロールを通じてバックアップに書き込めるため、含む変更は通常関数との混在時も全件停止する。共通 Go 入力の変更で複数 ZIP が変わる場合も同様。追加候補は別途検証中で、採否決定までは許可しない。`-target` で一部を適用して完了扱いにしない。
+- 通常のインフラ配信は edge 変更を含まないため、既存リリースの KVS ルート再生成は行わない。サイトの新規公開は従来どおり `scripts/deploy/atomicDeploy.ts` がファイルを検証し、ルートとポインタを条件付きで更新する。edge 移行では独立した手順で旧リリースを検証し、必要なルートを切替**前**に準備する。
+- 判定は現行の Bash 呼出しと Terraform JSON・provider の出力形状に依存する。変更時は同じバージョンの匿名化した形で再検証する。判定後の外部変更、権限不足や複数関数の途中失敗は防げない。失敗時は対象ごとのコードハッシュと状態を照合する。自動再試行で成功扱いにしない。
+
 ### 定常権限外の変更と復旧
 
 - DEV の定常配信は回転、SMS ロール復旧、一般の IAM 書込みを扱わない。回転入力は検出時に停止し、従来の準備・検証・後処理には到達しない。ティア変更や MFA 初期設定も保守作業で先に解消する。
-- DEV は既存の段階適用スクリプトを使い、Bash 関数で通常の全体 plan だけを通す。対象限定の復旧や置換は拒否し、適用する保存 plan を再読取して IAM 変更を検出した時は KVS 更新前に停止する。スクリプトの引数・実行シェルの変更時はガードの再検証が必要。IAM の拒否は別途必須で、この検査だけで全権限の充足は証明できない。
 - 例外は配信を止め、対象と差分、必要権限、復旧担当を確認し、個別承認された独立の保守経路で実施する。回転は SSM・Cognito・API キーの世代と旧認証拒否の確認まで、SMS は下記の復元と MFA の読戻しまでを一組にする。定常ロールに一時的な管理者権限を与えない。
 - 途中失敗ではロック、KVS、S3、SSM と Cognito の整合を確認する。異常な引受は新規引受と既存セッションを両方封じ込める。原因を限定修正し最新 SHA で新規実行する。旧 secret や旧管理者への復帰、単純 revert、過去の run の再実行は避ける。
 
@@ -153,13 +162,13 @@ STS で1時間のセッションを要求し、応答の subject・audience・�
 1. `develop` 向け PR とマージキューで `.github/workflows/ci-secure.yml` が検証を実行する。
 2. マージ後、対象パスに変更のある `develop` への push で `deploy.yml` が DEV に、`main` への push で承認を経て PRD にデプロイする。
 3. 同じブランチの直近の成功した push デプロイを基準に対象を判定する。インフラが対象なら Lambda の復元またはビルド後に Terraform を実行する。
-4. インフラ反映が成功、または対象外の場合に、対象の Admin と Astro を並行してビルド・配信する。公開サイトの配置と検証は [atomic deployment](atomic-public-deployment.md) を参照。
+4. DEV はインフラ反映が成功、または対象外でスキップした場合に、対象の Admin と Astro を並行してビルド・配信する。PRD の共用ビルドは従来どおり両インフラジョブの success / skipped を許容し、インフラ選択時でも skipped なら進み得る。配信結果は必ず個別に確認する。公開サイトの配置と検証は [atomic deployment](atomic-public-deployment.md) を参照。
 
 ### Terraform の工程別計測
 
 `Terraform Apply` ステップの `terraform-deploy-phase` ログには工程名（`phase`）、経過ミリ秒（`durationMs`）、成否（`status`）を出力する。DEV の SMS 復旧は `sms-recovery-*`、必要時の Cognito ティア変更は `tier-upgrade-*`、本適用は `final-*` で区別する。MFA の設定・再確認も個別に記録する。
 
-`*-show` は段階適用スクリプトが保存した plan ごとに1回行う `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。DEV の定常配信では適用直前の追加の show とルート準備も apply 時間に含む。
+`*-show` は段階適用スクリプトが保存した plan ごとに1回行う `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。DEV の定常配信では追加の show と定常範囲の検査も apply 時間に含む。検査で失敗した場合も final-apply が失敗と記録されるため、記録だけでは変更開始を判定できない。
 
 DEV で tier と MFA の変更が不要かつ全体 plan で SMS 用 IAM 2件がともに `no-op` の場合、`sms-recovery-*` と `configure-mfa` は実行しない。適用後の `verify-mfa` は常に実行する。復旧が必要な場合は [DEV の SMS ロール復元](security/admin-passkey-rollout.md#dev-の-sms-ロール復元) を参照。
 

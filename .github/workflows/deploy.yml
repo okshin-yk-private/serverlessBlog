@@ -35,6 +35,7 @@ on:
       - 'scripts/ci/verify_public_contract.py'
       - 'scripts/ci/dev_e2e_auth.py'
       - 'scripts/ci/dev_oidc_auth.py'
+      - 'scripts/ci/check_dev_routine_plan.py'
       - '.github/workflows/deploy.yml'
       - '.github/actions/cache-astro-images/**'
       - 'tests/e2e/**'
@@ -373,14 +374,6 @@ jobs:
           # (deploy_passkey_infrastructure.sh and rotate_dev_access.py refuse it).
           terraform-wrapper: 'false'
 
-      - name: Setup Bun for route migration
-        uses: $/.github/actions/setup-bun-deps
-        env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
-        with:
-          working-directory: scripts/deploy
-
       - name: Configure AWS credentials (OIDC)
         id: dev-auth
         env:
@@ -428,13 +421,13 @@ jobs:
           echo "Deploying to DEV Environment"
           echo "========================================="
           # Routine releases must not bootstrap MFA or attempt SMS/IAM
-          # recovery. Check the exact saved plan before even updating KVS.
+          # recovery. Validate the existing client before any deployment.
           for inspection in --inspect-tier --inspect-mfa; do
             decision=$(python3 ../../../scripts/configure_passkey_mfa.py --environment dev "$inspection")
             [[ "$decision" == false ]] || exit 1
           done
+          python3 -IS ../../../scripts/configure_passkey_mfa.py --environment dev --check-only >/dev/null
           terraform() {
-            local bucket kvs
             [[ "$1" == "-chdir=$GITHUB_WORKSPACE/terraform/environments/dev" ]] || return 1
             case "$2" in
               plan)
@@ -443,19 +436,10 @@ jobs:
               show) ;;
               apply)
                 [[ $# == 5 && "$5" == */plan ]] || return 1
-                command terraform "$1" show -json "$5" | jq -e '
-                  .complete == true and .errored == false and
-                  (.resource_changes | type == "array") and
-                  all(.resource_changes[];
-                    (.type | startswith("aws_iam_") | not) or
-                    .mode == "data" or
-                    (.change.actions == ["no-op"] and (.change | has("importing") | not)))
-                ' >/dev/null || return 1
-                bucket=$(aws ssm get-parameter --name /serverless-blog/dev/storage/public-site-bucket-name --query Parameter.Value --output text) || return 1
-                kvs=$(aws ssm get-parameter --name /serverless-blog/dev/cdn/release-kvs-arn --query Parameter.Value --output text) || return 1
-                env -u TF_VAR_basic_auth_username -u TF_VAR_basic_auth_password -u TF_VAR_cloudflare_api_token \
-                  -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-                  bun "$GITHUB_WORKSPACE/scripts/deploy/prepareRoutes.ts" "$bucket" "$kvs" || return 1 ;;
+                # Inspect the same binary the next command will apply. Route
+                # preparation belongs only to a separately reviewed edge change.
+                command terraform "$1" show -json "$5" |
+                  python3 -IS "$GITHUB_WORKSPACE/scripts/ci/check_dev_routine_plan.py" || return 1 ;;
               *) return 1 ;;
             esac
             command terraform "$@"
@@ -622,9 +606,10 @@ jobs:
     needs: [detect-changes, deploy-infrastructure-dev, deploy-infrastructure-prd]
     environment: ${{ needs.detect-changes.outputs.github-env }}
     if: |
-      always() && !cancelled() && needs.detect-changes.result == 'success' &&
+      always() &&
       needs.detect-changes.outputs.deploy-frontend == 'true' &&
-      ((needs.detect-changes.outputs.target-env == 'dev' &&
+      ((!cancelled() && needs.detect-changes.result == 'success' &&
+        needs.detect-changes.outputs.target-env == 'dev' &&
         needs.detect-changes.outputs.github-env == 'dev-apply' &&
         github.ref == 'refs/heads/develop' &&
         (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access)) &&
@@ -635,9 +620,8 @@ jobs:
         needs.detect-changes.outputs.github-env == 'prod' &&
         github.ref == 'refs/heads/main' &&
         (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'prd')) &&
-        ((needs.detect-changes.outputs.deploy-infrastructure == 'true' && needs.deploy-infrastructure-prd.result == 'success') ||
-         (needs.detect-changes.outputs.deploy-infrastructure == 'false' && needs.deploy-infrastructure-prd.result == 'skipped')) &&
-        needs.deploy-infrastructure-dev.result == 'skipped'))
+        (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
+        (needs.deploy-infrastructure-prd.result == 'success' || needs.deploy-infrastructure-prd.result == 'skipped')))
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -645,11 +629,13 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'dev'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '22'
 
       - name: Setup Bun + Install Dependencies (admin)
+        if: needs.detect-changes.outputs.target-env == 'dev'
         uses: $/.github/actions/setup-bun-deps
         env:
           ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
@@ -684,13 +670,14 @@ jobs:
           role-session-name: GitHubActions-FrontendBuild-Admin
 
       - name: Require exactly the selected AWS session
+        if: needs.detect-changes.outputs.target-env == 'dev'
         env:
           TARGET: ${{ needs.detect-changes.outputs.target-env }}
           DEV: ${{ steps.dev-auth.outcome }}
           PROD: ${{ steps.prod-auth.outcome }}
         run: |
           case "$TARGET:$DEV:$PROD" in
-            dev:success:skipped|prd:skipped:success) ;;
+            dev:success:skipped) ;;
             *) exit 1 ;;
           esac
 
@@ -716,6 +703,18 @@ jobs:
             echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
           fi
 
+      - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'prd'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+
+      - name: Setup Bun + Install Dependencies (admin)
+        if: needs.detect-changes.outputs.target-env == 'prd'
+        uses: $/.github/actions/setup-bun-deps
+        with:
+          working-directory: frontend/admin
+
       - name: Set CloudFront URL
         id: cloudfront
         env:
@@ -729,7 +728,11 @@ jobs:
 
       - name: Build
         working-directory: frontend/admin
-        run: env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bun run build
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          fi
+          bun run build
         env:
           NODE_ENV: production
           VITE_COGNITO_USER_POOL_ID: ${{ steps.cognito.outputs.user_pool_id }}
@@ -929,9 +932,10 @@ jobs:
     needs: [detect-changes, deploy-infrastructure-dev, deploy-infrastructure-prd]
     environment: ${{ needs.detect-changes.outputs.github-env }}
     if: |
-      always() && !cancelled() && needs.detect-changes.result == 'success' &&
+      always() &&
       needs.detect-changes.outputs.deploy-astro == 'true' &&
-      ((needs.detect-changes.outputs.target-env == 'dev' &&
+      ((!cancelled() && needs.detect-changes.result == 'success' &&
+        needs.detect-changes.outputs.target-env == 'dev' &&
         needs.detect-changes.outputs.github-env == 'dev-apply' &&
         github.ref == 'refs/heads/develop' &&
         (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access)) &&
@@ -942,9 +946,8 @@ jobs:
         needs.detect-changes.outputs.github-env == 'prod' &&
         github.ref == 'refs/heads/main' &&
         (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'prd')) &&
-        ((needs.detect-changes.outputs.deploy-infrastructure == 'true' && needs.deploy-infrastructure-prd.result == 'success') ||
-         (needs.detect-changes.outputs.deploy-infrastructure == 'false' && needs.deploy-infrastructure-prd.result == 'skipped')) &&
-        needs.deploy-infrastructure-dev.result == 'skipped'))
+        (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
+        (needs.deploy-infrastructure-prd.result == 'success' || needs.deploy-infrastructure-prd.result == 'skipped')))
     steps:
       - name: Checkout code
         # Pin to specific commit SHA for security (Requirement 9.8)
@@ -957,12 +960,14 @@ jobs:
         run: echo "value=r$(date +%s)-${GITHUB_SHA::12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'dev'
         # Pin to specific commit SHA for security (Requirement 9.8)
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '22'
 
       - name: Setup Bun + Install Dependencies (public-astro)
+        if: needs.detect-changes.outputs.target-env == 'dev'
         # Pin to specific commit SHA for security (Requirement 9.8)
         uses: $/.github/actions/setup-bun-deps
         env:
@@ -972,6 +977,7 @@ jobs:
           working-directory: frontend/public-astro
 
       - name: Cache public image transformations
+        if: needs.detect-changes.outputs.target-env == 'dev'
         uses: $/.github/actions/cache-astro-images
         with:
           scope: ${{ needs.detect-changes.outputs.target-env }}
@@ -1005,13 +1011,14 @@ jobs:
           role-session-name: GitHubActions-AstroBuild
 
       - name: Require exactly the selected AWS session
+        if: needs.detect-changes.outputs.target-env == 'dev'
         env:
           TARGET: ${{ needs.detect-changes.outputs.target-env }}
           DEV: ${{ steps.dev-auth.outcome }}
           PROD: ${{ steps.prod-auth.outcome }}
         run: |
           case "$TARGET:$DEV:$PROD" in
-            dev:success:skipped|prd:skipped:success) ;;
+            dev:success:skipped) ;;
             *) exit 1 ;;
           esac
 
@@ -1025,6 +1032,26 @@ jobs:
           echo "::add-mask::$API_URL"
           echo "api_url=$API_URL" >> $GITHUB_OUTPUT
           echo "✓ API URL retrieved from SSM"
+
+      - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'prd'
+        # Pin to specific commit SHA for security (Requirement 9.8)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+
+      - name: Setup Bun + Install Dependencies (public-astro)
+        if: needs.detect-changes.outputs.target-env == 'prd'
+        # Pin to specific commit SHA for security (Requirement 9.8)
+        uses: $/.github/actions/setup-bun-deps
+        with:
+          working-directory: frontend/public-astro
+
+      - name: Cache public image transformations
+        if: needs.detect-changes.outputs.target-env == 'prd'
+        uses: $/.github/actions/cache-astro-images
+        with:
+          scope: ${{ needs.detect-changes.outputs.target-env }}
 
       - name: Set site URL
         id: site

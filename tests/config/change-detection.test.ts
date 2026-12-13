@@ -241,9 +241,12 @@ describe('complete push and PR component detection', () => {
     });
   }
 
-  test('the DEV auth helper alone selects PR/queue validation without auto-apply', () => {
+  test.each([
+    'scripts/ci/dev_oidc_auth.py',
+    'scripts/ci/check_dev_routine_plan.py',
+  ])('%s alone selects PR/queue validation without auto-apply', (path) => {
     const repo = fixture();
-    repo.write('scripts/ci/dev_oidc_auth.py');
+    repo.write(path);
     repo.commit();
     expect(flags(repo.detect('ci'))).toMatchObject({
       go: 'true',
@@ -411,6 +414,7 @@ describe('workflow wiring', () => {
       'scripts/ci/deploy-base.sh',
       'scripts/ci/dev_e2e_auth.py',
       'scripts/ci/dev_oidc_auth.py',
+      'scripts/ci/check_dev_routine_plan.py',
     ]) {
       expect(deploy.split('  workflow_dispatch:')[0]).toContain(`- '${path}'`);
     }
