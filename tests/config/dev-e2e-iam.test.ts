@@ -22,15 +22,22 @@ type Step = {
   with?: Record<string, unknown>;
   env?: Record<string, unknown>;
 };
+type Concurrency = {
+  group: string;
+  queue?: string;
+  'cancel-in-progress'?: boolean | string;
+};
 type Job = {
   name?: string;
+  concurrency?: Concurrency;
+  'timeout-minutes'?: number;
   environment?: unknown;
   permissions?: Record<string, string>;
   env?: Record<string, string>;
   if?: string;
   steps?: Step[];
 };
-type Workflow = { jobs: Record<string, Job> };
+type Workflow = { concurrency: Concurrency; jobs: Record<string, Job> };
 
 const deployText = readFileSync('.github/workflows/deploy.yml', 'utf8');
 const deploy = Bun.YAML.parse(deployText) as Workflow;
@@ -1144,6 +1151,83 @@ const prodContext = {
   'needs.deploy-infrastructure-dev.result': 'skipped',
   'needs.deploy-infrastructure-prd.result': 'success',
 };
+
+describe('DEV Terraform state serialization', () => {
+  test('only the two whole DEV jobs share a fixed multi-pending group', () => {
+    for (const [workflow, id, minutes] of [
+      [ciSecure, 'terraform-plan-dev', 20],
+      [deploy, 'deploy-infrastructure-dev', 30],
+    ] as const) {
+      const jobs = Object.entries(workflow.jobs)
+        .filter(([, job]) => job.concurrency !== undefined)
+        .map(([name]) => name);
+      expect(jobs).toEqual([id]);
+      const job = workflow.jobs[id];
+      expect(job.concurrency).toEqual({
+        group: 'dev-terraform-state',
+        queue: 'max',
+      });
+      expect(job['timeout-minutes']).toBe(minutes);
+      expect(workflow.concurrency.group).not.toBe(job.concurrency!.group);
+    }
+    expect(deploy.concurrency).toEqual({
+      group: 'deploy-${{ github.ref }}',
+      'cancel-in-progress': false,
+    });
+  });
+
+  test('a later workflow can only auto-cancel main CI, including after PR retargeting', () => {
+    expect(ciSecure.concurrency.group).toBe(
+      "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'develop' && '-develop' || '' }}"
+    );
+    const cancel = ciSecure.concurrency['cancel-in-progress'];
+    expect(typeof cancel).toBe('string');
+    const expression = String(cancel).match(/^\$\{\{([\s\S]+)\}\}$/)![1];
+    for (const [event, base, expected] of [
+      ['pull_request', 'develop', false],
+      ['merge_group', 'refs/heads/develop', false],
+      ['pull_request', 'main', true],
+      ['merge_group', 'refs/heads/main', true],
+      ['merge_group', 'main', true],
+      ['merge_group', '', false],
+      ['merge_group', 'refs/heads/other', false],
+    ] as const) {
+      expect(
+        gate(expression, {
+          'github.event_name': event,
+          'github.event.pull_request.base.ref':
+            event === 'pull_request' ? base : '',
+          'github.event.merge_group.base_ref':
+            event === 'merge_group' ? base : '',
+        })
+      ).toBe(expected);
+    }
+  });
+
+  test('the shared queue retains native S3 locking and both lock waits', () => {
+    const plan = ciSecure.jobs['terraform-plan-dev'].steps!.find(
+      (step) => step.id === 'plan'
+    )!.run!;
+    const script = readFileSync(
+      'scripts/deploy_passkey_infrastructure.sh',
+      'utf8'
+    );
+    expect(
+      readFileSync('terraform/environments/dev/backend.tf', 'utf8')
+    ).toMatch(/use_lockfile\s*=\s*true/);
+    expect(plan).toContain(
+      'terraform plan -out=tfplan.binary -lock-timeout=5m'
+    );
+    expect(script).toContain('LOCK_TIMEOUT="-lock-timeout=10m"');
+    expect(script).toContain(
+      'timed "$stage-plan" terraform_private plan "$LOCK_TIMEOUT"'
+    );
+    expect(script).toContain(
+      'timed "$stage-apply" terraform_private apply "$LOCK_TIMEOUT"'
+    );
+    expect(plan + script).not.toMatch(/-lock=false|force-unlock/);
+  });
+});
 
 describe('DEV Plan and routine deployment separation', () => {
   test('isolated auth contract', () => {

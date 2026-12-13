@@ -66,11 +66,8 @@ on:
         type: boolean
         default: false
 
-# develop/main への連続 push で terraform apply が同じ S3/DynamoDB state に対して
-# 同時に走らないよう、実行中の apply を cancel-in-progress で打ち切らず、キューイング
-# して順番に適用させる（plan と違い apply の取り消しはデータ不整合のリスクの方が大きい）。
-# CI（merge queue を含む）の Terraform Plan とは同じ state lock を共有するため、
-# deploy_passkey_infrastructure.sh の plan/apply は -lock-timeout で解放を待つ（#738）。
+# 同じ ref の実行中の配信を中断しない。待機枠は1件で、手動も push と競合する。
+# DEV の CI Plan とは下のインフラジョブで直列化し、S3 のロック待ちも維持する。
 concurrency:
   group: deploy-${{ github.ref }}
   cancel-in-progress: false
@@ -343,6 +340,11 @@ jobs:
     timeout-minutes: 30
     needs: [detect-changes, restore-lambda-binaries]
     environment: dev-apply
+    # Same group as ci-secure.yml's DEV plan. Hold it across authentication,
+    # planning, saved-plan checks, apply and cleanup for both push and dispatch.
+    concurrency:
+      group: dev-terraform-state
+      queue: max
     if: |
       always() && !cancelled() && needs.detect-changes.result == 'success' &&
       needs.detect-changes.outputs.deploy-infrastructure == 'true' &&

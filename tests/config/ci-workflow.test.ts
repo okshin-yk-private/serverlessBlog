@@ -133,12 +133,14 @@ describe('CI aggregate executes the workflow shell', () => {
         [devPlanExpr]: 'false',
       })
     ).toBe(0);
-    expect(
-      runGate({
-        'needs.terraform-plan-dev.result': 'skipped',
-        [devPlanExpr]: 'true',
-      })
-    ).toBe(1);
+    for (const result of ['skipped', 'cancelled', 'failure', '']) {
+      expect(
+        runGate({
+          'needs.terraform-plan-dev.result': result,
+          [devPlanExpr]: 'true',
+        })
+      ).toBe(1);
+    }
     expect(
       runGate({
         'needs.terraform-plan-prd.result': 'skipped',
