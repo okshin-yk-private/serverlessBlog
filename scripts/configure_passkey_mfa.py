@@ -99,7 +99,7 @@ def require_production_mfa(environment, check_only=False):
     return {'mfa_required': True, 'needs_update': False, 'checked_admins': checked}
 
 
-def configure(environment, check_only=False):
+def configure(environment, check_only=False, *, inspect_only=False):
     if environment not in RP_IDS:
         raise ValueError('Unknown environment')
     pool = aws('ssm', 'get-parameter', {'Name': f'/serverless-blog/{environment}/cognito/user-pool-id'})['Parameter']['Value']
@@ -116,6 +116,9 @@ def configure(environment, check_only=False):
         # Reject unknown fields instead of silently dropping future API settings.
         if set(current) - MFA_CONFIG_FIELDS:
             raise RuntimeError('Unrecognized MFA fields; refusing to overwrite configuration.')
+        if inspect_only:
+            # Use the same TOTP, RP ID and known-field checks as a real write.
+            return {'needs_update': webauthn != desired}
         # The deployment restores the missing DEV SMS role before this call.
         # Preserve every existing MFA setting and require exact full readback.
         for attempt in range(6):
@@ -161,20 +164,31 @@ def check_plan(plan):
         raise RuntimeError('Terraform would overwrite MFA configuration without FactorConfiguration; refusing apply.')
 
 
-def check_sms_recovery_plan(plan):
+def check_sms_recovery_plan(plan, *, targeted=True):
+    """Require both IAM resources, and allow creation only via a targeted apply."""
     expected = {'aws_iam_role.legacy_cognito_sms', 'aws_iam_role_policy.legacy_cognito_sms'}
+    if plan.get('errored') or (not targeted and plan.get('complete') is False):
+        raise RuntimeError('Cannot determine SMS prerequisites from an errored or incomplete plan.')
     seen = set()
+    needs_recovery = False
     for resource in plan.get('resource_changes', []):
+        address = resource.get('address')
+        if not targeted and address not in expected:
+            continue
         change = resource['change']
         actions = change.get('actions', [])
-        if resource.get('mode') == 'data' and actions in (['read'], ['no-op']):
+        if address not in expected and resource.get('mode') == 'data' and actions in (['read'], ['no-op']):
             continue
-        address = resource.get('address')
-        if address not in expected or actions not in (['create'], ['no-op']):
+        if (address not in expected or address in seen or resource.get('mode') != 'managed'
+                or actions not in (['create'], ['no-op']) or 'importing' in change
+                or 'previous_address' in resource or 'deposed' in resource):
             raise RuntimeError('SMS recovery may only create the two missing DEV IAM resources; refusing apply.')
         seen.add(address)
+        if actions == ['create']:
+            needs_recovery = True
     if seen != expected:
-        raise RuntimeError('Expected both DEV SMS recovery IAM resources in the targeted plan.')
+        raise RuntimeError('Expected both DEV SMS recovery IAM resources in the plan.')
+    return needs_recovery
 
 
 def inspect_tier(environment):
@@ -203,6 +217,7 @@ if __name__ == '__main__':
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check-only', action='store_true')
     modes.add_argument('--inspect-tier', action='store_true')
+    modes.add_argument('--inspect-mfa', action='store_true')
     modes.add_argument('--check-plan', action='store_true')
     modes.add_argument('--check-sms-recovery-plan', action='store_true')
     modes.add_argument('--require-production-mfa', action='store_true')
@@ -214,9 +229,14 @@ if __name__ == '__main__':
         elif args.check_sms_recovery_plan:
             if args.environment != 'dev':
                 raise RuntimeError('Legacy SMS role recovery is configured for DEV only.')
-            check_sms_recovery_plan(json.load(sys.stdin))
+            print('recover' if check_sms_recovery_plan(json.load(sys.stdin)) else 'ready')
         elif args.check_plan:
-            check_plan(json.load(sys.stdin))
+            plan = json.load(sys.stdin)
+            check_plan(plan)
+            recover = args.environment == 'dev' and check_sms_recovery_plan(plan, targeted=False)
+            print('recover' if recover else 'ready')
+        elif args.inspect_mfa:
+            print('true' if configure(args.environment, inspect_only=True)['needs_update'] else 'false')
         elif args.inspect_tier:
             print('true' if inspect_tier(args.environment) else 'false')
         else:

@@ -44,6 +44,13 @@ resource "aws_cognito_user" "e2e_admin" {
   # 招待メールを送らない (宛先は実在しない)
   message_action = "SUPPRESS"
 
+  # サインイン可否は明示的に管理する。provider の既定値は true で、refresh で
+  # 実環境の値を読み込むため、未指定だと外部で無効化したユーザーを通常の apply が
+  # AdminEnableUser で再有効化してしまう。値の変更は AdminEnableUser /
+  # AdminDisableUser だけで反映され、ユーザーの置換・グループ所属・パスワードには
+  # 触れない。新規作成時は AdminCreateUser の直後に AdminDisableUser が呼ばれる。
+  enabled = var.e2e_test_user_enabled
+
   lifecycle {
     precondition {
       condition     = var.environment != "prd"
@@ -76,7 +83,7 @@ resource "aws_ssm_parameter" "e2e_admin_email" {
 }
 
 resource "aws_ssm_parameter" "e2e_admin_password" {
-  #checkov:skip=CKV_AWS_337:Non-production only (a lifecycle precondition blocks prd). SecureString already encrypts at rest with the AWS-managed key; a CMK would only add a key-policy authorization layer, and every principal able to read this parameter already holds AWS account access that exceeds what the dev admin account grants. The value is a random_password regenerated whenever the user is recreated, never a human credential. Revisit if this user is ever created outside non-production.
+  #checkov:skip=CKV_AWS_337:Non-production only (a lifecycle precondition blocks prd). SecureString already encrypts at rest with the AWS-managed key; a CMK would only add a key-policy authorization layer, and every principal able to read this parameter already holds AWS account access that exceeds what the dev admin account grants. The value is a random_password that changes only on an explicit rotation (-replace of the generator), never a human credential. Revisit if this user is ever created outside non-production.
   count = var.create_e2e_test_user ? 1 : 0
 
   name        = "/serverless-blog/${var.environment}/e2e/admin-password"
@@ -85,4 +92,13 @@ resource "aws_ssm_parameter" "e2e_admin_password" {
   value       = random_password.e2e_admin[0].result
 
   tags = local.tags
+
+  lifecycle {
+    # Terraform は作成後に SSM の値を書き換えない。refresh で外部更新後の値を
+    # 読み込んでも、生成器に残る以前の世代へ戻す update を計画させないため。
+    # 明示回転では既存パラメータを削除・再作成せず、apply 後に
+    # scripts/rotate_dev_access.py sync-e2e が同じ SecureString を
+    # 鍵・Tier を指定したまま上書きする (タグと版の履歴は残る)。
+    ignore_changes = [value]
+  }
 }

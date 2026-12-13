@@ -65,6 +65,22 @@ class PasskeyConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError): configure('unknown')
         aws.assert_not_called()
 
+    @patch('configure_passkey_mfa.aws')
+    def test_dev_inspection_is_read_only_and_requires_exact_webauthn_settings(self, aws):
+        config = self.current()
+        webauthn = {'RelyingPartyId': 'dev.boneofmyfallacy.net', 'UserVerification': 'required',
+                    'FactorConfiguration': 'MULTI_FACTOR_WITH_USER_VERIFICATION'}
+        for override in ({}, {'UserVerification': 'preferred'}, {'FactorConfiguration': None}, {'RelyingPartyId': None}):
+            aws.reset_mock()
+            aws.side_effect = [{'Parameter': {'Value': 'pool'}}, {**config, 'WebAuthnConfiguration': {**webauthn, **override}}]
+            self.assertEqual(configure('dev', inspect_only=True)['needs_update'], bool(override))
+            self.assertEqual(aws.call_count, 2)
+        for override in ({'UnknownMfa': {}}, {'SoftwareTokenMfaConfiguration': {'Enabled': False}},
+                         {'WebAuthnConfiguration': {'RelyingPartyId': 'unexpected.example'}}):
+            aws.side_effect = [{'Parameter': {'Value': 'pool'}}, {**config, 'WebAuthnConfiguration': webauthn, **override}]
+            with self.assertRaises(RuntimeError):
+                configure('dev', inspect_only=True)
+
     @patch('configure_passkey_mfa.time.sleep')
     @patch('configure_passkey_mfa.aws')
     def test_new_dev_sms_role_propagation_is_retried_then_verified(self, aws, sleep):
@@ -163,7 +179,32 @@ class SmsRecoveryPlanTest(unittest.TestCase):
 
     def test_allows_only_initial_creation_or_already_restored_resources(self):
         for actions in (['create'], ['no-op']):
-            check_sms_recovery_plan(self.plan(actions))
+            self.assertEqual(check_sms_recovery_plan(self.plan(actions)), actions == ['create'])
+
+    def test_full_plan_ignores_unrelated_changes_but_requires_both_iam_resources(self):
+        plan = self.plan(['no-op'])
+        plan['resource_changes'].append({'address': 'module.auth.aws_cognito_user_pool.main', 'change': {'actions': ['update']}})
+        self.assertFalse(check_sms_recovery_plan(plan, targeted=False))
+        plan['resource_changes'][0]['change']['actions'] = ['create']
+        self.assertTrue(check_sms_recovery_plan(plan, targeted=False))
+        plan['resource_changes'][0]['change']['actions'] = ['update']
+        with self.assertRaises(RuntimeError):
+            check_sms_recovery_plan(plan, targeted=False)
+        plan['resource_changes'].pop(0)
+        with self.assertRaises(RuntimeError):
+            check_sms_recovery_plan(plan, targeted=False)
+        plan = self.plan(['no-op'])
+        plan['resource_changes'].append(plan['resource_changes'][0])
+        with self.assertRaises(RuntimeError):
+            check_sms_recovery_plan(plan, targeted=False)
+
+    def test_incomplete_full_plan_and_import_are_not_no_ops(self):
+        plan = self.plan(['no-op'])
+        with self.assertRaises(RuntimeError):
+            check_sms_recovery_plan({**plan, 'complete': False}, targeted=False)
+        plan['resource_changes'][0]['change']['importing'] = {'id': 'legacy'}
+        with self.assertRaises(RuntimeError):
+            check_sms_recovery_plan(plan, targeted=False)
 
     def test_rejects_role_edits_deletes_and_replacements(self):
         for actions in (['update'], ['delete'], ['delete', 'create']):

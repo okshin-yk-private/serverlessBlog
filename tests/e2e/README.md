@@ -339,8 +339,10 @@ MSW環境では `resetMockPosts()` でインメモリデータをリセット。
 MSW 環境のデフォルト値 (`admin@example.com` / `testpassword`) は実 Cognito には
 存在しない。DEV 環境用のテストユーザーは `terraform/modules/auth`
 (`create_e2e_test_user`) が作成し、パスワードは `random_password` で生成されて
-SSM SecureString に格納される。CI (`deploy.yml` の post-deploy E2E) はそこから
-読み出して `TEST_ADMIN_EMAIL` / `TEST_ADMIN_PASSWORD` に渡す。
+SSM SecureString に格納される。CI (`deploy.yml` の post-deploy E2E) は
+`DEV_E2E_ADMIN_SIGN_IN: 'enabled'` のときだけそこから読み出して
+`TEST_ADMIN_EMAIL` / `TEST_ADMIN_PASSWORD` に渡す。`'disabled'` (サインイン無効を
+維持している間) は読み出さない (下記「デプロイ後（deploy.yml）」参照)。
 
 | パラメータ | 内容 |
 |-----|------|
@@ -380,8 +382,16 @@ APIコントラクトテスト（Layer 2）→ GoテストCIジョブに自動�
 ```
 post-deploy-e2e-dev
   ├─ Public  → home / article spec（実環境）
-  └─ Admin   → admin-auth spec のみ（実環境の smoke）
+  ├─ Verify  → DEV_E2E_ADMIN_SIGN_IN=disabled のとき: E2E 管理者が Enabled=false であることを確認
+  └─ Admin   → DEV_E2E_ADMIN_SIGN_IN=enabled のときだけ: admin-auth spec（実環境の smoke）
 ```
+
+`DEV_E2E_ADMIN_SIGN_IN` (deploy.yml の workflow env) は `terraform/environments/dev/main.tf` の
+`e2e_test_user_enabled` と一致させる。`disabled` の間は管理者の資格情報を読まず、Admin ステップと
+そのサマリーのアップロードは実行しない。代わりに Verify が Enabled=false を確認できたときだけ、
+管理ログイン・認証済み管理 API・Admin スイートが未実施であることをジョブサマリーに明示する
+(確認できなければ失敗)。`enabled` のときは Admin ステップが `E2E_ADMIN_API_CHECK=required` で動き、
+資格情報の欠落や一覧検査の 401 などは非ゼロ終了になる。以下の Admin ステップの記述は `enabled` 時のもの。
 
 実環境に対して流すのは「デプロイされたものが動くか」の確認に絞っている
 （admin SPA が `/admin` 配下で配信され、実 Cognito で認証でき、API に到達できる）。

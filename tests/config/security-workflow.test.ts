@@ -39,6 +39,8 @@ function execute(
       ...process.env,
       PATH: `${directory}/bin:${process.env.PATH}`,
       ...env,
+      // The real gate appends to this file, including on expected failures.
+      GITHUB_STEP_SUMMARY: join(directory, 'summary'),
     },
     encoding: 'utf8',
   });
@@ -189,7 +191,6 @@ describe('security enforcement keeps evidence and fails closed', () => {
   test('Trivy gates severity, not duplicate locations, and rejects missing reports', () => {
     fixture((directory) => {
       const report = join(directory, 'trivy.json');
-      const summary = join(directory, 'summary');
       const command = `python3 '${gate}' trivy '${report}'`;
       expect(execute(command, directory, {}).status).toBe(1);
       for (const severity of ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']) {
@@ -212,14 +213,16 @@ describe('security enforcement keeps evidence and fails closed', () => {
             ],
           })
         );
-        const result = execute(command, directory, {
-          GITHUB_STEP_SUMMARY: summary,
-        });
+        const result = execute(command, directory, {});
         expect(result.status).toBe(
           ['HIGH', 'CRITICAL'].includes(severity) ? 1 : 0
         );
         expect(result.stdout).toContain('2 result locations, 1 distinct rules');
       }
+      // The missing-report error and all mock scans must stay in this fixture.
+      const summary = readFileSync(join(directory, 'summary'), 'utf8');
+      expect(summary).toContain('Security gate error:');
+      expect(summary.match(/Trivy: 2 result locations/g)).toHaveLength(4);
       for (const invalid of ['{}', '{"runs":[]}', 'not json']) {
         writeFileSync(report, invalid);
         expect(execute(command, directory, {}).status).toBe(1);

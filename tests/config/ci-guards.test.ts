@@ -379,6 +379,28 @@ describe('workflow permissions and wiring', () => {
       }
     });
 
+    test('only Lambda builds share the cross-compile cache between CI and Deploy', () => {
+      const key =
+        "key: lambda-go-linux-arm64-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go-functions/go.mod', 'go-functions/go.sum', 'go-functions/Makefile') }}";
+      for (const [file, job] of [
+        ['ci-secure', 'terraform-build-lambdas'],
+        ['deploy', 'restore-lambda-binaries'],
+      ]) {
+        const source = read('.github/workflows/' + file + '.yml');
+        const build = jobs(source)[job];
+        expect(source.match(/key: lambda-go-.*$/gm)).toEqual([key]);
+        expect(build).toContain(key);
+        expect(build).toContain('cache: false');
+        expect(build).not.toContain('cache-dependency-path:');
+        expect(build).toContain('path: ${{ runner.temp }}/lambda-go');
+        expect(build).toContain('GOCACHE: ${{ runner.temp }}/lambda-go/build');
+        expect(build).toContain('GOMODCACHE: ${{ runner.temp }}/lambda-go/mod');
+      }
+      expect(read('.github/workflows/security-scan.yml')).not.toContain(
+        'lambda-go-'
+      );
+    });
+
     test('ci-secure.yml builds Lambda binaries in a single job with an exact-match cache, not a matrix', () => {
       const ci = jobs(read('.github/workflows/ci-secure.yml'));
       const build = ci['terraform-build-lambdas'];
@@ -427,6 +449,77 @@ describe('workflow permissions and wiring', () => {
       expect(ciSuccess).toContain(
         '"Terraform Build Lambdas" "${{ needs.terraform-build-lambdas.result }}"'
       );
+    });
+
+    test('Lambda builds warm shared dependencies first, then overlap and propagate failures', () => {
+      fixture((dir) => {
+        put(dir, 'Makefile', read('go-functions/Makefile'));
+        put(dir, '.golangci-version', read('go-functions/.golangci-version'));
+        // The other two compilers must overlap, but only after the first succeeds.
+        put(
+          dir,
+          'go',
+          `#!/bin/sh
+set -eu
+while [ "$1" != "-o" ]; do shift; done
+if [ "$3" = "$FAIL_PACKAGE" ]; then exit 42; fi
+if [ "$3" = "./cmd/posts/create" ]; then
+  echo "$3" > "$2"
+  exit 0
+fi
+test -s bin/posts-create/bootstrap
+touch "$2.started"
+for i in $(seq 1 100); do
+  if [ -e bin/posts-get/bootstrap.started ] && [ -e bin/posts-list/bootstrap.started ]; then
+    echo "$3" > "$2"
+    exit 0
+  fi
+  sleep 0.02
+done
+exit 1
+`
+        );
+        chmodSync(join(dir, 'go'), 0o755);
+        const run = (target: string, failPackage = '') =>
+          spawnSync(
+            'make',
+            [
+              target,
+              'FUNCTIONS=posts/create posts/get posts/list',
+              'FUNC=posts/get',
+            ],
+            {
+              cwd: dir,
+              encoding: 'utf8',
+              env: {
+                ...process.env,
+                PATH: dir + ':' + process.env.PATH,
+                FAIL_PACKAGE: failPackage,
+              },
+            }
+          );
+        const failedFirst = run('build', './cmd/posts/create');
+        expect(failedFirst.status).not.toBe(0);
+        expect(failedFirst.stdout).not.toContain('Building posts/get');
+        expect(failedFirst.stdout).not.toContain('Building posts/list');
+        const build = run('build');
+        expect(build.status, build.stderr).toBe(0);
+        for (const name of ['create', 'get', 'list']) {
+          expect(
+            readFileSync(
+              join(dir, 'bin/posts-' + name + '/bootstrap'),
+              'utf8'
+            ).trim()
+          ).toBe('./cmd/posts/' + name);
+        }
+        rmSync(join(dir, 'bin/posts-get/bootstrap'));
+        for (const target of ['build', 'build-one']) {
+          const failed = run(target, './cmd/posts/get');
+          expect(failed.status).not.toBe(0);
+          expect(failed.stdout).not.toContain('Build complete!');
+          expect(existsSync(join(dir, 'bin/posts-get/bootstrap'))).toBe(false);
+        }
+      });
     });
 
     test('go-functions/Makefile print-functions is the single source of the function list', () => {

@@ -213,7 +213,7 @@ GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）
 
 **主な特徴**:
 - ✅ **Terraform管理インフラ**: dev/prd環境を`terraform/environments/`で管理
-- ✅ **Go Lambdaビルド**: 並列マトリクスビルドで高速化
+- ✅ **Go Lambdaビルド**: バイナリの完全一致キャッシュがない場合、`make -C go-functions build` で先頭の `posts/create` をビルドして AWS SDK などの共通依存をコンパイルし、残りを最大2関数ずつ並列ビルドする。CI と Deploy では Lambda 専用の `lambda-go-linux-arm64-*` キーで Go モジュールとビルドキャッシュを保存する。キーにはランナーの OS・アーキテクチャと `go.mod`・`go.sum`・`Makefile` のハッシュを含め、依存監査のキャッシュと分離する。
 - ✅ **動的な環境判定**: ブランチ名から環境を自動決定（develop → dev, main → prd）
 - ✅ **共通のSecret名**: 各環境で`AWS_ROLE_ARN`という同じ名前を使用
 
@@ -225,37 +225,20 @@ main ブランチ push → Environment: prd → secrets.AWS_ROLE_ARN (prd環境�
 
 ### 自動デプロイフロー
 
-#### dev環境へのデプロイ
+1. `develop` 向け PR とマージキューで `.github/workflows/ci-secure.yml` が検証を実行する。
+2. マージ後、対象パスに変更のある `develop` への push で `deploy.yml` が DEV に、`main` への push で承認を経て PRD にデプロイする。
+3. 同じブランチの直近の成功した push デプロイを基準に対象を判定する。インフラが対象なら Lambda の復元またはビルド後に Terraform を実行する。
+4. インフラ反映が成功、または対象外の場合に、対象の Admin と Astro を並行してビルド・配信する。公開サイトの配置と検証は [atomic deployment](atomic-public-deployment.md) を参照。
 
-```bash
-# developブランチにコミットをプッシュ
-git checkout develop
-git add .
-git commit -m "feat: 新機能の追加"
-git push origin develop
-```
+### Terraform の工程別計測
 
-GitHub Actionsが自動的に：
-1. CI/CDテストを実行（`.github/workflows/ci-secure.yml`）
-2. すべてのテストが成功した場合、dev環境へデプロイ（`.github/workflows/deploy.yml`）
-   - Go Lambdaビルド（並列マトリクス）
-   - `terraform apply` in `terraform/environments/dev`
-   - フロントエンドビルド・S3デプロイ
+`Terraform Apply` ステップの `terraform-deploy-phase` ログには工程名（`phase`）、経過ミリ秒（`durationMs`）、成否（`status`）を出力する。DEV の SMS 復旧は `sms-recovery-*`、必要時の Cognito ティア変更は `tier-upgrade-*`、本適用は `final-*` で区別する。MFA の設定・再確認も個別に記録する。
 
-#### prd環境へのデプロイ
+`*-show` は保存した plan ごとに1回の `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。
 
-```bash
-# mainブランチにマージ（プルリクエスト経由を推奨）
-git checkout main
-git merge develop
-git push origin main
-```
+DEV で tier と MFA の変更が不要かつ全体 plan で SMS 用 IAM 2件がともに `no-op` の場合、`sms-recovery-*` と `configure-mfa` は実行しない。適用後の `verify-mfa` は常に実行する。復旧が必要な場合は [DEV の SMS ロール復元](security/admin-passkey-rollout.md#dev-の-sms-ロール復元) を参照。
 
-GitHub Actionsが自動的に：
-1. CI/CDテストを実行
-2. すべてのテストが成功した場合、**手動承認待機**
-3. 承認者がGitHub ActionsのUIで「Approve」をクリック
-4. prd環境へデプロイ
+plan と apply はロック待ちを含む処理全体の所要時間。リソースごとの内訳、引数、plan 本文、プロバイダーの診断情報は計測ログに含めない。
 
 ### 手動承認の手順
 

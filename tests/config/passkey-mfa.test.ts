@@ -18,7 +18,7 @@ test('passkey deployment preserves required MFA and verifies the actual AWS conf
       { stdio: 'pipe' }
     )
   ).not.toThrow();
-});
+}, 30000);
 test('both deployments use staged MFA migration and frontend builds require readback', () => {
   const workflow = readFileSync('.github/workflows/deploy.yml', 'utf8');
   expect(workflow).toContain(

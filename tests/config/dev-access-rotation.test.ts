@@ -11,7 +11,7 @@ test('rotation rejects drift, leaked cookies, outages, redirects and secret-bear
     }
   );
   expect(result.status, result.stderr).toBe(0);
-});
+}, 30000);
 
 test('rotation is explicit and DEV-only, verifies after apply and always cleans its receipt', () => {
   const workflow = readFileSync('.github/workflows/deploy.yml', 'utf8');

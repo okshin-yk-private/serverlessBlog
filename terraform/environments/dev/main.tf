@@ -61,6 +61,9 @@ module "auth" {
   # post-deploy の admin E2E がログインに使うテストユーザー (Issue #520)。
   # 認証情報は SSM SecureString 経由で CI に渡る。
   create_e2e_test_user = true
+  # サインインは無効のまま維持する。ユーザー・グループ所属・SSM パラメータは
+  # 残し、通常の apply で再有効化させない。有効化はこの値の明示的な変更で行う。
+  e2e_test_user_enabled = false
 
   tags = local.common_tags
 }
