@@ -1,4 +1,4 @@
-// DEV の管理 E2E だけを専用の最小権限ロールへ分離する契約 (docs/dev-e2e-iam.md)。
+// DEV の Plan、Apply、管理 E2E の分離契約 (docs/deployment.md)。
 // AWS へは接続しない。アカウント・ARN・資格情報はすべて架空値で、実値は出力しない。
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -74,12 +75,6 @@ function allJobs(): [string, string, Job][] {
       ([id, job]) => ['ci-secure.yml', id, job] as [string, string, Job]
     ),
   ];
-}
-
-function credentialStep(job: Job): Step | undefined {
-  return job.steps?.find((s) =>
-    s.uses?.startsWith('aws-actions/configure-aws-credentials@')
-  );
 }
 
 // Runs a step script in a temporary checkout with fake `aws` / `bun`. Nothing
@@ -288,36 +283,6 @@ describe('only the DEV E2E job moves to dev-e2e and its dedicated role', () => {
     ).toHaveLength(1);
   });
 
-  test('the six existing DEV paths keep environment dev and the shared AWS_ROLE_ARN', () => {
-    const expected: [Workflow, string, string][] = [
-      [ciSecure, 'terraform-plan-dev', 'dev'],
-      [deploy, 'deploy-infrastructure-dev', 'dev'],
-      [
-        deploy,
-        'build-frontend-admin',
-        '${{ needs.detect-changes.outputs.github-env }}',
-      ],
-      [deploy, 'deploy-admin-dev', 'dev'],
-      [deploy, 'build-astro', '${{ needs.detect-changes.outputs.github-env }}'],
-      [deploy, 'deploy-astro-dev', 'dev'],
-    ];
-    for (const [workflow, id, environment] of expected) {
-      const job = workflow.jobs[id];
-      expect(job.environment, id).toBe(environment);
-      expect(credentialStep(job)?.with?.['role-to-assume'], id).toBe(
-        '${{ secrets.AWS_ROLE_ARN }}'
-      );
-    }
-    // 共用 build の環境マッピング (dev -> dev, prd -> prod) は変えない
-    const envStep = deploy.jobs['detect-changes'].steps?.find(
-      (s) => s.id === 'env'
-    );
-    expect(envStep?.run).toContain('echo "github-env=prod" >> $GITHUB_OUTPUT');
-    expect(envStep?.run).toContain(
-      'echo "github-env=${TARGET_ENV}" >> $GITHUB_OUTPUT'
-    );
-  });
-
   test('no other job uses dev-e2e or the dedicated role, and no new job requests id-token', () => {
     const idToken: string[] = [];
     for (const [file, id, job] of allJobs()) {
@@ -353,6 +318,9 @@ describe('only the DEV E2E job moves to dev-e2e and its dedicated role', () => {
     for (const file of others) {
       const text = readFileSync(file, 'utf8');
       expect(text, file).not.toContain('AWS_DEV_E2E_ROLE_ARN');
+      expect(text, file).not.toMatch(
+        /dev-apply|AWS_DEV_APPLY_ROLE_ARN|dev_oidc_auth|pull_request_target:|id-token:\s*write|environment:\s*\$\{\{/i
+      );
       expect(text, file).not.toMatch(/environment:\s*dev-e2e/);
     }
   });
@@ -1109,3 +1077,349 @@ describe('deploy path triggers and CI/deploy detection match documented rollout 
     expect(doc).toContain('detect-changes.sh ci');
   });
 });
+
+// Evaluate the limited boolean grammar used by these gates without executing
+// workflow-supplied expressions. Unknown terms must never silently pass.
+function gate(expression: string, values: Record<string, string>) {
+  let result = expression
+    .replace(/always\(\)/g, '1')
+    .replace(/!cancelled\(\)/g, values.cancelled === 'yes' ? '0' : '1')
+    .replace(
+      /!inputs\.rotate_dev_access/g,
+      values.rotate === 'true' ? '0' : '1'
+    )
+    .replace(
+      /([\w.-]+) == ('[^']+'|github\.repository)/g,
+      (_, key: string, rhs: string) => {
+        if (!(key in values)) throw new Error('unknown variable ' + key);
+        return values[key] ===
+          (rhs === 'github.repository' ? 'fixture/repo' : rhs.slice(1, -1))
+          ? '1'
+          : '0';
+      }
+    )
+    .replace(/\s/g, '');
+  while (result.length > 1) {
+    const next = result
+      .replace(/\(([10])\)/g, '$1')
+      .replace(/([10])&&([10])/g, (_, a, b) => (a === '1' ? b : '0'))
+      .replace(/(?<!&&)([10])\|\|([10])(?!&&)/g, (_, a, b) =>
+        a === '1' ? '1' : b
+      );
+    if (next === result) throw new Error('unsupported expression ' + result);
+    result = next;
+  }
+  expect(result).toMatch(/^[10]$/);
+  return result === '1';
+}
+
+const consumers = [
+  'deploy-infrastructure-dev',
+  'build-frontend-admin',
+  'deploy-admin-dev',
+  'build-astro',
+  'deploy-astro-dev',
+];
+const devContext = {
+  'github.event_name': 'push',
+  'github.ref': 'refs/heads/develop',
+  'inputs.environment': 'dev',
+  'needs.detect-changes.result': 'success',
+  'needs.detect-changes.outputs.target-env': 'dev',
+  'needs.detect-changes.outputs.github-env': 'dev-apply',
+  'needs.detect-changes.outputs.deploy-infrastructure': 'true',
+  'needs.detect-changes.outputs.deploy-astro': 'true',
+  'needs.detect-changes.outputs.deploy-frontend': 'true',
+  'needs.restore-lambda-binaries.result': 'success',
+  'needs.deploy-infrastructure-dev.result': 'success',
+  'needs.deploy-infrastructure-prd.result': 'skipped',
+  'needs.build-frontend-admin.result': 'success',
+  'needs.build-astro.result': 'success',
+};
+const prodContext = {
+  ...devContext,
+  'github.ref': 'refs/heads/main',
+  'inputs.environment': 'prd',
+  'needs.detect-changes.outputs.target-env': 'prd',
+  'needs.detect-changes.outputs.github-env': 'prod',
+  'needs.deploy-infrastructure-dev.result': 'skipped',
+  'needs.deploy-infrastructure-prd.result': 'success',
+};
+
+describe('DEV Plan and routine deployment separation', () => {
+  test('isolated auth contract', () => {
+    const result = spawnSync(
+      'python3',
+      ['-IS', 'scripts/ci/dev_oidc_auth.test.py'],
+      { encoding: 'utf8' }
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toMatch(/Ran [1-9]\d* tests/);
+    expect(result.stderr).toContain('OK');
+  });
+  test('only same-repo develop PR and queue select Plan', () => {
+    const job = ciSecure.jobs['terraform-plan-dev'];
+    const context = {
+      'github.event_name': 'pull_request',
+      'github.event.pull_request.head.repo.full_name': 'fixture/repo',
+      'needs.setup-labels.result': 'success',
+      'needs.setup-labels.outputs.has-terraform': 'true',
+      'needs.terraform-validate-dev.result': 'success',
+      'needs.terraform-build-lambdas.result': 'success',
+      'needs.setup-labels.outputs.base-ref': 'develop',
+    };
+    const fork = {
+      'github.event.pull_request.head.repo.full_name': 'fork/repo',
+    };
+    expect(gate(job.if!, context)).toBe(true);
+    expect(
+      gate(job.if!, { ...context, ...fork, 'github.event_name': 'merge_group' })
+    ).toBe(true);
+    for (const bad of [
+      fork,
+      { 'github.event_name': 'pull_request_target' },
+      { 'needs.setup-labels.outputs.base-ref': 'main' },
+      { 'needs.setup-labels.outputs.has-terraform': 'false' },
+      { 'needs.setup-labels.result': 'failure' },
+      { cancelled: 'yes' },
+    ]) {
+      expect(gate(job.if!, { ...context, ...bad })).toBe(false);
+    }
+  });
+  test('six pinned consumers, step-only secrets and unconditional cleanup', () => {
+    expect(
+      Object.keys((ciSecure as Workflow & { on: object }).on).sort()
+    ).toEqual(['merge_group', 'pull_request']);
+    expect(
+      Object.keys((deploy as Workflow & { on: object }).on).sort()
+    ).toEqual(['push', 'workflow_dispatch']);
+    expect(deployText.match(/AWS_DEV_APPLY_ROLE_ARN/g)).toHaveLength(5);
+    for (const [file, id, job] of allJobs()) {
+      const plan = file === 'ci-secure.yml' && id === 'terraform-plan-dev';
+      const shared = id.startsWith('build-');
+      const text = JSON.stringify(job);
+      if (!plan && !consumers.includes(id)) {
+        const remaining =
+          file === 'deploy.yml' && id === 'detect-changes'
+            ? text.replace('github-env=dev-apply', '')
+            : text;
+        expect(remaining, id).not.toMatch(
+          /dev-apply|AWS_DEV_APPLY_ROLE_ARN|dev_oidc_auth/i
+        );
+        expect(JSON.stringify(job.environment) ?? '').not.toContain('${{');
+        continue;
+      }
+      expect(job.environment, id).toBe(
+        plan
+          ? 'dev'
+          : shared
+            ? '${{ needs.detect-changes.outputs.github-env }}'
+            : 'dev-apply'
+      );
+      const list = job.steps!;
+      const helpers = list.filter((s) => s.run?.includes('dev_oidc_auth.py'));
+      expect(helpers, id).toHaveLength(1);
+      const auth = helpers[0];
+      expect(auth.run).toBe('python3 -IS scripts/ci/dev_oidc_auth.py');
+      expect(auth.env?.DEV_ROLE_ARN).toBe(
+        plan
+          ? '${{ secrets.AWS_ROLE_ARN }}'
+          : '${{ secrets.AWS_DEV_APPLY_ROLE_ARN }}'
+      );
+      expect(text.match(/\bsecrets(?:\.[A-Z]|\[)/g), id).toHaveLength(
+        shared ? 2 : 1
+      );
+      expect(text).not.toMatch(
+        /continue-on-error|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_WEB_IDENTITY_TOKEN_FILE/
+      );
+      const actions = list.filter((s) =>
+        s.uses?.startsWith('aws-actions/configure-aws-credentials@')
+      );
+      expect(actions, id).toHaveLength(shared ? 1 : 0);
+      const first = list.findIndex((s) => s.run?.includes('aws ssm'));
+      const cleanup = list.findIndex(
+        (s) => s.name === 'Remove DEV job credentials'
+      );
+      expect(first).toBeGreaterThan(list.indexOf(auth));
+      expect(cleanup).toBeGreaterThan(first);
+      expect(list[cleanup].if).toBe(
+        shared
+          ? "always() && needs.detect-changes.outputs.target-env == 'dev'"
+          : 'always()'
+      );
+      expect(list[cleanup].run).toContain(
+        'rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"'
+      );
+      if (!shared) {
+        expect(auth.if).toBeUndefined();
+        continue;
+      }
+      const prod = actions[0];
+      expect(prod.with?.['role-to-assume']).toBe('${{ secrets.AWS_ROLE_ARN }}');
+      expect(prod.uses).toMatch(/@[a-f0-9]{40}$/);
+      const guard = list.findIndex(
+        (s) => s.name === 'Require exactly the selected AWS session'
+      );
+      expect(guard).toBeGreaterThan(list.indexOf(prod));
+      expect(guard).toBeLessThan(first);
+      expect(list[guard].if).toBeUndefined();
+      for (const TARGET of ['dev', 'prd']) {
+        for (const DEV of ['success', 'failure', 'skipped']) {
+          for (const PROD of ['success', 'failure', 'skipped']) {
+            const ok =
+              TARGET === 'dev'
+                ? DEV === 'success' && PROD === 'skipped'
+                : DEV === 'skipped' && PROD === 'success';
+            expect(
+              spawnSync('bash', ['-e', '-c', list[guard].run!], {
+                env: { TARGET, DEV, PROD },
+              }).status
+            ).toBe(ok ? 0 : 1);
+          }
+        }
+      }
+    }
+  });
+  for (const id of consumers) {
+    test(
+      id + ' rejects mismatched contexts and skipped required infrastructure',
+      () => {
+        const job = deploy.jobs[id];
+        const shared = id.startsWith('build-');
+        for (const event of ['push', 'workflow_dispatch']) {
+          for (const [ctx, isProd] of [
+            [devContext, false],
+            [prodContext, true],
+          ] as const) {
+            const context = { ...ctx, 'github.event_name': event };
+            expect(gate(job.if!, context)).toBe(!isProd || shared);
+            if (shared) {
+              for (const step of job.steps!.filter((s) =>
+                s.id?.endsWith('-auth')
+              )) {
+                expect(gate(step.if!, context)).toBe(
+                  step.id === (isProd ? 'prod-auth' : 'dev-auth')
+                );
+              }
+            }
+          }
+        }
+        for (const override of [
+          { cancelled: 'yes' },
+          { 'needs.detect-changes.result': 'failure' },
+          { 'needs.detect-changes.outputs.github-env': '' },
+          { 'needs.detect-changes.outputs.github-env': 'prod' },
+          { 'needs.detect-changes.outputs.target-env': 'prd' },
+          { 'github.ref': 'refs/tags/develop' },
+          {
+            'github.event_name': 'workflow_dispatch',
+            'inputs.environment': 'prd',
+          },
+          { 'github.event_name': 'workflow_dispatch', rotate: 'true' },
+          ...['workflow_run', 'merge_group', 'pull_request_target'].map(
+            (event) => ({ 'github.event_name': event })
+          ),
+          ...(id === 'deploy-infrastructure-dev'
+            ? [{ 'needs.restore-lambda-binaries.result': 'failure' }]
+            : [{ 'needs.deploy-infrastructure-dev.result': 'skipped' }]),
+        ]) {
+          expect(gate(job.if!, { ...devContext, ...override })).toBe(false);
+        }
+        expect(
+          gate(job.if!, {
+            ...devContext,
+            'needs.detect-changes.outputs.deploy-infrastructure': 'false',
+            'needs.deploy-infrastructure-dev.result': 'skipped',
+          })
+        ).toBe(id !== 'deploy-infrastructure-dev');
+      }
+    );
+  }
+});
+
+test('routine Apply checks the saved plan before touching KVS or applying', () => {
+  const script = deploy.jobs['deploy-infrastructure-dev'].steps!.find(
+    (s) => s.name === 'Terraform Apply'
+  )!.run!;
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'routine-'));
+  try {
+    const workspace = join(dir, 'repo');
+    const cwd = join(workspace, 'terraform/environments/dev');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(join(workspace, 'scripts'));
+    writeFileSync(
+      join(workspace, 'scripts/deploy_passkey_infrastructure.sh'),
+      readFileSync('scripts/deploy_passkey_infrastructure.sh')
+    );
+    const commands: Record<string, string> = {
+      python3: `case "$*" in
+        *--inspect-tier*) echo "$TIER" ;;
+        *--inspect-mfa*) echo "$MFA" ;;
+        *--check-plan*) cat >/dev/null; echo "$SMS" ;;
+        *-c*) echo 100 ;;
+        *) cat >/dev/null ;;
+      esac`,
+      terraform: `case "$2" in
+        show) echo "$PLAN" ;;
+        apply) echo apply >> "$LOG" ;;
+      esac`,
+      aws: 'echo fixture',
+      bun: 'echo routes >> "$LOG"',
+    };
+    for (const [name, body] of Object.entries(commands)) {
+      writeFileSync(join(dir, name), '#!/bin/bash\n' + body + '\n', {
+        mode: 0o700,
+      });
+    }
+    const log = join(dir, 'effects');
+    const plan = (action: string) =>
+      JSON.stringify({
+        complete: true,
+        errored: false,
+        resource_changes: [
+          {
+            type: 'aws_iam_role',
+            mode: 'managed',
+            change: { actions: [action] },
+          },
+          {
+            type: 'aws_lambda_function',
+            mode: 'managed',
+            change: { actions: ['update'] },
+          },
+        ],
+      });
+    for (const override of [
+      {},
+      { TIER: 'true' },
+      { MFA: 'true' },
+      { SMS: 'recover' },
+      { PLAN: '{}' },
+      ...['create', 'update', 'delete'].map((action) => ({
+        PLAN: plan(action),
+      })),
+    ]) {
+      writeFileSync(log, '');
+      const result = spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
+        cwd,
+        encoding: 'utf8',
+        input: '',
+        env: {
+          PATH: dir + ':' + process.env.PATH,
+          GITHUB_WORKSPACE: workspace,
+          TIER: 'false',
+          MFA: 'false',
+          SMS: 'ready',
+          LOG: log,
+          PLAN: plan('no-op'),
+          ...override,
+        },
+      });
+      const ok = !Object.keys(override).length;
+      expect(result.status === 0, result.stderr).toBe(ok);
+      expect(readFileSync(log, 'utf8')).toBe(ok ? 'routes\napply\n' : '');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);

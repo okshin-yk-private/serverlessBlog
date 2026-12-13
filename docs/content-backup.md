@@ -236,7 +236,8 @@ DynamoDB への復元成功を証明するものではない。実環境の検�
 
 ## 初回デプロイ前の確認
 
-- デプロイ用ロール（GitHub Actions の `AWS_ROLE_ARN`。Terraform 管理外）が、`ap-northeast-3` で
+- DEV Plan（`dev` の `AWS_ROLE_ARN`）にはバックアップ構成の照会だけを許可する。IAM 変更が必要な初回構築は別承認で先に済ませる。
+- デプロイ用ロール（DEV は `dev-apply` の `AWS_DEV_APPLY_ROLE_ARN`、PRD は `prod` の `AWS_ROLE_ARN`。Terraform 管理外）が、`ap-northeast-3` で
   S3 バケットの作成・Object Lock 設定・ライフサイクル・バケットポリシーを操作できること。
   リージョンを制限するポリシーや SCP があると、PRD の apply がこのモジュールで失敗する。
 - DEV で 1 回以上の実行と `manifest.json` の生成を確認してから PRD に出す（DEV は GOVERNANCE・1 日なので後始末できる）。

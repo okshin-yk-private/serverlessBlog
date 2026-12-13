@@ -865,8 +865,8 @@ jobs:
     # intentionally do NOT use a fixed shared group, which would cancel
     # cross-PR plans as false "cancelled" failures.
     if: |
-      always() &&
-      (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      always() && !cancelled() && needs.setup-labels.result == 'success' &&
+      (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
       needs.setup-labels.outputs.has-terraform == 'true' &&
       needs.terraform-validate-dev.result == 'success' &&
       needs.terraform-build-lambdas.result == 'success' &&
@@ -892,11 +892,9 @@ jobs:
           terraform-wrapper: 'false'
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: GitHubActions-TerraformPlan-DEV
+        env:
+          DEV_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: python3 -IS scripts/ci/dev_oidc_auth.py
 
       - name: Get DEV credentials from SSM (step-scoped)
         run: |
@@ -946,6 +944,16 @@ jobs:
           python3 ../../../scripts/ci/summarize_plan.py < tfplan.json > tfplan-summary.md
           cat tfplan-summary.md
           echo "exitcode=$exitcode" >> "$GITHUB_OUTPUT"
+
+      - name: Remove DEV job credentials
+        if: always()
+        run: |
+          if [[ "${AWS_SHARED_CREDENTIALS_FILE:-}" == "$RUNNER_TEMP/dev-job-aws/credentials" ]]; then
+            rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
+            rmdir -- "$RUNNER_TEMP/dev-job-aws"
+            echo "AWS_PROFILE=" >> "$GITHUB_ENV"
+            echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
+          fi
 
       - name: Upload Plan Summary
         if: steps.plan.outcome == 'success'

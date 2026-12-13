@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""GitHub-hosted DEV Plan and Deploy jobs only. Never use the default AWS chain."""
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from urllib import parse, request
+import xml.etree.ElementTree as ET
+
+REGION = "ap-northeast-1"
+ENDPOINT = f"https://sts.{REGION}.amazonaws.com/"
+ISSUER = "https://token.actions.githubusercontent.com"
+AUDIENCE = "sts.amazonaws.com"
+DURATION = 3600
+NS = "{https://sts.amazonaws.com/doc/2011-06-15/}"
+# SHA-256 of exact UTF-8 owner/repo:id and root-path Plan role name (no newline).
+# Public pins for drift detection, not secrets or substitutes for IAM trust.
+REPO_PIN = "2ca15da0f80acbf1fb66c55fe9413c3a05d95d0f7fe94df958a599a02fbaa3f2"
+PLAN_PIN = "56fe90045aa3bbfe23321bca2a7c5694c24530e9649ef07571c3a539cdfa0b83"
+APPLY_ROLE = "serverless-blog-dev-apply"
+PLAN = "terraform-plan-dev"
+JOBS = {
+    PLAN: ("plan", None),
+    "deploy-infrastructure-dev": ("infra", "infrastructure"),
+    "build-frontend-admin": ("admin-build", "frontend"),
+    "deploy-admin-dev": ("admin-pub", "frontend"),
+    "build-astro": ("astro-build", "astro"),
+    "deploy-astro-dev": ("astro-pub", "astro"),
+}
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("DEV contract rejected")
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def unique(items):
+    require(len(items) == len(dict(items)))
+    return dict(items)
+
+
+def context(env):
+    job = env["GITHUB_JOB"]
+    purpose, component = JOBS[job]
+    repo, repo_id = env["GITHUB_REPOSITORY"], env["GITHUB_REPOSITORY_ID"]
+    require(digest(f"{repo}:{repo_id}") == REPO_PIN)
+    event, ref = env["GITHUB_EVENT_NAME"], env["GITHUB_REF"]
+    payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
+    if job == PLAN:
+        environment, workflow = "dev", "ci-secure.yml"
+        if event == "pull_request":
+            pr = payload["pull_request"]
+            require(pr["head"]["repo"]["full_name"] == repo and pr["base"]["ref"] == "develop")
+            require(re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", ref))
+        else:
+            require(event == "merge_group")
+            group = payload["merge_group"]
+            require(group["base_ref"] == "refs/heads/develop" and group["head_ref"] == ref)
+            require(re.fullmatch(r"refs/heads/gh-readonly-queue/develop/pr-[1-9][0-9]*-[a-f0-9]+", ref))
+    else:
+        environment, workflow = "dev-apply", "deploy.yml"
+        require(ref == "refs/heads/develop" and event in ("push", "workflow_dispatch"))
+        require(env["TARGET_ENV"] == "dev" and env["DEPLOY_ENV"] == environment)
+        if event == "workflow_dispatch":
+            inputs = payload["inputs"]
+            require(inputs["environment"] == "dev" and inputs["components"] in ("all", component))
+            require(inputs.get("rotate_dev_access", "false") == "false")
+
+    workflow_ref = f"{repo}/.github/workflows/{workflow}@{ref}"
+    require(env["GITHUB_WORKFLOW_REF"] == workflow_ref)
+    run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+    require(re.fullmatch("[1-9][0-9]{0,19}", run) and re.fullmatch("[1-9][0-9]{0,4}", attempt))
+    return f"dev-{purpose}-{run}-{attempt}", {
+        "iss": ISSUER, "aud": AUDIENCE, "sub": f"repo:{repo}:environment:{environment}",
+        "repository": repo, "repository_id": repo_id, "repository_owner": repo.split("/")[0],
+        "environment": environment, "ref": ref, "event_name": event, "workflow_ref": workflow_ref,
+        "sha": env["GITHUB_SHA"], "run_id": run, "run_attempt": attempt,
+    }
+
+
+def role(env):
+    source = Path("scripts/rotate_dev_access.py").read_text(encoding="utf8")
+    account, = re.findall(r'^DEV_ACCOUNT = "([0-9]{12})"$', source, re.M)
+    prefix = f"arn:aws:iam::{account}:role/"
+    arn = env["DEV_ROLE_ARN"]
+    require(arn.startswith(prefix))
+    name = arn[len(prefix):]
+    require(re.fullmatch(r"[a-zA-Z0-9+=,.@_-]{1,64}", name))
+    require(digest(name) == PLAN_PIN if env["GITHUB_JOB"] == PLAN else name == APPLY_ROLE)
+    return account, name, arn
+
+
+def oidc_url(url):
+    # Validate before urlsplit can normalize whitespace. Never forward the bearer
+    # header to a redirect, proxy, non-standard port or an alternate audience.
+    require(re.fullmatch(r"https://[!-~]+", url) and not set("#\\@") & set(url))
+    parts = parse.urlsplit(url)
+    require(re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                         r"actions\.githubusercontent\.com(?::443)?", parts.netloc))
+    require(parts.path.startswith("/") and len(parts.path) > 1)
+    require(not re.search(r"%(?:0[ad]|00)", url, re.I))
+    params = parse.parse_qsl(parts.query, keep_blank_values=True)
+    require(all(key.lower() != "audience" for key, _ in params))
+    return parts._replace(query=parse.urlencode(params + [("audience", AUDIENCE)])).geturl()
+
+
+def fetch(req):
+    opener = request.OpenerDirector()
+    opener.add_handler(request.HTTPSHandler())
+    with opener.open(req, timeout=15) as response:
+        require(response.status == 200)
+        return response.read()
+
+
+def oidc(env, expected):
+    bearer = env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+    require(re.fullmatch(r"[!-~]+", bearer))
+    req = request.Request(oidc_url(env["ACTIONS_ID_TOKEN_REQUEST_URL"]),
+                          headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"})
+    token = json.loads(fetch(req), object_pairs_hook=unique)["value"]
+    require(re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", token, re.ASCII))
+    # Fail early on context drift. STS, not this decoder, verifies the signature.
+    part = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)),
+                        object_pairs_hook=unique)
+    require(all(claims[key] == value for key, value in expected.items()))
+    require(type(claims["exp"]) is int and type(claims["nbf"]) is int)
+    require(claims["nbf"] <= time.time() < claims["exp"])
+    return token
+
+
+def assume(arn, session, token, subject, principal):
+    body = parse.urlencode({
+        "Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15",
+        "RoleArn": arn, "RoleSessionName": session, "WebIdentityToken": token,
+        "DurationSeconds": DURATION,
+    }).encode("ascii")
+    root = ET.fromstring(fetch(request.Request(ENDPOINT, data=body)))
+    require(root.tag == NS + "AssumeRoleWithWebIdentityResponse")
+    result, = root.findall(NS + "AssumeRoleWithWebIdentityResult")
+
+    def field(path):
+        node, = result.findall("/".join(NS + name for name in path.split("/")))
+        require(len(node) == 0 and re.fullmatch(r"[!-~]+", node.text))
+        return node.text
+
+    require(field("Audience") == AUDIENCE and field("SubjectFromWebIdentityToken") == subject)
+    require(field("AssumedRoleUser/Arn") == principal)
+    user = field("AssumedRoleUser/AssumedRoleId")
+    require(re.fullmatch(r"AROA[A-Z0-9]+:" + re.escape(session), user))
+    expiry = field("Credentials/Expiration")
+    require(expiry.endswith("Z"))
+    seconds = datetime.fromisoformat(expiry[:-1] + "+00:00").timestamp() - time.time()
+    require(2100 < seconds <= DURATION + 60)
+    values = {
+        "aws_access_key_id": field("Credentials/AccessKeyId"),
+        "aws_secret_access_key": field("Credentials/SecretAccessKey"),
+        "aws_session_token": field("Credentials/SessionToken"),
+    }
+    require(all(re.fullmatch(r"[a-zA-Z0-9/+=]+", v) for v in values.values()))
+    return user, values
+
+
+def verify_and_publish(env, directory, account, principal, user, values):
+    # Use the same closed profile as the CLI, Terraform and JS SDK consumers.
+    target = directory / "credentials"
+    settings = {
+        "AWS_PROFILE": "dev-job", "AWS_SHARED_CREDENTIALS_FILE": str(target),
+        "AWS_CONFIG_FILE": "/dev/null", "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_DEFAULT_REGION": REGION,
+    }
+    directory.mkdir(mode=0o700)
+    try:
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write("[dev-job]\n")
+            for key, value in values.items():
+                f.write(f"{key} = {value}\n")
+        result = subprocess.run(
+            ["aws", "sts", "get-caller-identity", "--region", REGION, "--endpoint-url", ENDPOINT,
+             "--output", "json", "--no-cli-pager"],
+            env={"PATH": env["PATH"], "HOME": str(directory), **settings},
+            timeout=30, check=True, capture_output=True,
+        )
+        identity = json.loads(result.stdout, object_pairs_hook=unique)
+        require(identity == {"Account": account, "Arn": principal, "UserId": user})
+        with open(env["GITHUB_ENV"], "a", encoding="utf8") as f:
+            for key, value in settings.items():
+                f.write(f"{key}={value}\n")
+    except BaseException:
+        target.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
+
+
+def authenticate(env):
+    require(env["AWS_REGION"] == REGION)
+    for key, value in env.items():
+        key = key.upper()
+        if key.startswith("AWS_") and key != "AWS_REGION":
+            require(key == "AWS_DEFAULT_REGION" and value == REGION)
+        require(key not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "BOTO_CONFIG",
+                            "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "SSLKEYLOGFILE"})
+    temp = env["RUNNER_TEMP"]
+    require(re.fullmatch(r"/[a-zA-Z0-9_./-]+", temp) and ".." not in Path(temp).parts)
+    directory = Path(temp) / "dev-job-aws"
+    require(not os.path.lexists(directory))
+    session, expected = context(env)
+    account, name, arn = role(env)
+    principal = f"arn:aws:sts::{account}:assumed-role/{name}/{session}"
+    token = oidc(env, expected)
+    user, values = assume(arn, session, token, expected["sub"], principal)
+    verify_and_publish(env, directory, account, principal, user, values)
+
+
+def main():
+    try:
+        authenticate(os.environ)
+    except Exception:
+        print("DEV OIDC authentication failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
