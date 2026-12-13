@@ -42,7 +42,12 @@ function stepBlock(name: string): string {
   const start = e2eJob.indexOf(`- name: ${name}`);
   expect(start, `missing step ${name}`).toBeGreaterThanOrEqual(0);
   const next = e2eJob.indexOf('\n      - name:', start + 1);
-  return e2eJob.slice(start, next < 0 ? undefined : next);
+  // Drop comment lines so the next step's leading comments are not attributed here.
+  return e2eJob
+    .slice(start, next < 0 ? undefined : next)
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n');
 }
 
 // Runs a step script with a fake aws CLI. Values are fictitious; nothing leaves
@@ -175,22 +180,70 @@ describe('DEV E2E admin while sign-in is intentionally disabled', () => {
     expect(noPool.status).not.toBe(0);
   });
 
-  test('verification is conditional on the mode, not skipped unconditionally', () => {
+  test('public checks run first; the disabled check runs even if they fail', () => {
     expect(stepBlock(VERIFY)).toContain(
-      "if: env.DEV_E2E_ADMIN_SIGN_IN == 'disabled'"
+      "if: always() && !cancelled() && steps.config.outcome == 'success' && env.DEV_E2E_ADMIN_SIGN_IN == 'disabled'"
     );
     expect(stepBlock(VERIFY)).not.toContain('continue-on-error');
-    expect(e2eJob.indexOf(`- name: ${VERIFY}`)).toBeLessThan(
-      e2eJob.indexOf('- name: Run Post-Deploy E2E Tests (Admin)')
-    );
-    // Public checks and the enabled-mode login path stay in place.
+    const order = [
+      '- name: Run Post-Deploy E2E Tests (Public)',
+      '- name: Upload Public E2E Test Report',
+      `- name: ${VERIFY}`,
+      '- name: Run Post-Deploy E2E Tests (Admin)',
+      '- name: Upload Admin E2E Test Report',
+      '- name: Verify public contract (no internal fields, strict CSP)',
+    ].map((step) => e2eJob.indexOf(step));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(stepBlock('Run Post-Deploy E2E Tests (Public)')).toContain(
       'bun run test:e2e:aws -- --project=chromium --workers=1'
     );
+    expect(stepBlock('Run Post-Deploy E2E Tests (Public)')).not.toContain(
+      'if:'
+    );
+    expect(
+      stepBlock('Verify public contract (no internal fields, strict CSP)')
+    ).toContain("if: always() && steps.config.outcome == 'success'");
+  });
+
+  test('admin login, API check and artifacts run only when sign-in is enabled', () => {
     const admin = stepBlock('Run Post-Deploy E2E Tests (Admin)');
+    expect(admin).toContain("if: env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'");
     expect(admin).toContain(
       'TEST_ADMIN_PASSWORD: ${{ steps.config.outputs.e2e_admin_password }}'
     );
-    expect(admin).not.toContain('if:');
+    expect(stepBlock('Upload Admin E2E Test Report')).toContain(
+      "if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'"
+    );
+    const env = { DEV_E2E_ADMIN_USERNAME: 'fixture-user@example.invalid' };
+    const ok = runStep(
+      VERIFY,
+      env,
+      `case "$1" in ssm) echo fixture-pool ;; *) echo False ;; esac`
+    );
+    for (const line of [
+      'Admin login check: **NOT PERFORMED**',
+      'Authenticated admin API check: **NOT PERFORMED**',
+      'Admin E2E suite and its report artifact: **NOT PERFORMED**',
+    ]) {
+      expect(ok.summary).toContain(line);
+    }
+  });
+
+  test('DEV Terraform runs without the output-capturing wrapper', () => {
+    const start = workflow.indexOf('\n  deploy-infrastructure-dev:\n');
+    const end = workflow.indexOf('\n  deploy-infrastructure-prd:\n');
+    const dev = workflow.slice(start, end);
+    const setup = dev.slice(
+      dev.indexOf('- name: Setup Terraform (cached)'),
+      dev.indexOf('- name: Configure AWS credentials (OIDC)')
+    );
+    expect(setup).toContain("terraform-wrapper: 'false'");
+    for (const path of [
+      'scripts/deploy_passkey_infrastructure.sh',
+      'scripts/rotate_dev_access.py',
+    ]) {
+      expect(readFileSync(path, 'utf8')).toContain('terraform-bin');
+    }
   });
 });

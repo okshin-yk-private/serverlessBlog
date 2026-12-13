@@ -768,6 +768,11 @@ run "e2e_generation_created" {
     values = { result = "fixture-generation-b" }
   }
 
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_password
+    values = { version = 7 }
+  }
+
   assert {
     condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value == random_password.e2e_admin[0].result)
     error_message = "The SSM parameter must be created from the generator, not a fixed value"
@@ -829,8 +834,11 @@ run "e2e_normal_apply_keeps_external_generation" {
   }
 }
 
-# Test 40: 明示回転 (生成器の -replace) は SSM と Cognito を同じ新しい世代へ揃える
-run "e2e_explicit_rotation_syncs_both" {
+# Test 40: 明示回転 (生成器の -replace) は既存ユーザーのパスワードだけを新しい世代に
+# 更新し、SSM パラメータは削除・再作成も上書きもしない (version が変わらない)。
+# SSM への書込みは apply 後に scripts/rotate_dev_access.py sync-e2e が同じ
+# パラメータを上書きして行う。
+run "e2e_explicit_rotation_keeps_ssm_for_sync" {
   command   = apply
   state_key = "e2e_generations"
 
@@ -845,16 +853,16 @@ run "e2e_explicit_rotation_syncs_both" {
   }
 
   assert {
-    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value != "fixture-generation-b")
-    error_message = "Explicit rotation must move SSM off the previous generation"
+    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value) == "fixture-generation-b" && aws_ssm_parameter.e2e_admin_password[0].version == 7
+    error_message = "Rotation must neither recreate nor rewrite the existing SSM parameter in Terraform"
   }
 
   assert {
     condition = nonsensitive(
-      aws_ssm_parameter.e2e_admin_password[0].value == random_password.e2e_admin[0].result &&
-      aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result
+      aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result &&
+      random_password.e2e_admin[0].result != "fixture-generation-b"
     )
-    error_message = "Explicit rotation must write the same new generation to SSM and Cognito"
+    error_message = "Rotation must update the existing user's password to the new generation"
   }
 
   assert {

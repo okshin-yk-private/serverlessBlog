@@ -14,7 +14,10 @@ rotation = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rotation)
 
 
-E2E_PREFLIGHT = {"e2e_username": "test-user", "user_pool_id": "test-pool", "e2e_ssm_before": "fixture-generation-b"}
+E2E_PREFLIGHT = {"e2e_username": "test-user", "user_pool_id": "test-pool", "e2e_ssm_before": "fixture-generation-b",
+                 "e2e_ssm_version": 4, "e2e_ssm_key_id": "alias/fixture-key", "e2e_ssm_tier": "Advanced",
+                 "e2e_resume": False}
+DISABLED = {"DEV_E2E_ADMIN_SIGN_IN": "disabled"}
 
 
 def user_change(actions=("no-op",), before=None, after=None, unknown=None):
@@ -24,23 +27,25 @@ def user_change(actions=("no-op",), before=None, after=None, unknown=None):
             "after": {**base, **(after or {})}, "after_unknown": unknown or {}}
 
 
+def ssm_change(name, value, actions=("no-op",), after=None, unknown=None):
+    base = {"name": name, "type": "SecureString", "value": value, "key_id": "alias/fixture-key", "tier": "Advanced"}
+    return {"actions": list(actions), "before": dict(base), "after": {**base, **(after or {})},
+            "after_unknown": unknown or {}}
+
+
 def e2e_changes(mode="normal"):
     """Plan entries for the five E2E resources; generation names are fictitious."""
-    ssm = {"name": "/serverless-blog/dev/e2e/admin-password", "type": "SecureString", "value": "fixture-generation-b"}
     changes = {
         rotation.E2E_PASSWORD: {"actions": ["no-op"], "before": {"result": "fixture-generation-a"},
                                 "after": {"result": "fixture-generation-a"}},
         rotation.E2E_USER: user_change(),
         rotation.E2E_MEMBERSHIP: {"actions": ["no-op"]},
-        rotation.E2E_SSM_PASSWORD: {"actions": ["no-op"], "before": dict(ssm), "after": dict(ssm)},
-        rotation.E2E_SSM_EMAIL: {"actions": ["no-op"]},
+        rotation.E2E_SSM_PASSWORD: ssm_change(rotation.E2E_SSM_NAME, "fixture-generation-b"),
+        rotation.E2E_SSM_EMAIL: ssm_change("/serverless-blog/dev/e2e/admin-email", "test-user"),
     }
     if mode == "rotation":
         changes[rotation.E2E_PASSWORD] = {"actions": ["delete", "create"], "before": {"result": "fixture-generation-a"},
                                           "after": {}, "after_unknown": {"result": True}}
-        changes[rotation.E2E_SSM_PASSWORD] = {"actions": ["delete", "create"], "before": dict(ssm),
-                                              "after": {"name": ssm["name"], "type": ssm["type"]},
-                                              "after_unknown": {"value": True}}
         changes[rotation.E2E_USER] = user_change(["update"], after={"password": None}, unknown={"password": True})
     return changes
 
@@ -56,6 +61,9 @@ class RotationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        env = patch.dict(os.environ, DISABLED)
+        env.start()
+        self.addCleanup(env.stop)
         self.receipt = Path(self.temp.name) / "receipt.json"
         self.old_cookie = "__Host-dev-access=" + "a" * 64
         self.values = {"/basic-auth/username": "test-user", "/basic-auth/password": "old-test-value",
@@ -218,18 +226,15 @@ class RotationTests(unittest.TestCase):
         with patch.object(rotation, "parameter", return_value="fixture-generation-b"), self.assertRaises(rotation.RotationError):
             rotation.capture_plan(self.receipt, self.plan(**{rotation.E2E_USER: other}))
 
-    def test_capture_rejects_rotation_that_leaves_ssm_on_old_generation(self):
+    def test_capture_rejects_deleting_or_rewriting_the_existing_ssm_parameter(self):
         self.prepare()
-        stale = e2e_changes()[rotation.E2E_SSM_PASSWORD]
-        with patch.object(rotation, "parameter", return_value="fixture-generation-b"), self.assertRaises(rotation.RotationError):
-            rotation.capture_plan(self.receipt, self.plan(**{rotation.E2E_SSM_PASSWORD: stale}))
-
-    def test_capture_rejects_noop_credentials(self):
-        self.prepare()
-        plan = self.plan()
-        plan["resource_changes"][0]["change"]["actions"] = ["no-op"]
-        with self.assertRaises(rotation.RotationError):
-            rotation.capture_plan(self.receipt, plan)
+        name = rotation.E2E_SSM_NAME
+        for change in (ssm_change(name, "fixture-generation-b", ["delete", "create"], unknown={"value": True}),
+                       ssm_change(name, "fixture-generation-b", ["update"], unknown={"value": True}),
+                       ssm_change(name, "fixture-generation-b", ["update"], after={"type": "String"}),
+                       ssm_change(name, "fixture-generation-b", ["update"], after={"tier": "Standard"})):
+            with patch.object(rotation, "parameter", return_value="fixture-generation-b"), self.assertRaises(rotation.RotationError):
+                rotation.capture_plan(self.receipt, self.plan(**{rotation.E2E_SSM_PASSWORD: change}))
 
     def verify_credentials(self, returncode=1, error="(NotFoundException)", password="fixture-generation-n",
                            generator="fixture-generation-n", user_password="fixture-generation-n", enabled=(False,)):
@@ -268,6 +273,11 @@ class RotationTests(unittest.TestCase):
 
 
 class E2EPlanGuardTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, DISABLED)
+        env.start()
+        self.addCleanup(env.stop)
+
     def accept(self, plan, mode="normal"):
         rotation.guard_e2e_plan(plan, mode)
 
@@ -280,12 +290,15 @@ class E2EPlanGuardTests(unittest.TestCase):
         self.accept(e2e_plan(**{rotation.E2E_USER: user_change(["update"], before={"enabled": True})}))
 
     def test_normal_apply_never_writes_an_older_generation(self):
-        ssm = e2e_changes()[rotation.E2E_SSM_PASSWORD]
-        rewrite = {**ssm, "actions": ["update"], "after": {**ssm["after"], "value": "fixture-generation-a"}}
-        recreate = {**ssm, "actions": ["delete", "create"]}
-        created = {"actions": ["create"], "before": None, "after": ssm["after"]}
-        for change in (rewrite, recreate, created, None):
+        name = rotation.E2E_SSM_NAME
+        for change in (ssm_change(name, "fixture-generation-b", ["update"], after={"value": "fixture-generation-a"}),
+                       ssm_change(name, "fixture-generation-b", ["update"], after={"description": "changed"}),
+                       ssm_change(name, "fixture-generation-b", ["delete", "create"]),
+                       {"actions": ["create"], "before": None, "after": {"name": name, "type": "SecureString"}},
+                       None):
             self.reject(e2e_plan(**{rotation.E2E_SSM_PASSWORD: change}))
+        self.accept(e2e_plan(**{rotation.E2E_SSM_PASSWORD: ssm_change(
+            name, "fixture-generation-b", ["update"], after={"tags": {"fixture": "tag"}})}))
 
     def test_normal_apply_never_writes_cognito_password(self):
         for change in (user_change(["update"], before={"password": "fixture-generation-b"}),
@@ -297,6 +310,11 @@ class E2EPlanGuardTests(unittest.TestCase):
 
     def test_normal_apply_never_re_enables_or_regenerates(self):
         self.reject(e2e_plan(**{rotation.E2E_USER: user_change(["update"], after={"enabled": True})}))
+        # An enabled user that would stay enabled contradicts the disabled intent.
+        self.reject(e2e_plan(**{rotation.E2E_USER: user_change(before={"enabled": True}, after={"enabled": True})}))
+        self.reject(e2e_plan(**{rotation.E2E_USER: user_change(["update"], after={"sub": "other-sub"})}))
+        with patch.dict(os.environ, {"DEV_E2E_ADMIN_SIGN_IN": ""}):
+            self.reject(e2e_plan())
         self.reject(e2e_plan(**{rotation.E2E_PASSWORD: e2e_changes("rotation")[rotation.E2E_PASSWORD]}))
         self.reject(e2e_plan(**{rotation.E2E_MEMBERSHIP: {"actions": ["delete"]}}))
 
@@ -312,11 +330,13 @@ class E2EPlanGuardTests(unittest.TestCase):
         self.accept(e2e_plan(), "targeted")
         self.reject(e2e_plan(**{rotation.E2E_USER: user_change(["update"], before={"enabled": True})}), "targeted")
 
-    def test_rotation_moves_both_credentials_to_one_new_generation(self):
+    def test_rotation_replaces_generator_and_updates_user_but_keeps_ssm(self):
         self.accept(e2e_plan("rotation"), "rotation")
         normal = e2e_changes()
-        for address in (rotation.E2E_PASSWORD, rotation.E2E_SSM_PASSWORD, rotation.E2E_USER):
+        for address in (rotation.E2E_PASSWORD, rotation.E2E_USER):
             self.reject(e2e_plan("rotation", **{address: normal[address]}), "rotation")
+        self.reject(e2e_plan("rotation", **{rotation.E2E_SSM_PASSWORD: ssm_change(
+            rotation.E2E_SSM_NAME, "fixture-generation-b", ["delete", "create"], unknown={"value": True})}), "rotation")
         self.reject(e2e_plan("rotation", **{rotation.E2E_USER: user_change(
             ["update"], after={"password": None, "enabled": True}, unknown={"password": True})}), "rotation")
         self.reject(e2e_plan("rotation", **{rotation.E2E_USER: user_change(["delete", "create"])}), "rotation")
@@ -325,7 +345,7 @@ class E2EPlanGuardTests(unittest.TestCase):
         for plan, mode, code in ((e2e_plan(), "normal", 0), (e2e_plan("rotation"), "normal", 1),
                                  (e2e_plan("rotation"), "rotation", 0)):
             result = subprocess.run(["python3", "scripts/rotate_dev_access.py", "guard-plan", "--mode", mode],
-                                    input=json.dumps(plan), capture_output=True, text=True, env={**os.environ})
+                                    input=json.dumps(plan), capture_output=True, text=True, env={**os.environ, **DISABLED})
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertNotIn("fixture-generation", result.stdout + result.stderr)
 
@@ -345,29 +365,53 @@ class PreflightTests(unittest.TestCase):
                 state[address] = {**state[address], **values}
         return state
 
-    def run_preflight(self, state, enabled=False, mode="disabled", values=None):
-        params = {"/e2e/admin-email": "test-user", "/cognito/user-pool-id": "test-pool",
-                  "/e2e/admin-password": "fixture-generation-b", **(values or {})}
+    def run_preflight(self, state, enabled=False, mode="disabled", values=None, ssm=None):
+        params = {"/e2e/admin-email": "test-user", "/cognito/user-pool-id": "test-pool", **(values or {})}
+        parameter = {"value": "fixture-generation-b", "version": 4, "key_id": "alias/fixture-key", "tier": "Advanced"}
+        def e2e_parameter():
+            if isinstance(ssm, Exception):
+                raise ssm
+            return {**parameter, **(ssm or {})}
         with patch.dict(os.environ, {"DEV_E2E_ADMIN_SIGN_IN": mode}), \
              patch.object(rotation, "terraform_state", return_value=state), \
              patch.object(rotation, "parameter", side_effect=lambda key: params[key]), \
+             patch.object(rotation, "e2e_parameter", side_effect=e2e_parameter), \
              patch.object(rotation, "aws", return_value={"Enabled": enabled}):
             return rotation.e2e_preflight()
 
     def test_preflight_accepts_external_generation_without_restoring_it(self):
         self.assertEqual(self.run_preflight(self.state()), E2E_PREFLIGHT)
 
+    def test_interrupted_rotation_with_unpublished_generator_resumes_forward(self):
+        # Generator C replaced, Cognito update not applied, SSM still B.
+        result = self.run_preflight(self.state(**{rotation.E2E_PASSWORD: {"result": "fixture-generation-c"}}))
+        self.assertTrue(result["e2e_resume"])
+
     def test_preflight_stops_on_unknown_target_or_unexpected_state(self):
+        missing = rotation.RotationError("E2E password parameter is missing")
         for state, kwargs in ((self.state(**{rotation.E2E_USER: None}), {}),
                               (self.state(**{rotation.E2E_USER: {"username": "other-user"}}), {}),
                               (self.state(), {"values": {"/cognito/user-pool-id": "other-pool"}}),
                               (self.state(**{rotation.E2E_USER: {"password": None}}), {}),
+                              # generator already published to SSM but Cognito record differs
+                              (self.state(**{rotation.E2E_PASSWORD: {"result": "fixture-generation-b"}}), {}),
                               (self.state(), {"enabled": True}),
                               (self.state(), {"enabled": "unknown"}),
                               (self.state(), {"mode": ""}),
-                              (self.state(), {"values": {"/e2e/admin-password": ""}})):
+                              (self.state(), {"ssm": missing})):
             with self.assertRaises(rotation.RotationError):
                 self.run_preflight(state, **kwargs)
+
+    def test_e2e_parameter_requires_one_secure_string_with_key_and_tier(self):
+        good = {"Type": "SecureString", "KeyId": "alias/fixture-key", "Tier": "Advanced"}
+        for metadata in ([], [good, good], [{**good, "Type": "String"}], [{**good, "KeyId": ""}],
+                         [{**good, "Tier": "Unknown"}]):
+            def aws(*args, payload=None):
+                if args[1] == "describe-parameters":
+                    return {"Parameters": metadata}
+                return {"Parameter": {"Value": "fixture-generation-b", "Version": 4}}
+            with patch.object(rotation, "aws", side_effect=aws), self.assertRaises(rotation.RotationError):
+                rotation.e2e_parameter()
 
     def test_failed_preflight_stops_before_basic_password_or_receipt(self):
         tests = RotationTests("test_drift_aborts_before_mutation_or_receipt")
@@ -378,7 +422,65 @@ class PreflightTests(unittest.TestCase):
             tests.prepare(preflight=failed)
         self.assertFalse(tests.receipt.exists())
         self.assertEqual(tests.values["/basic-auth/password"], "old-test-value")
-        tests.temp.cleanup()
+        tests.doCleanups()
+
+    def test_state_read_refuses_the_terraform_wrapper(self):
+        with patch.object(rotation.shutil, "which", return_value="/fixture/terraform-bin"), \
+             patch.object(rotation.subprocess, "run") as run, self.assertRaises(rotation.RotationError):
+            rotation.terraform_state()
+        run.assert_not_called()
+
+
+class SyncTests(unittest.TestCase):
+    """sync-e2e overwrites the same SSM parameter only after Cognito's update applied."""
+
+    def run_sync(self, generator="fixture-generation-n", recorded="fixture-generation-n", current=None,
+                 written=None, receipt=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipt.json"
+            path.write_text(json.dumps({**E2E_PREFLIGHT, "old_e2e_password": "fixture-generation-a", **(receipt or {})}))
+            state = {rotation.E2E_PASSWORD: {"result": generator}, rotation.E2E_USER: {"password": recorded}}
+            before = {"value": "fixture-generation-b", "version": 4, "key_id": "alias/fixture-key", "tier": "Advanced",
+                      **(current or {})}
+            after = {**before, "value": generator, "version": 5, **(written or {})}
+            puts = []
+            def aws(*args, payload=None):
+                self.assertEqual(args, ("ssm", "put-parameter"))
+                puts.append(payload)
+                return {"Version": 5}
+            reads = iter([before, after])
+            try:
+                with patch.object(rotation, "terraform_state", return_value=state), \
+                     patch.object(rotation, "e2e_parameter", side_effect=lambda: next(reads)), \
+                     patch.object(rotation, "aws", side_effect=aws):
+                    rotation.sync_e2e(path)
+            finally:
+                self.puts = puts
+
+    def test_overwrites_existing_secure_string_with_same_key_and_tier(self):
+        self.run_sync()
+        self.assertEqual(self.puts, [{"Name": rotation.E2E_SSM_NAME, "Value": "fixture-generation-n",
+                                      "Type": "SecureString", "Overwrite": True,
+                                      "KeyId": "alias/fixture-key", "Tier": "Advanced"}])
+
+    def test_refuses_to_write_without_a_confirmed_new_generation(self):
+        for kwargs in ({"recorded": "fixture-generation-a"},           # Cognito update not applied
+                       {"generator": "fixture-generation-a", "recorded": "fixture-generation-a"},  # not replaced
+                       {"generator": "fixture-generation-b", "recorded": "fixture-generation-b"},  # external value
+                       {"current": {"version": 5}},                    # concurrent writer
+                       {"current": {"value": "fixture-generation-x"}},
+                       {"current": {"key_id": "alias/other-key"}},
+                       {"current": {"tier": "Standard"}},
+                       {"receipt": {"e2e_ssm_version": None}}):
+            with self.assertRaises(rotation.RotationError):
+                self.run_sync(**kwargs)
+            self.assertEqual(self.puts, [], kwargs)
+
+    def test_readback_mismatch_is_not_success(self):
+        for written in ({"value": "fixture-generation-b"}, {"version": 6}, {"tier": "Standard"}):
+            with self.assertRaises(rotation.RotationError):
+                self.run_sync(written=written)
+            self.assertEqual(len(self.puts), 1)
 
 
 class DeploymentOutputTests(unittest.TestCase):
@@ -447,6 +549,11 @@ if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
         ])
         self.assertTrue(all(e["status"] == "succeeded" for e in events))
 
+    def test_failed_rotation_apply_never_syncs_ssm(self):
+        result, _ = self.run_helper(rotate=True, fail="apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("final-e2e-sync", [e["phase"] for e in self.timings(result)])
+
     def test_upgrade_is_distinct_and_timing_does_not_corrupt_tier_result(self):
         result, _ = self.run_helper(target="prd", upgrade=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -460,7 +567,10 @@ if operation == os.environ.get('FAIL_OPERATION'): sys.exit(42)
         result, commands = self.run_helper(rotate=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sum(c[1] == "show" for c in commands), 1)
-        self.assertIn("final-rotation-capture", [e["phase"] for e in self.timings(result)])
+        phases = [e["phase"] for e in self.timings(result)]
+        self.assertIn("final-rotation-capture", phases)
+        # The existing SSM parameter is overwritten only after the final apply.
+        self.assertEqual(phases[phases.index("final-apply") + 1], "final-e2e-sync")
         replaced = [command for command in commands if any(arg.startswith('-replace=') for arg in command)]
         self.assertEqual(len(replaced), 1)
         self.assertEqual({arg for arg in replaced[0] if arg.startswith('-replace=')},

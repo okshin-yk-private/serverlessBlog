@@ -15,6 +15,14 @@ if [ "${ROTATE_DEV_ACCESS:-false}" = true ]; then
     '-replace=module.api.aws_api_gateway_api_key.cloudfront[0]'
   )
 fi
+# hashicorp/setup-terraform's wrapper copies Terraform's stdout/stderr into step
+# outputs (GITHUB_OUTPUT), bypassing the redirections below. Plan/show/state
+# output holds credentials, so refuse to run under it in DEV (where the E2E
+# guard and rotation also read state). PRD is left to its own change.
+if [ "$TARGET_ENV" = dev ] && command -v terraform-bin >/dev/null 2>&1; then
+  echo "Terraform wrapper detected; set terraform-wrapper: 'false'" >&2
+  exit 1
+fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TF_DIR="$ROOT_DIR/terraform/environments/$TARGET_ENV"
 HELPER="$ROOT_DIR/scripts/configure_passkey_mfa.py"
@@ -105,6 +113,11 @@ apply_checked_plan() {
   rm -f "$PLAN_DIR/plan.json"
   timed "$stage-apply" terraform_private apply "$LOCK_TIMEOUT" -auto-approve "$PLAN_DIR/plan"
   echo "Terraform apply completed"
+  if [ "$stage" = final ] && [ "${ROTATE_DEV_ACCESS:-false}" = true ]; then
+    # Terraform never writes the existing E2E SSM parameter; overwrite it in place
+    # only after the Cognito update applied. A failed apply skips this step.
+    timed "$stage-e2e-sync" python3 "$ROOT_DIR/scripts/rotate_dev_access.py" sync-e2e </dev/null
+  fi
 }
 
 restore_sms_prerequisites() {

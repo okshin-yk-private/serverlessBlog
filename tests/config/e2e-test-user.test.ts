@@ -104,12 +104,12 @@ describe('DEV E2E Cognito user stays disabled on a normal apply', () => {
     expect(ssm).toMatch(
       /^\s*value\s*=\s*random_password\.e2e_admin\[0\]\.result\s*$/m
     );
-    // ignore alone would break explicit rotation; the trigger alone would let a
-    // normal apply write the generator's older value back.
+    // Terraform never rewrites or recreates the existing parameter: no
+    // replacement trigger (it deleted the parameter and its history on rotation).
+    // Rotation overwrites it in place via rotate_dev_access.py sync-e2e.
     expect(ssm).toMatch(/^\s*ignore_changes\s*=\s*\[value\]\s*$/m);
-    expect(ssm).toMatch(
-      /^\s*replace_triggered_by\s*=\s*\[random_password\.e2e_admin\[count\.index\]\]\s*$/m
-    );
+    expect(ssm).not.toContain('replace_triggered_by');
+    expect(ssm).not.toContain('create_before_destroy');
     const tests = readFileSync(
       'terraform/modules/auth/tests/auth.tftest.hcl',
       'utf8'
@@ -118,7 +118,7 @@ describe('DEV E2E Cognito user stays disabled on a normal apply', () => {
       'e2e_generation_created',
       'e2e_generation_diverged',
       'e2e_normal_apply_keeps_external_generation',
-      'e2e_explicit_rotation_syncs_both',
+      'e2e_explicit_rotation_keeps_ssm_for_sync',
     ]) {
       expect(tests).toContain(`run "${run}" {`);
     }

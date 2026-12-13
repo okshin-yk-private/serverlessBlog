@@ -338,6 +338,10 @@ jobs:
         uses: $/.github/actions/setup-terraform-cached
         with:
           terraform-version: ${{ env.TERRAFORM_VERSION }}
+          # The wrapper copies Terraform stdout/stderr into step outputs. DEV plan,
+          # show and state reads hold credentials, so it must stay disabled
+          # (deploy_passkey_infrastructure.sh and rotate_dev_access.py refuse it).
+          terraform-wrapper: 'false'
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
@@ -1323,25 +1327,6 @@ jobs:
           fi
           echo "✓ BASE_URL resolved"
 
-      # サインインを無効に保っている間は、意図した無効状態そのものを検証する。
-      # 確認できない (API 失敗・ユーザー不在・true・想定外の値) 場合は失敗させる。
-      # 資格情報は使わず、Enabled 以外の属性も出力しない。
-      - name: Verify DEV E2E admin stays disabled
-        if: env.DEV_E2E_ADMIN_SIGN_IN == 'disabled'
-        run: |
-          POOL_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text)
-          ENABLED=$(aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text)
-          if [ "$ENABLED" != "False" ]; then
-            echo "❌ DEV E2E admin is not confirmed disabled"
-            exit 1
-          fi
-          echo "✓ DEV E2E admin Enabled=false confirmed"
-          {
-            echo "### DEV E2E admin"
-            echo "- Enabled=false confirmed (sign-in intentionally disabled)"
-            echo "- Admin login check: **NOT PERFORMED** (credentials were not read or sent)"
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Run Post-Deploy E2E Tests (Public)
         run: bun run test:e2e:aws -- --project=chromium --workers=1
         env:
@@ -1363,6 +1348,29 @@ jobs:
           path: playwright-report-aws/
           retention-days: 3
 
+      # Public の後、サインインを無効に保っている間は意図した無効状態そのものを
+      # 検証する。Public が失敗しても実行し (always)、確認できない (API 失敗・
+      # ユーザー不在・true・想定外の値) 場合は失敗させる。Enabled=false が明確な
+      # ときだけ、管理ログイン・認証済み管理 API・Admin 成果物が未実施であることを
+      # サマリーに明示する。資格情報は使わず、Enabled 以外の属性も出力しない。
+      - name: Verify DEV E2E admin stays disabled
+        if: always() && !cancelled() && steps.config.outcome == 'success' && env.DEV_E2E_ADMIN_SIGN_IN == 'disabled'
+        run: |
+          POOL_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text)
+          ENABLED=$(aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text)
+          if [ "$ENABLED" != "False" ]; then
+            echo "❌ DEV E2E admin is not confirmed disabled"
+            exit 1
+          fi
+          echo "✓ DEV E2E admin Enabled=false confirmed"
+          {
+            echo "### DEV E2E admin"
+            echo "- Enabled=false confirmed (sign-in intentionally disabled)"
+            echo "- Admin login check: **NOT PERFORMED** (credentials were not read or sent)"
+            echo "- Authenticated admin API check: **NOT PERFORMED**"
+            echo "- Admin E2E suite and its report artifact: **NOT PERFORMED**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # デプロイされた admin が実際に動くかの smoke (admin-auth のみ)。
       # /admin 配下での配信・実 Cognito 認証・API 到達をここで確かめる。
       # エディタや画像アップロードなど UI の振る舞いは ci-secure.yml が MSW 環境で
@@ -1371,22 +1379,22 @@ jobs:
       # public 側と同じく continue-on-error は付けない。post-deploy 検証が
       # 落ちたなら、そのデプロイは検証できていないという意味なのでジョブを落とす。
       - name: Run Post-Deploy E2E Tests (Admin)
+        # サインインが有効なときだけ実行する (無効時は上の Verify が未実施を明示)
+        if: env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
         run: bun run test:e2e:aws:admin -- --workers=1
         env:
           CI: true
           BASE_URL: ${{ steps.config.outputs.base_url }}
           DEV_BASIC_AUTH_USERNAME: ${{ steps.config.outputs.basic_user }}
           DEV_BASIC_AUTH_PASSWORD: ${{ steps.config.outputs.basic_pass }}
-          # 未設定ならログインを要するテストは失敗ではなく skip される。
-          # DEV_E2E_ADMIN_SIGN_IN=disabled の間は常に空で、ログイン成功の検査は
-          # 未実施 (上の Verify ステップが Enabled=false を検証し、サマリーに明示する)。
+          # 未設定ならログインを要するテストは失敗ではなく skip される
           TEST_ADMIN_EMAIL: ${{ steps.config.outputs.e2e_admin_email }}
           TEST_ADMIN_PASSWORD: ${{ steps.config.outputs.e2e_admin_password }}
           VITE_ENABLE_MSW_MOCK: 'false'
 
       - name: Upload Admin E2E Test Report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
         with:
           name: playwright-report-aws-admin
           path: playwright-report-aws/

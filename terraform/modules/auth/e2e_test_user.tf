@@ -94,12 +94,11 @@ resource "aws_ssm_parameter" "e2e_admin_password" {
   tags = local.tags
 
   lifecycle {
-    # 通常の apply では SSM の現在値を書き換えない。refresh で外部更新後の値を
+    # Terraform は作成後に SSM の値を書き換えない。refresh で外部更新後の値を
     # 読み込んでも、生成器に残る以前の世代へ戻す update を計画させないため。
+    # 明示回転では既存パラメータを削除・再作成せず、apply 後に
+    # scripts/rotate_dev_access.py sync-e2e が同じ SecureString を
+    # 鍵・Tier を指定したまま上書きする (タグと版の履歴は残る)。
     ignore_changes = [value]
-    # 明示的な回転 (生成器の -replace) のときだけパラメータを作り直し、
-    # Cognito のパスワードと同じ新しい世代を書き込む。ignore_changes は作成時の
-    # 値には作用しない。
-    replace_triggered_by = [random_password.e2e_admin[count.index]]
   }
 }

@@ -18,7 +18,7 @@ class DeploymentOrderTest(unittest.TestCase):
             self.assertIn('-lock-timeout=10m', call)
 
     def run_deploy(self, environment='dev', unsafe=False, fail_bootstrap=False, unsafe_backup=False,
-                   mfa_update=True, sms='create', upgrade=False, e2e=''):
+                   mfa_update=True, sms='create', upgrade=False, e2e='', tf_wrapper=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'scripts').mkdir()
@@ -65,8 +65,9 @@ elif 'show' in args:
     if os.environ['E2E'] and not args[-1].endswith('sms-recovery'):
         # Fictitious generations: SSM holds B; the generator still holds A.
         auth = 'module.auth.'
-        user = {'username': 'test-user', 'user_pool_id': 'test-pool', 'enabled': False, 'password': 'fixture-a'}
-        ssm = {'name': 'fixture-name', 'value': 'fixture-b'}
+        user = {'username': 'test-user', 'user_pool_id': 'test-pool', 'enabled': False, 'password': 'fixture-a', 'sub': 'fixture-sub'}
+        ssm = {'name': 'fixture-name', 'type': 'SecureString', 'value': 'fixture-b'}
+        email = {'name': 'fixture-email', 'type': 'SecureString', 'value': 'test-user'}
         after_ssm = dict(ssm, value='fixture-a') if os.environ['E2E'] == 'ssm-rewrite' else ssm
         changes += [
             {'address': auth + 'random_password.e2e_admin[0]', 'change': {'actions': ['no-op'], 'before': {'result': 'fixture-a'}, 'after': {'result': 'fixture-a'}}},
@@ -74,7 +75,7 @@ elif 'show' in args:
             {'address': auth + 'aws_cognito_user_in_group.e2e_admin[0]', 'change': {'actions': ['no-op']}},
             {'address': auth + 'aws_ssm_parameter.e2e_admin_password[0]', 'change': {
                 'actions': ['update' if after_ssm != ssm else 'no-op'], 'before': ssm, 'after': after_ssm}},
-            {'address': auth + 'aws_ssm_parameter.e2e_admin_email[0]', 'change': {'actions': ['no-op']}},
+            {'address': auth + 'aws_ssm_parameter.e2e_admin_email[0]', 'change': {'actions': ['no-op'], 'before': email, 'after': email}},
         ]
     if os.environ['UNSAFE_BACKUP'] == 'true':
         changes.append({'address': 'module.content_backup.aws_s3_bucket.backup', 'type': 'aws_s3_bucket', 'change': {'actions': ['delete', 'create']}})
@@ -84,13 +85,19 @@ elif 'show' in args:
                 executable = root / 'bin' / name
                 executable.write_text(f'#!{sys.executable}\n' + wrapper)
                 executable.chmod(0o755)
+            if tf_wrapper:
+                # hashicorp/setup-terraform installs the real binary as terraform-bin
+                (root / 'bin/terraform-bin').write_text('#!/bin/sh\nexit 0\n')
+                (root / 'bin/terraform-bin').chmod(0o755)
             log = root / 'calls.jsonl'
+            log.touch()
             result = subprocess.run(['bash', str(root / 'scripts/deploy_passkey_infrastructure.sh'), environment],
                 env={**os.environ, 'PATH': f'{root / "bin"}{os.pathsep}{os.environ["PATH"]}',
                      'REAL_PYTHON': sys.executable, 'CALL_LOG': str(log), 'UNSAFE_PLAN': str(unsafe).lower(),
                      'UNSAFE_BACKUP': str(unsafe_backup).lower(), 'MFA_UPDATE': str(mfa_update).lower(),
                      'SMS': sms, 'RESTORED': str(root / 'restored'), 'UPGRADE': str(upgrade).lower(),
-                     'FAIL_MFA_BOOTSTRAP': str(fail_bootstrap).lower(), 'E2E': e2e},
+                     'FAIL_MFA_BOOTSTRAP': str(fail_bootstrap).lower(), 'E2E': e2e,
+                     'DEV_E2E_ADMIN_SIGN_IN': 'disabled'},
                 capture_output=True, text=True)
             return result, [json.loads(line) for line in log.read_text().splitlines()]
 
@@ -175,9 +182,15 @@ elif 'show' in args:
         for upgrade in (False, True):
             result, calls = self.run_deploy(upgrade=upgrade, mfa_update=False, sms='no-op', e2e='ssm-rewrite')
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('must not write the E2E password parameter', result.stderr)
+            self.assertIn('must not write or recreate the E2E password parameter', result.stderr)
             self.assertNotIn('fixture-', result.stdout + result.stderr)
             self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+
+    def test_dev_refuses_the_terraform_wrapper_before_any_terraform_call(self):
+        result, calls = self.run_deploy(tf_wrapper=True, e2e='safe')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("terraform-wrapper: 'false'", result.stderr)
+        self.assertEqual(calls, [])
 
     def test_production_does_not_run_the_dev_e2e_guard(self):
         result, calls = self.run_deploy(environment='prd', e2e='safe')
