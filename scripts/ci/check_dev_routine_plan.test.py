@@ -18,10 +18,14 @@ ROOT = Path(__file__).resolve().parents[2]
 ACCOUNT = "1" * 12
 CANARY = "PRIVATE-FIXTURE"
 ZIP = b"fixture archive bytes"
+EXPORT_ZIP = b"separate backup fixture"
 SHA = base64.b64encode(hashlib.sha256(ZIP).digest()).decode()
+EXPORT_SHA = base64.b64encode(hashlib.sha256(EXPORT_ZIP).digest()).decode()
 OLD = base64.b64encode(hashlib.sha256(b"old").digest()).decode()
 RULES = runpy.run_path(str(ROOT / "scripts/ci/check_dev_routine_plan.py"))
 FUNCTIONS = RULES["FUNCTIONS"]
+EXPORT_PATH = "modules/content-backup/.terraform/tmp/posts-export_backup.zip"
+EXPORT_ADDRESS = "module.content_backup.aws_lambda_function.export"
 
 
 def resource(address, value, actions=None):
@@ -38,20 +42,40 @@ def resource(address, value, actions=None):
 
 
 def function(key="create_post"):
-    name, binary = FUNCTIONS[key]
-    item = resource("module.lambda.aws_lambda_function." + key, {
+    if key == "export":
+        address = EXPORT_ADDRESS
+        name = "serverless-blog-content-backup-dev"
+        role = name + "-role"
+        archive = EXPORT_PATH
+    else:
+        address = "module.lambda.aws_lambda_function." + key
+        name, binary, suffix = FUNCTIONS[key]
+        role = f"blog-lambda-{suffix}-role"
+        archive = f"modules/lambda/.terraform/tmp/{binary}.zip"
+    value = {
         "function_name": name, "id": name,
         "arn": f"arn:aws:lambda:ap-northeast-1:{ACCOUNT}:function:{name}",
         "region": "ap-northeast-1", "handler": "bootstrap", "package_type": "Zip",
         "architectures": ["arm64"], "runtime": "provided.al2023", "publish": False,
-        "filename": f"../../modules/lambda/.terraform/tmp/{binary}.zip",
+        "filename": f"../../{archive}",
         "source_code_hash": OLD, "code_sha256": OLD, "last_modified": "previous",
         "environment": [{"variables": {"TEST": CANARY}}], "tags": {"Environment": "dev"},
-        "timeout": 30, "role": "fixture", "version": "$LATEST",
-    }, ["update"])
+        "timeout": 30, "role": f"arn:aws:iam::{ACCOUNT}:role/{role}", "version": "$LATEST",
+    }
+    if key == "export":
+        value.update({
+            "timeout": 120, "memory_size": 128, "tracing_config": [{"mode": "PassThrough"}],
+            "tags": {"Environment": "dev", "Module": "content-backup"},
+            "environment": [{"variables": {
+                "TABLE_NAME": "serverless-blog-posts", "CATEGORIES_TABLE_NAME": "serverless-blog-categories",
+                "BACKUP_BUCKET_NAME": f"{name}-{ACCOUNT}", "BACKUP_BUCKET_REGION": "ap-northeast-3",
+            }}],
+        })
+    item = resource(address, value, ["update"])
     change = item["change"]
-    change["after"]["source_code_hash"] = SHA
-    change["after_unknown"] = {"environment": [{"variables": {}}], "tags": {}}
+    change["after"]["source_code_hash"] = EXPORT_SHA if key == "export" else SHA
+    change["after"].pop("last_modified")
+    change["after_unknown"] = {"last_modified": True, "environment": [{"variables": {}}], "tags": {}}
     return item
 
 
@@ -74,8 +98,11 @@ def plan():
 def workspace(root):
     for folder in ("bin", "scripts/ci", "terraform/environments/dev", "terraform/modules/lambda/.terraform/tmp"):
         (root / folder).mkdir(parents=True)
-    for _, binary in FUNCTIONS.values():
+    for _, binary, _ in FUNCTIONS.values():
         (root / f"terraform/modules/lambda/.terraform/tmp/{binary}.zip").write_bytes(ZIP)
+    archive = root / "terraform" / EXPORT_PATH
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(EXPORT_ZIP)
     for script in ("deploy_passkey_infrastructure.sh", "ci/check_backup_plan.py",
                    "ci/summarize_plan.py", "ci/check_dev_routine_plan.py"):
         shutil.copyfile(ROOT / "scripts" / script, root / "scripts" / script)
@@ -149,7 +176,37 @@ def run_shell(root, workflow, fixture, scenario="normal"):
 
 
 def examples():
-    export = resource("module.content_backup.aws_lambda_function.export", {"id": "export"}, ["update"])
+    # An address alone must still fail, with or without a valid app update.
+    export = resource(EXPORT_ADDRESS, {"id": "export"}, ["update"])
+    for case in ("backup-code", "all-code", "backup-role", "backup-config", "backup-unknown",
+                 "backup-zip", "backup-replace", "backup-policy", "backup-other", "backup-swap"):
+        doc = plan()
+        changes = doc["resource_changes"]
+        if case == "all-code":
+            changes.extend(function(key) for key in FUNCTIONS)
+        elif case != "backup-code":
+            changes.append(function())
+        item = function("export")
+        changes.append(item)
+        change = item["change"]
+        if case == "backup-role":
+            change["after"]["role"] = "other"
+        elif case == "backup-config":
+            change["after"]["environment"][0]["variables"]["BACKUP_BUCKET_NAME"] = CANARY
+        elif case == "backup-unknown":
+            change["after_unknown"]["role"] = True
+        elif case == "backup-zip":
+            change["after"]["source_code_hash"] = SHA
+        elif case == "backup-replace":
+            change["actions"] = ["delete", "create"]
+        elif case == "backup-policy":
+            changes.append(resource("module.content_backup.aws_iam_role_policy.export", {}, ["update"]))
+        elif case == "backup-other":
+            changes.append(resource("module.content_backup.aws_scheduler_schedule.export", {}, ["update"]))
+        elif case == "backup-swap":
+            for side in ("before", "after"):
+                change[side]["role"] = changes[-2]["change"][side]["role"]
+        yield case, doc
     for scenario in ("client", "sign-in", "tier", "mfa", "race", "show-error"):
         yield scenario, plan()
     yield "missing-plan-fields", {}
@@ -203,7 +260,7 @@ class Routine(unittest.TestCase):
                 self.assertNotIn(CANARY, result.stdout + result.stderr)
                 self.assertNotIn("routes", calls)
                 self.assertNotIn("unexpected-write", calls)
-                if case in ("normal", "unchanged"):
+                if case in ("normal", "unchanged", "backup-code", "all-code"):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual([x for x in calls if x != "getmfa"],
                                      ["client", "plan", "show", "show", "apply", "client"])
@@ -222,7 +279,7 @@ class Routine(unittest.TestCase):
                "GITHUB_OUTPUT": str(self.root / "outputs"), "SCENARIO": "ci",
                "FIXTURE": str(self.root / "fixture"), "LOG": str(self.root / "calls")}
         for case, doc in examples():
-            if case not in ("normal", "mixed", "backup"):
+            if case not in ("normal", "mixed", "backup", "backup-code", "all-code", "backup-role"):
                 continue
             (self.root / "fixture").write_text(json.dumps(doc))
             summary = cwd / "tfplan-summary.md"
@@ -232,14 +289,19 @@ class Routine(unittest.TestCase):
             self.assertNotIn(CANARY, result.stdout + result.stderr)
             self.assertEqual(result.returncode == 0, case != "backup")
             self.assertEqual(summary.exists(), case != "backup")
-            self.assertEqual("::warning::" in result.stdout, case == "mixed")
+            self.assertEqual("::warning::" in result.stdout, case in ("mixed", "backup-role"))
 
     def test_all_function_names_and_hashes(self):
         doc = plan()
         self.assertEqual(len(FUNCTIONS), 16)
         source = (ROOT / "terraform/modules/lambda/main.tf").read_text()
-        for key, (name, binary) in FUNCTIONS.items():
+        roles = (ROOT / "terraform/modules/lambda/iam.tf").read_text()
+        for key, (name, binary, suffix) in FUNCTIONS.items():
             self.assertRegex(source, rf'{key} = \{{\s+name\s+= "{name}"\s+description = .*\s+binary_name = "{binary}"')
+            role = "lambda_" + suffix.replace("-", "_")
+            block = source.split(f'resource "aws_lambda_function" "{key}" {{')[1].split("\n}")[0]
+            self.assertRegex(block, rf'role\s+= aws_iam_role\.{role}\.arn')
+            self.assertRegex(roles, rf'resource "aws_iam_role" "{role}" \{{\s+name\s+= "blog-lambda-{suffix}-role"')
             item = function(key)
             change = item["change"]
             change["after_unknown"].update({k: True for k in RULES["COMPUTED"]})
@@ -251,6 +313,80 @@ class Routine(unittest.TestCase):
         doc["applyable"] = False
         with self.assertRaises(ValueError):
             self.checker["check"](doc)
+
+    def test_backup_contract_and_mixed_updates(self):
+        dev = (ROOT / "terraform/environments/dev/main.tf").read_text()
+        self.assertRegex(dev, r'module "content_backup" \{\s+source = "../../modules/content-backup"')
+        source = (ROOT / "terraform/modules/content-backup/main.tf").read_text()
+        for line in (
+            'function_name = "${var.project_name}-content-backup-${var.environment}"',
+            'binary_name = "posts-export_backup"',
+            'name = "${local.function_name}-role"',
+            'output_path = "${path.module}/.terraform/tmp/${local.binary_name}.zip"',
+            'resource "aws_lambda_function" "export" {',
+            'role = aws_iam_role.export.arn',
+            'filename = data.archive_file.export.output_path',
+            'source_code_hash = data.archive_file.export.output_base64sha256',
+        ):
+            self.assertIn(line, " ".join(source.split()))
+        functions = [function(key) for key in FUNCTIONS] + [function("export")]
+        self.assertEqual(len({item["address"] for item in functions}), 17)
+        for order in (functions, functions[::-1]):
+            self.checker["check"]({**plan(), "resource_changes": order})
+            for extra in (resource("module.content_backup.aws_iam_role.export", {}, ["update"]),
+                          resource("module.content_backup.aws_s3_bucket.backup", {}, ["update"]),
+                          resource("module.cdn.aws_lambda_function.edge", {}, ["update"])):
+                for mixed in (order + [extra], [extra] + order):
+                    with self.assertRaises((ValueError, KeyError)):
+                        self.checker["check"]({**plan(), "resource_changes": mixed})
+
+    def test_backup_substitution_and_unknowns(self):
+        export = function("export")
+        for patch in (
+            {"name": "create_post"}, {"module_address": "module.lambda"},
+            {"address": "module.lambda.aws_lambda_function.export"},
+            {"provider_name": "other/aws"}, {"index": 0}, {"previous_address": "old"},
+        ):
+            self.reject({**export, **patch})
+        for key in (*FUNCTIONS, "export"):
+            item = function(key)
+            for side in ("before", "after"):
+                item["change"][side]["role"] += "-other"
+            self.reject(item)
+        for field, value in (
+            ("function_name", "other"), ("id", "other"), ("arn", "other"),
+            ("region", "ap-northeast-3"), ("timeout", 30), ("memory_size", 512),
+            ("tags", {"Environment": "dev", "Module": "lambda"}),
+            ("filename", function()["change"]["before"]["filename"]),
+            ("environment", []), ("s3_bucket", "other"), ("publish", True),
+        ):
+            item = function("export")
+            for side in ("before", "after"):
+                item["change"][side][field] = value
+            self.reject(item)
+        for key in export["change"]["before"]["environment"][0]["variables"]:
+            item = function("export")
+            for side in ("before", "after"):
+                item["change"][side]["environment"][0]["variables"][key] = CANARY
+            self.reject(item)
+        for field in ("role", "filename", "source_code_hash", "environment", "tracing_config", "tags"):
+            item = function("export")
+            item["change"]["after_unknown"][field] = True
+            item["change"]["after"].pop(field)
+            self.reject(item)
+        archive = self.root / "terraform" / EXPORT_PATH
+        try:
+            archive.write_bytes(ZIP)
+            self.reject(export)
+            archive.unlink()
+            self.reject(export)
+            target = self.root / "other.zip"
+            target.write_bytes(EXPORT_ZIP)
+            archive.symlink_to(target)
+            self.reject(export)
+        finally:
+            archive.unlink(missing_ok=True)
+            archive.write_bytes(EXPORT_ZIP)
 
     def test_non_routine(self):
         for change in [

@@ -20,26 +20,25 @@ PROVIDERS = {
     "terraform": "terraform.io/builtin/terraform",
 }
 
-# Deliberately independent of dynamically discovered functions. In particular
-# the content backup exporter and edge function must never enter this set.
-# terraform/modules/lambda/main.tf:38-120 (resource name, deployed name, binary)
+# Do not discover additional functions dynamically. The edge function stays out.
+# terraform/modules/lambda/{main,iam}.tf: deployed name, binary, execution role suffix.
 FUNCTIONS = {
-    "create_post": ("blog-create-post-go", "posts-create"),
-    "get_post": ("blog-get-post-go", "posts-get"),
-    "get_public_post": ("blog-get-public-post-go", "posts-get_public"),
-    "list_posts": ("blog-list-posts-go", "posts-list"),
-    "update_post": ("blog-update-post-go", "posts-update"),
-    "delete_post": ("blog-delete-post-go", "posts-delete"),
-    "build_status_post": ("blog-build-status-post-go", "posts-build_status"),
-    "reconcile_build_post": ("blog-reconcile-build-post-go", "posts-reconcile_build"),
-    "get_post_by_slug": ("blog-get-post-by-slug-go", "posts-get_by_slug"),
-    "get_upload_url": ("blog-upload-url-go", "images-get_upload_url"),
-    "delete_image": ("blog-delete-image-go", "images-delete"),
-    "list_categories": ("blog-list-categories-go", "categories-list"),
-    "create_category": ("blog-create-category-go", "categories-create"),
-    "update_category": ("blog-update-category-go", "categories-update"),
-    "update_categories_sort_order": ("blog-update-categories-sort-order-go", "categories-bulk_sort"),
-    "delete_category": ("blog-delete-category-go", "categories-delete"),
+    "create_post": ("blog-create-post-go", "posts-create", "posts-write"),
+    "get_post": ("blog-get-post-go", "posts-get", "posts-read"),
+    "get_public_post": ("blog-get-public-post-go", "posts-get_public", "posts-read"),
+    "list_posts": ("blog-list-posts-go", "posts-list", "posts-read"),
+    "update_post": ("blog-update-post-go", "posts-update", "posts-write"),
+    "delete_post": ("blog-delete-post-go", "posts-delete", "posts-write"),
+    "build_status_post": ("blog-build-status-post-go", "posts-build_status", "posts-build-status"),
+    "reconcile_build_post": ("blog-reconcile-build-post-go", "posts-reconcile_build", "posts-build-reconciler"),
+    "get_post_by_slug": ("blog-get-post-by-slug-go", "posts-get_by_slug", "posts-read"),
+    "get_upload_url": ("blog-upload-url-go", "images-get_upload_url", "images"),
+    "delete_image": ("blog-delete-image-go", "images-delete", "images"),
+    "list_categories": ("blog-list-categories-go", "categories-list", "categories-read"),
+    "create_category": ("blog-create-category-go", "categories-create", "categories-write"),
+    "update_category": ("blog-update-category-go", "categories-update", "categories-write"),
+    "update_categories_sort_order": ("blog-update-categories-sort-order-go", "categories-bulk_sort", "categories-write"),
+    "delete_category": ("blog-delete-category-go", "categories-delete", "categories-write"),
 }
 # These may become unknown after code changes. They cannot justify an update
 # by themselves. A null placeholder for an unknown value is not a new input.
@@ -95,19 +94,41 @@ def unchanged(change):
 
 def check_code(resource, account):
     key = resource["name"]
-    name, binary = FUNCTIONS[key]
-    require(resource["module_address"] == "module.lambda" and "index" not in resource)
-    require(resource["address"] == f"module.lambda.aws_lambda_function.{key}")
+    if key == "export":
+        # The backup function runs in Tokyo. Only its destination is in Osaka.
+        # terraform/modules/content-backup/main.tf:14-23,171-175,218-254
+        module, folder = "module.content_backup", "content-backup"
+        name, binary = "serverless-blog-content-backup-dev", "posts-export_backup"
+        role = f"{name}-role"
+    else:
+        module, folder = "module.lambda", "lambda"
+        name, binary, suffix = FUNCTIONS[key]
+        role = f"blog-lambda-{suffix}-role"
+    require(resource["module_address"] == module and "index" not in resource)
+    require(resource["address"] == f"{module}.aws_lambda_function.{key}")
     require(resource["type"] == "aws_lambda_function" and resource["provider_name"] == PROVIDERS["aws"])
     change = resource["change"]
     before, after = change["before"], change["after"]
+    archive = f"modules/{folder}/.terraform/tmp/{binary}.zip"
     expected = {
         "function_name": name, "id": name,
         "arn": f"arn:aws:lambda:ap-northeast-1:{account}:function:{name}",
-        "filename": f"../../modules/lambda/.terraform/tmp/{binary}.zip",
+        "role": f"arn:aws:iam::{account}:role/{role}",
+        "filename": f"../../{archive}",
         "runtime": "provided.al2023", "handler": "bootstrap", "architectures": ["arm64"],
         "package_type": "Zip", "publish": False,
     }
+    if key == "export":
+        expected.update({
+            "memory_size": 128, "timeout": 120,
+            "environment": [{"variables": {
+                "TABLE_NAME": "serverless-blog-posts",
+                "CATEGORIES_TABLE_NAME": "serverless-blog-categories",
+                "BACKUP_BUCKET_NAME": f"{name}-{account}",
+                "BACKUP_BUCKET_REGION": "ap-northeast-3",
+            }}],
+        })
+        require(before["tags"]["Module"] == "content-backup")
     require(all(same(before[field], value) for field, value in expected.items()))
     require(before.get("region", "ap-northeast-1") == "ap-northeast-1")
     require(before["tags"]["Environment"] == "dev")
@@ -124,7 +145,7 @@ def check_code(resource, account):
 
     # source_code_hash is the archive_file output, not the provider's
     # code_sha256 readback. Check the actual ZIP referenced by the saved plan.
-    path = ROOT / "terraform/modules/lambda/.terraform/tmp" / f"{binary}.zip"
+    path = ROOT / "terraform" / archive
     require(path.resolve() == path and path.is_file())
     with path.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").digest()
