@@ -630,3 +630,243 @@ run "prevent_user_existence_errors_enabled" {
     error_message = "App Client must explicitly set prevent_user_existence_errors = ENABLED to avoid user enumeration"
   }
 }
+
+# =============================================================================
+# E2E Test User sign-in state
+# =============================================================================
+# aws_cognito_user.enabled defaults to true in the provider and is refreshed
+# from the live user, so leaving it unset lets a normal apply re-enable a user
+# that was disabled outside Terraform.
+
+# Test 33: 作成しても既定ではサインイン不可
+run "e2e_user_sign_in_disabled_by_default" {
+  command = plan
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "E2E test user must stay disabled unless e2e_test_user_enabled is set explicitly"
+  }
+}
+
+# Test 34: サインイン可否は変数で明示的にのみ切り替わる
+run "e2e_user_sign_in_follows_variable" {
+  command = plan
+
+  variables {
+    user_pool_name        = "test-blog-user-pool"
+    environment           = "dev"
+    create_e2e_test_user  = true
+    e2e_test_user_enabled = true
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == true
+    error_message = "e2e_test_user_enabled must control aws_cognito_user.enabled"
+  }
+}
+
+# Test 35-36: state 上は有効な既存ユーザーを、置換せず in-place で無効化する。
+# 置換・再生成が計画されると id / result が unknown になり assert が失敗する。
+run "e2e_user_existing_enabled_state" {
+  command = apply
+
+  variables {
+    user_pool_name        = "test-blog-user-pool"
+    environment           = "dev"
+    create_e2e_test_user  = true
+    e2e_test_user_enabled = true
+  }
+
+  # 架空値。mock provider の乱数 id は user pool id の形式検証を通らない。
+  override_resource {
+    target = aws_cognito_user_pool.main
+    values = { id = "ap-northeast-1_Fixture00" }
+  }
+
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_password
+    values = { version = 1 }
+  }
+
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_email
+    values = { version = 1 }
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == true
+    error_message = "Fixture must start from an enabled user in state"
+  }
+}
+
+run "e2e_user_disabled_in_place_without_touching_credentials" {
+  command = plan
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "A normal apply must keep the E2E test user disabled"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].id != "" && aws_cognito_user.e2e_admin[0].sub != ""
+    error_message = "Disabling must update the existing user in place, never replace it"
+  }
+
+  assert {
+    condition     = aws_cognito_user_in_group.e2e_admin[0].id != "" && aws_cognito_user_in_group.e2e_admin[0].group_name == aws_cognito_user_group.admin.name
+    error_message = "Disabling must keep the existing admin group membership"
+  }
+
+  assert {
+    condition     = aws_ssm_parameter.e2e_admin_password[0].version > 0 && aws_ssm_parameter.e2e_admin_email[0].version > 0
+    error_message = "Disabling must keep the existing SSM parameters"
+  }
+
+  assert {
+    condition     = nonsensitive(length(random_password.e2e_admin[0].result) > 0 && aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "Disabling must not regenerate or change the password"
+  }
+}
+
+# =============================================================================
+# E2E credential generations (fictitious local values only)
+# =============================================================================
+# Generation B stands for a password written outside the generator's current
+# value. Each step shares one state (state_key) and checks behaviour, not just
+# configuration, so a fixed SSM value or a missing ignore/trigger fails here.
+
+# Test 37: 作成時は SSM と Cognito が生成器と同じ世代になる (generation B)
+run "e2e_generation_created" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  override_resource {
+    target = aws_cognito_user_pool.main
+    values = { id = "ap-northeast-1_Fixture00" }
+  }
+
+  override_resource {
+    target = random_password.e2e_admin
+    values = { result = "fixture-generation-b" }
+  }
+
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_password
+    values = { version = 7 }
+  }
+
+  assert {
+    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value == random_password.e2e_admin[0].result)
+    error_message = "The SSM parameter must be created from the generator, not a fixed value"
+  }
+
+  assert {
+    condition     = nonsensitive(aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "The Cognito user must be created with the generator's value"
+  }
+}
+
+# Test 38: 生成器だけが別の世代 (A) になり、SSM は B のまま残った状態を作る。
+# 外部で SSM を B に更新した後に生成器へ旧世代が残る状況と同じ形になる。
+run "e2e_generation_diverged" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  plan_options {
+    replace = [random_password.e2e_admin[0]]
+    target  = [random_password.e2e_admin[0], aws_cognito_user.e2e_admin[0]]
+  }
+
+  assert {
+    condition     = nonsensitive(random_password.e2e_admin[0].result != "fixture-generation-b" && aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "Fixture must move only the generator and Cognito to a different generation"
+  }
+}
+
+# Test 39: 通常の apply は SSM を生成器の世代へ書き戻さず、ユーザーは無効のまま
+run "e2e_normal_apply_keeps_external_generation" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  assert {
+    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value) == "fixture-generation-b"
+    error_message = "A normal apply must never write the generator's older value back to SSM"
+  }
+
+  assert {
+    condition     = nonsensitive(random_password.e2e_admin[0].result != aws_ssm_parameter.e2e_admin_password[0].value)
+    error_message = "The generator must still hold a different generation (fixture sanity)"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "A normal apply must keep the E2E user disabled"
+  }
+}
+
+# Test 40: 明示回転 (生成器の -replace) は既存ユーザーのパスワードだけを新しい世代に
+# 更新し、SSM パラメータは削除・再作成も上書きもしない (version が変わらない)。
+# SSM への書込みは apply 後に scripts/rotate_dev_access.py sync-e2e が同じ
+# パラメータを上書きして行う。
+run "e2e_explicit_rotation_keeps_ssm_for_sync" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  plan_options {
+    replace = [random_password.e2e_admin[0]]
+  }
+
+  assert {
+    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value) == "fixture-generation-b" && aws_ssm_parameter.e2e_admin_password[0].version == 7
+    error_message = "Rotation must neither recreate nor rewrite the existing SSM parameter in Terraform"
+  }
+
+  assert {
+    condition = nonsensitive(
+      aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result &&
+      random_password.e2e_admin[0].result != "fixture-generation-b"
+    )
+    error_message = "Rotation must update the existing user's password to the new generation"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "Explicit rotation must not re-enable the E2E user"
+  }
+}

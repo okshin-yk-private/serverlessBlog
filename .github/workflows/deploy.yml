@@ -82,6 +82,11 @@ env:
   # BUN_VERSION は削除済み: どのジョブからも参照されておらず、
   # ./.github/actions/setup-bun-deps 側のデフォルト値 (1.4.4) がそのまま使われる。
   AWS_REGION: 'ap-northeast-1'
+  # DEV の E2E 管理者 (terraform/environments/dev/main.tf の e2e_test_user_enabled と一致させる)。
+  # disabled の間は管理者の資格情報を取得・送信せず、Enabled=false だけを検証する。
+  DEV_E2E_ADMIN_SIGN_IN: 'disabled'
+  # terraform/modules/auth/variables.tf の e2e_test_user_email の既定値 (ユーザー名)
+  DEV_E2E_ADMIN_USERNAME: 'e2e-admin@example.com'
 
 jobs:
   # =======================================
@@ -333,6 +338,10 @@ jobs:
         uses: $/.github/actions/setup-terraform-cached
         with:
           terraform-version: ${{ env.TERRAFORM_VERSION }}
+          # The wrapper copies Terraform stdout/stderr into step outputs. DEV plan,
+          # show and state reads hold credentials, so it must stay disabled
+          # (deploy_passkey_infrastructure.sh and rotate_dev_access.py refuse it).
+          terraform-wrapper: 'false'
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
@@ -1278,8 +1287,21 @@ jobs:
           # admin E2E がログインに使う Cognito テストユーザー (Issue #520)。
           # auth モジュールが create_e2e_test_user = true のときだけ作成するため、
           # 未整備の環境では空になり、該当テストは spec 側で skip される。
-          E2E_ADMIN_EMAIL=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-email" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
-          E2E_ADMIN_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+          # サインインを無効に保っている間は資格情報を取得しない (次のステップで
+          # Enabled=false を検証し、ログイン検査が未実施であることを明示する)。
+          E2E_ADMIN_EMAIL=""
+          E2E_ADMIN_PASSWORD=""
+          case "$DEV_E2E_ADMIN_SIGN_IN" in
+            enabled)
+              E2E_ADMIN_EMAIL=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-email" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+              E2E_ADMIN_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+              ;;
+            disabled) ;;
+            *)
+              echo "❌ DEV_E2E_ADMIN_SIGN_IN must be enabled or disabled"
+              exit 1
+              ;;
+          esac
 
           echo "::add-mask::$E2E_ADMIN_EMAIL"
           echo "::add-mask::$E2E_ADMIN_PASSWORD"
@@ -1326,6 +1348,29 @@ jobs:
           path: playwright-report-aws/
           retention-days: 3
 
+      # Public の後、サインインを無効に保っている間は意図した無効状態そのものを
+      # 検証する。Public が失敗しても実行し (always)、確認できない (API 失敗・
+      # ユーザー不在・true・想定外の値) 場合は失敗させる。Enabled=false が明確な
+      # ときだけ、管理ログイン・認証済み管理 API・Admin 成果物が未実施であることを
+      # サマリーに明示する。資格情報は使わず、Enabled 以外の属性も出力しない。
+      - name: Verify DEV E2E admin stays disabled
+        if: always() && !cancelled() && steps.config.outcome == 'success' && env.DEV_E2E_ADMIN_SIGN_IN == 'disabled'
+        run: |
+          POOL_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text)
+          ENABLED=$(aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text)
+          if [ "$ENABLED" != "False" ]; then
+            echo "❌ DEV E2E admin is not confirmed disabled"
+            exit 1
+          fi
+          echo "✓ DEV E2E admin Enabled=false confirmed"
+          {
+            echo "### DEV E2E admin"
+            echo "- Enabled=false confirmed (sign-in intentionally disabled)"
+            echo "- Admin login check: **NOT PERFORMED** (credentials were not read or sent)"
+            echo "- Authenticated admin API check: **NOT PERFORMED**"
+            echo "- Admin E2E suite and its report artifact: **NOT PERFORMED**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # デプロイされた admin が実際に動くかの smoke (admin-auth のみ)。
       # /admin 配下での配信・実 Cognito 認証・API 到達をここで確かめる。
       # エディタや画像アップロードなど UI の振る舞いは ci-secure.yml が MSW 環境で
@@ -1334,6 +1379,8 @@ jobs:
       # public 側と同じく continue-on-error は付けない。post-deploy 検証が
       # 落ちたなら、そのデプロイは検証できていないという意味なのでジョブを落とす。
       - name: Run Post-Deploy E2E Tests (Admin)
+        # サインインが有効なときだけ実行する (無効時は上の Verify が未実施を明示)
+        if: env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
         run: bun run test:e2e:aws:admin -- --workers=1
         env:
           CI: true
@@ -1347,7 +1394,7 @@ jobs:
 
       - name: Upload Admin E2E Test Report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
         with:
           name: playwright-report-aws-admin
           path: playwright-report-aws/

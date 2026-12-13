@@ -3,6 +3,9 @@
 
 The receipt stays on the runner until the always-run cleanup step. A failed apply
 must be recovered by deploying the NEW SSM value, never restoring an exposed one.
+An interrupted E2E rotation is recovered by another explicit rotation only in the
+cases e2e_preflight accepts; other cases stop before any write and need a
+separate, explicitly approved recovery. The E2E user is never re-enabled.
 """
 
 import argparse
@@ -13,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +33,20 @@ E2E_USER = "module.auth.aws_cognito_user.e2e_admin[0]"
 ORIGIN_KEY = "module.api.aws_api_gateway_api_key.cloudfront[0]"
 DEV_SESSION = "random_password.dev_access_session[0]"
 ORIGIN_BINDING = "module.api.aws_api_gateway_usage_plan_key.cloudfront[0]"
+E2E_MEMBERSHIP = "module.auth.aws_cognito_user_in_group.e2e_admin[0]"
+E2E_SSM_PASSWORD = "module.auth.aws_ssm_parameter.e2e_admin_password[0]"
+E2E_SSM_EMAIL = "module.auth.aws_ssm_parameter.e2e_admin_email[0]"
+E2E_ADDRESSES = (E2E_PASSWORD, E2E_USER, E2E_MEMBERSHIP, E2E_SSM_PASSWORD, E2E_SSM_EMAIL)
+USER_POOL = "module.auth.aws_cognito_user_pool.main"
+# Anchored on this file: the Deploy workflow runs the deploy script (and so this
+# helper) from terraform/environments/dev, prepare/verify run from the repo root.
+TF_DIR = str(Path(__file__).resolve().parents[1] / "terraform" / "environments" / "dev")
+# Provider-computed Cognito user attributes that may be refreshed without a write.
+USER_COMPUTED = {"id", "creation_date", "last_modified_date", "mfa_setting_list",
+                 "preferred_mfa_setting", "status", "sub"}
+# Only tag changes skip PutParameter in the provider; any other SSM update resends the value.
+SSM_METADATA = {"tags", "tags_all"}
+E2E_SSM_NAME = PREFIX + "/e2e/admin-password"
 
 
 class RotationError(Exception):
@@ -67,6 +85,117 @@ def aws(*args, payload=None, timeout=60):
 
 def parameter(suffix):
     return aws("ssm", "get-parameter", "--name", PREFIX + suffix, "--with-decryption")["Parameter"]["Value"]
+
+
+def terraform_state():
+    """Read the current DEV state in memory. It holds credentials: never print it."""
+    # hashicorp/setup-terraform's wrapper copies stdout/stderr into step outputs,
+    # which would put the state JSON into GITHUB_OUTPUT. Refuse to run under it.
+    require(shutil.which("terraform-bin") is None,
+            "Terraform wrapper detected; set terraform-wrapper: 'false' before reading state")
+    try:
+        result = subprocess.run(["terraform", "-chdir=" + TF_DIR, "show", "-json"],
+                                text=True, capture_output=True, timeout=300, check=False)
+        require(result.returncode == 0, "Terraform state read failed; details suppressed")
+        state = json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise RotationError("Terraform state read failed; details suppressed") from error
+    resources = {}
+    def walk(module):
+        for resource in module.get("resources", []):
+            resources[resource.get("address")] = resource.get("values") or {}
+        for child in module.get("child_modules", []):
+            walk(child)
+    walk((state.get("values") or {}).get("root_module") or {})
+    return resources
+
+
+def cognito_enabled(pool, username):
+    enabled = aws("cognito-idp", "admin-get-user", "--user-pool-id", pool, "--username", username).get("Enabled")
+    require(isinstance(enabled, bool), "E2E user sign-in state could not be confirmed")
+    return enabled
+
+
+def e2e_parameter():
+    """Current value, version and encryption settings of the existing E2E password parameter."""
+    metadata = aws("ssm", "describe-parameters", "--parameter-filters",
+                   "Key=Name,Option=Equals,Values=" + E2E_SSM_NAME)["Parameters"]
+    require(len(metadata) == 1, "E2E password parameter is missing; Terraform would recreate it from "
+            "the generator. Needs a separate, explicitly approved recovery")
+    meta = metadata[0]
+    require(meta.get("Type") == "SecureString" and meta.get("KeyId") and meta.get("Tier") in ("Standard", "Advanced"),
+            "E2E password parameter is not a SecureString with a known key and tier")
+    current = aws("ssm", "get-parameter", "--name", E2E_SSM_NAME, "--with-decryption")["Parameter"]
+    require(current.get("Value") and isinstance(current.get("Version"), int),
+            "E2E password parameter value or version is unavailable")
+    return {"value": current["Value"], "version": current["Version"],
+            "key_id": meta["KeyId"], "tier": meta["Tier"]}
+
+
+def e2e_preflight():
+    """Identify the E2E user and classify its credential state before any credential is written.
+
+    Forward recovery from an interrupted rotation is allowed only when the
+    generator holds a value that was never published (it differs from both the
+    Terraform-recorded Cognito password and the live SSM value); the next
+    rotation then replaces it again. Anything else stops here, before the Basic
+    password changes.
+    """
+    state = terraform_state()
+    require(all(address in state for address in (*E2E_ADDRESSES, USER_POOL)),
+            "E2E resources missing from state; target is unknown")
+    user = state[E2E_USER]
+    username, pool = user.get("username"), user.get("user_pool_id")
+    require(username and username == state[E2E_SSM_EMAIL].get("value") == parameter("/e2e/admin-email"),
+            "E2E username does not match its parameter; target is unknown")
+    require(pool and pool == state[USER_POOL].get("id") == parameter("/cognito/user-pool-id"),
+            "E2E user pool does not match; target is unknown")
+    require(cognito_enabled(pool, username) is expected_sign_in(),
+            "E2E user sign-in state differs from the intended state; stop before rotating")
+    ssm = e2e_parameter()
+    generator, recorded = state[E2E_PASSWORD].get("result"), user.get("password")
+    require(generator and recorded,
+            "Terraform has no recorded E2E password; needs a separate, explicitly approved recovery")
+    resume = generator != recorded
+    require(not resume or generator != ssm["value"],
+            "E2E generator was published without the matching Cognito record; needs a separate recovery")
+    if resume:
+        print("Previous E2E rotation stopped before Cognito was updated; rotating forward to a new generation")
+    return {"e2e_username": username, "user_pool_id": pool, "e2e_ssm_before": ssm["value"],
+            "e2e_ssm_version": ssm["version"], "e2e_ssm_key_id": ssm["key_id"], "e2e_ssm_tier": ssm["tier"],
+            "e2e_resume": resume}
+
+
+def sync_e2e(receipt):
+    """Write the new generation to the same SSM parameter after the Cognito update applied.
+
+    Overwrites the existing SecureString in place with its recorded key and tier,
+    so tags and version history are kept. Stops without writing when Terraform's
+    record, the parameter's settings or its version differ from what was checked.
+    """
+    data = json.loads(receipt.read_text())
+    require(all(data.get(key) for key in ("old_e2e_password", "e2e_ssm_before", "e2e_ssm_version",
+                                          "e2e_ssm_key_id", "e2e_ssm_tier")),
+            "Rotation receipt lacks the E2E preflight; nothing written")
+    state = terraform_state()
+    generator = state.get(E2E_PASSWORD, {}).get("result")
+    require(generator and state.get(E2E_USER, {}).get("password") == generator,
+            "Terraform did not record the new password on the E2E user; SSM left unchanged. "
+            "Recover with another explicit rotation")
+    require(generator not in (data["old_e2e_password"], data["e2e_ssm_before"]),
+            "E2E generator was not replaced; SSM left unchanged")
+    current = e2e_parameter()
+    require(current["key_id"] == data["e2e_ssm_key_id"] and current["tier"] == data["e2e_ssm_tier"],
+            "E2E password parameter encryption settings changed; SSM left unchanged")
+    require(current["value"] == data["e2e_ssm_before"] and current["version"] == data["e2e_ssm_version"],
+            "E2E password parameter changed during rotation; SSM left unchanged")
+    aws("ssm", "put-parameter", payload={"Name": E2E_SSM_NAME, "Value": generator, "Type": "SecureString",
+        "Overwrite": True, "KeyId": data["e2e_ssm_key_id"], "Tier": data["e2e_ssm_tier"]})
+    written = e2e_parameter()
+    require(written["value"] == generator and written["version"] == data["e2e_ssm_version"] + 1 and
+            written["key_id"] == data["e2e_ssm_key_id"] and written["tier"] == data["e2e_ssm_tier"],
+            "E2E password parameter readback mismatch after overwrite")
+    print("E2E password parameter overwritten in place with the new generation (key, tier and history kept)")
 
 
 def authorization(username, password):
@@ -126,9 +255,11 @@ def prepare(receipt):
     require(status == 200 and old_cookie, "Current SSM credentials did not issue a DEV session; resolve drift before rotating")
     require(probe(url + "/admin/", {"Cookie": old_cookie})[0] == 200,
             "Current DEV session does not authenticate; resolve drift before rotating")
+    # E2E target and generation checks run before the Basic password is written.
+    e2e = e2e_preflight()
     new_password = secrets.token_urlsafe(48)
     data = {"username": username, "old_password": password, "new_password": new_password,
-            "url": url, "old_cookie": old_cookie, "distribution": parameter("/cdn/distribution-id")}
+            "url": url, "old_cookie": old_cookie, "distribution": parameter("/cdn/distribution-id"), **e2e}
     # Create before the mutation so failure handling can still verify/recover.
     fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
@@ -140,6 +271,81 @@ def prepare(receipt):
     print("DEV password updated in SSM; edge invalidation is NOT complete until verification passes")
 
 
+def expected_sign_in():
+    mode = os.environ.get("DEV_E2E_ADMIN_SIGN_IN")
+    require(mode in ("enabled", "disabled"), "DEV_E2E_ADMIN_SIGN_IN must be enabled or disabled")
+    return mode == "enabled"
+
+
+def changed_keys(change):
+    before, after = change.get("before") or {}, change.get("after") or {}
+    unknown = change.get("after_unknown") or {}
+    keys = set(before) | set(after) | set(unknown)
+    return {key for key in keys if before.get(key) != after.get(key) or unknown.get(key)}
+
+
+def guard_e2e_plan(plan, mode):
+    """Refuse any plan that could write an older E2E generation or touch the user's identity.
+
+    Terraform never writes the E2E password parameter after creation in any mode:
+    it must stay no-op (tag-only updates allowed), so it is neither rewritten nor
+    deleted/recreated. normal: the generator is kept and the user may only move
+    to the intended sign-in state. rotation: the generator is replaced and the
+    existing user's password is updated in place; sync-e2e later overwrites the
+    same SSM parameter. targeted: E2E resources may be absent, and must be no-op
+    when present. Values are compared in memory and never printed.
+    """
+    require(mode in ("normal", "rotation", "targeted"), "Unknown E2E plan guard mode")
+    families = {address.rsplit("[", 1)[0] for address in E2E_ADDRESSES}
+    changes = {}
+    for item in plan.get("resource_changes", []):
+        address = item.get("address", "")
+        if address.split("[", 1)[0] in families:
+            require(address in E2E_ADDRESSES and address not in changes,
+                    "Unexpected E2E resource instance in plan; target is ambiguous")
+            changes[address] = item.get("change") or {}
+    if mode == "targeted":
+        require(all(change.get("actions") == ["no-op"] for change in changes.values()),
+                "Targeted plan must not change E2E resources")
+        return
+    require(set(changes) == set(E2E_ADDRESSES), "E2E resources missing from plan; target is unknown")
+    actions = {address: change.get("actions") for address, change in changes.items()}
+    require(actions[E2E_MEMBERSHIP] == ["no-op"], "E2E admin group membership must not change")
+    for address, label in ((E2E_SSM_EMAIL, "username"), (E2E_SSM_PASSWORD, "password")):
+        change = changes[address]
+        before, after = change.get("before") or {}, change.get("after") or {}
+        require(actions[address] == ["no-op"] or
+                (actions[address] == ["update"] and changed_keys(change) <= SSM_METADATA),
+                f"Terraform must not write or recreate the E2E {label} parameter")
+        require(before.get("type") == after.get("type") == "SecureString" and before.get("name") and
+                before.get("name") == after.get("name"),
+                f"E2E {label} parameter must stay the same SecureString")
+    user = changes[E2E_USER]
+    before, after = user.get("before") or {}, user.get("after") or {}
+    require(before.get("username") and before.get("username") == after.get("username") and
+            before.get("user_pool_id") and before.get("user_pool_id") == after.get("user_pool_id") and
+            before.get("sub") and before.get("sub") == after.get("sub"),
+            "E2E user identity must not change")
+    require(after.get("enabled") is expected_sign_in(),
+            "Planned E2E sign-in state differs from the intended state")
+    require(before.get("enabled") is not False or after.get("enabled") is False,
+            "A deploy must never re-enable the E2E user")
+    require(not after.get("temporary_password") and "temporary_password" not in changed_keys(user),
+            "E2E user must not receive a temporary password")
+    user_changes = changed_keys(user) - USER_COMPUTED
+    if mode == "normal":
+        require(actions[E2E_PASSWORD] == ["no-op"], "Only an explicit rotation may regenerate the E2E password")
+        require(actions[E2E_USER] in (["no-op"], ["update"]) and user_changes <= {"enabled"},
+                "A normal deploy may only disable the E2E user, never write its password")
+        require(before.get("password") and before.get("password") == after.get("password"),
+                "E2E password is missing from or differs in state; run an explicit rotation instead")
+        return
+    require(set(actions[E2E_PASSWORD] or []) == {"create", "delete"}, "Rotation must replace the E2E generator")
+    require(actions[E2E_USER] == ["update"] and "password" in user_changes and user_changes <= {"password", "enabled"} and
+            (user.get("after_unknown") or {}).get("password") is True,
+            "Rotation must update the existing E2E user's password in place")
+
+
 def capture_plan(receipt, plan):
     changes = {item["address"]: item["change"] for item in plan["resource_changes"]}
     for address in (E2E_PASSWORD, ORIGIN_KEY, ORIGIN_BINDING):
@@ -149,16 +355,22 @@ def capture_plan(receipt, plan):
             "Rotation must update the existing E2E user, never replace the user/pool")
     require(set(changes.get(DEV_SESSION, {}).get("actions", [])) in ({"create"}, {"create", "delete"}),
             "Rotation plan must create or replace the DEV session token")
-    require(all("delete" not in change["actions"] or address in (E2E_PASSWORD, ORIGIN_KEY, ORIGIN_BINDING, DEV_SESSION)
+    require(all("delete" not in change["actions"] or
+                address in (E2E_PASSWORD, ORIGIN_KEY, ORIGIN_BINDING, DEV_SESSION)
                 for address, change in changes.items()), "Unexpected deletion in rotation plan")
+    guard_e2e_plan(plan, "rotation")
     old_password = changes[E2E_PASSWORD]["before"]["result"]
-    require(old_password and parameter("/e2e/admin-password") == old_password,
-            "E2E password drift must be resolved before rotation")
     data = json.loads(receipt.read_text())
+    # The SSM value may already be an externally written generation; the rotation
+    # moves forward from it and never asks for the older generator value back.
+    require(old_password and data.get("e2e_ssm_before") and
+            parameter("/e2e/admin-password") == data["e2e_ssm_before"],
+            "E2E password parameter changed during rotation; stop and investigate")
+    require(changes[E2E_USER]["before"]["username"] == data["e2e_username"] and
+            changes[E2E_USER]["before"]["user_pool_id"] == data["user_pool_id"],
+            "Rotation plan targets a different E2E user than the preflight")
     data.update({"old_e2e_password": old_password,
-                 "old_api_key_id": changes[ORIGIN_KEY]["before"]["id"],
-                 "e2e_username": changes[E2E_USER]["before"]["username"],
-                 "user_pool_id": changes[E2E_USER]["before"]["user_pool_id"]})
+                 "old_api_key_id": changes[ORIGIN_KEY]["before"]["id"]})
     require(all(data.get(key) for key in ("old_api_key_id", "e2e_username", "user_pool_id")),
             "Rotation plan is missing existing credential identifiers")
     receipt.write_text(json.dumps(data))
@@ -173,11 +385,23 @@ def verify_other_credentials(data):
     require(result.returncode != 0 and "(NotFoundException)" in result.stderr,
             "Old API origin key deletion has not been verified")
     new_password = parameter("/e2e/admin-password")
-    require(new_password and new_password != data["old_e2e_password"], "E2E password was not rotated")
+    require(new_password and new_password not in (data["old_e2e_password"], data["e2e_ssm_before"]),
+            "E2E password was not rotated")
+    state = terraform_state()
+    generator = state.get(E2E_PASSWORD, {}).get("result")
+    # Cognito does not return passwords: this compares SSM with Terraform's record.
+    require(generator and generator == new_password and state.get(E2E_USER, {}).get("password") == generator,
+            "E2E SSM value and Terraform's recorded Cognito password are not the same new generation")
     aws("cognito-idp", "admin-user-global-sign-out", "--user-pool-id", data["user_pool_id"],
         "--username", data["e2e_username"])
-    print("Old origin key deleted; E2E SSM password changed and global sign-out completed")
-    print("Existing JWTs may remain usable at offline verifiers until expiry; post-deploy E2E must verify new login")
+    require(cognito_enabled(data["user_pool_id"], data["e2e_username"]) is expected_sign_in(),
+            "E2E user sign-in state changed during rotation")
+    print("Old origin key deleted; E2E SSM matches the generation Terraform recorded for Cognito; global sign-out completed")
+    print("Existing JWTs may remain usable at offline verifiers until expiry")
+    if expected_sign_in():
+        print("Post-deploy E2E must verify the new login")
+    else:
+        print("E2E admin login check NOT performed: the user is intentionally disabled (Enabled=false confirmed)")
 
 
 def verify(receipt):
@@ -211,14 +435,24 @@ def verify(receipt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "capture-plan", "verify", "cleanup"))
-    operation = parser.parse_args().operation
+    parser.add_argument("operation", choices=("prepare", "capture-plan", "sync-e2e", "verify", "cleanup", "guard-plan"))
+    parser.add_argument("--mode", choices=("normal", "rotation", "targeted"), default="normal")
+    arguments = parser.parse_args()
+    operation = arguments.operation
+    if operation == "guard-plan":
+        # Pure plan inspection for every DEV apply stage; no AWS access.
+        guard_e2e_plan(json.load(sys.stdin), arguments.mode)
+        print(f"E2E credential plan guard passed ({arguments.mode})")
+        return
     if operation == "cleanup":
         (Path(os.environ["RUNNER_TEMP"]) / "dev-access-rotation.json").unlink(missing_ok=True)
         return
     receipt = context()
     if operation == "capture-plan":
         capture_plan(receipt, json.load(sys.stdin))
+        return
+    if operation == "sync-e2e":
+        sync_e2e(receipt)
         return
     (prepare if operation == "prepare" else verify)(receipt)
 
