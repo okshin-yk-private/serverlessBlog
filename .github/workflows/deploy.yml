@@ -83,8 +83,11 @@ env:
   # ./.github/actions/setup-bun-deps 側のデフォルト値 (1.4.4) がそのまま使われる。
   AWS_REGION: 'ap-northeast-1'
   # DEV の E2E 管理者 (terraform/environments/dev/main.tf の e2e_test_user_enabled と一致させる)。
-  # disabled の間は管理者の資格情報を取得・送信せず、Enabled=false だけを検証する。
-  DEV_E2E_ADMIN_SIGN_IN: 'disabled'
+  # enabled: Public の後に Admin E2E (ログイン→画面の管理 API→後処理の一覧検査) を毎回必須で実行する。
+  # disabled: 管理者の資格情報を取得・送信せず、Enabled=false だけを検証する。
+  # plan ガード (rotate_dev_access.py guard-plan) もこの値を使い、無効→有効は
+  # main.tf の承認値が新しい plan でだけ許可する (terraform/modules/auth/README.md)。
+  DEV_E2E_ADMIN_SIGN_IN: 'enabled'
   # terraform/modules/auth/variables.tf の e2e_test_user_email の既定値 (ユーザー名)
   DEV_E2E_ADMIN_USERNAME: 'e2e-admin@example.com'
 
@@ -1283,10 +1286,14 @@ jobs:
 
           echo "::add-mask::$BASIC_USER"
           echo "::add-mask::$BASIC_PASS"
+          if [ -n "$BASIC_USER" ] && [ -n "$BASIC_PASS" ]; then
+            # Basic ヘッダーの符号化値もマスクする (ログに出さない前提の多重防御)
+            echo "::add-mask::$(printf '%s:%s' "$BASIC_USER" "$BASIC_PASS" | base64 | tr -d '\n')"
+          fi
 
           # admin E2E がログインに使う Cognito テストユーザー (Issue #520)。
-          # auth モジュールが create_e2e_test_user = true のときだけ作成するため、
-          # 未整備の環境では空になり、該当テストは spec 側で skip される。
+          # auth モジュールが create_e2e_test_user = true のときだけ作成する。
+          # enabled で空なら Admin ステップは E2E_ADMIN_API_CHECK=required により失敗する。
           # サインインを無効に保っている間は資格情報を取得しない (次のステップで
           # Enabled=false を検証し、ログイン検査が未実施であることを明示する)。
           E2E_ADMIN_EMAIL=""
@@ -1327,25 +1334,40 @@ jobs:
           fi
           echo "✓ BASE_URL resolved"
 
+      # playwright.aws.config.ts は資格情報を含みうる html / json レポートや trace を
+      # 出さず、合否と伏せたエラーだけのサマリー JSON を書く
+      # (tests/e2e/utils/safeReporter.ts)。出力先は E2E_SAFE_SUMMARY_FILE で
+      # ステップごとに別ファイルにし、アップロードはそのファイルだけを対象にする
+      # (playwright-report-aws/ の既存ファイルや他ステップの結果を含めない)。
+      # レポーターは開始時に同じファイルを消して status: running を書き、終了時に
+      # 最終結果へ置き換える。開始前に失敗した実行はファイルが無く、アップロードは
+      # 警告だけで何も上げない。中断した実行は running のまま上がる。
+      # アップロードは対応する実行ステップが実際に動いたときだけ行う (skip された
+      # ステップの同名ファイルを今回の結果として上げない)。開始前に出力先も空にする。
+      - name: Reset E2E safe summaries
+        run: rm -rf "$RUNNER_TEMP/e2e-safe-summary"
+
       - name: Run Post-Deploy E2E Tests (Public)
-        run: bun run test:e2e:aws -- --project=chromium --workers=1
+        id: e2e_public
+        run: |
+          rm -f "$E2E_SAFE_SUMMARY_FILE"
+          bun run test:e2e:aws -- --project=chromium --workers=1
         env:
           CI: true
           BASE_URL: ${{ steps.config.outputs.base_url }}
           DEV_BASIC_AUTH_USERNAME: ${{ steps.config.outputs.basic_user }}
           DEV_BASIC_AUTH_PASSWORD: ${{ steps.config.outputs.basic_pass }}
           VITE_ENABLE_MSW_MOCK: 'false'
+          E2E_SAFE_SUMMARY_FILE: ${{ runner.temp }}/e2e-safe-summary/public.json
+          E2E_SUMMARY_LABEL: public
 
-      # playwright.aws.config.ts の html レポート出力先 (playwright-report-aws/) は
-      # chromium / admin-chromium 両プロジェクトで共有されている。次のステップで
-      # admin スイートを実行すると同じディレクトリが上書きされるため、この
-      # Public 実行分は admin を走らせる前に必ずアップロードしておく。
-      - name: Upload Public E2E Test Report
+      - name: Upload Public E2E Test Summary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && steps.e2e_public.outcome != 'skipped'
         with:
-          name: playwright-report-aws-public
-          path: playwright-report-aws/
+          name: e2e-summary-public-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-safe-summary/public.json
+          if-no-files-found: warn
           retention-days: 3
 
       # Public の後、サインインを無効に保っている間は意図した無効状態そのものを
@@ -1379,25 +1401,37 @@ jobs:
       # public 側と同じく continue-on-error は付けない。post-deploy 検証が
       # 落ちたなら、そのデプロイは検証できていないという意味なのでジョブを落とす。
       - name: Run Post-Deploy E2E Tests (Admin)
+        id: e2e_admin
         # サインインが有効なときだけ実行する (無効時は上の Verify が未実施を明示)
         if: env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
-        run: bun run test:e2e:aws:admin -- --workers=1
+        run: |
+          rm -f "$E2E_SAFE_SUMMARY_FILE"
+          bun run test:e2e:aws:admin -- --workers=1
         env:
           CI: true
           BASE_URL: ${{ steps.config.outputs.base_url }}
           DEV_BASIC_AUTH_USERNAME: ${{ steps.config.outputs.basic_user }}
           DEV_BASIC_AUTH_PASSWORD: ${{ steps.config.outputs.basic_pass }}
-          # 未設定ならログインを要するテストは失敗ではなく skip される
           TEST_ADMIN_EMAIL: ${{ steps.config.outputs.e2e_admin_email }}
           TEST_ADMIN_PASSWORD: ${{ steps.config.outputs.e2e_admin_password }}
           VITE_ENABLE_MSW_MOCK: 'false'
+          # 管理者の認証情報が欠けていたら (SSM 読み取り失敗等) skip せず失敗にする。
+          # admin-auth.spec のログイン成功テストと global-teardown の認証済み一覧検査
+          # (読み取りのみ・削除なし) が未実施のまま緑になるのを防ぐ。admin-chromium の
+          # テストが skip を含む・実行されない、どれかの試行が失敗した (retry で通っても)、
+          # 正常ログイン後の画面一覧の印 (login-and-list) を持つ成功が無い場合も失敗にする
+          # (safeReporter / global-teardown / playwright.aws.config.ts の failOnFlakyTests)。
+          E2E_ADMIN_API_CHECK: required
+          E2E_SAFE_SUMMARY_FILE: ${{ runner.temp }}/e2e-safe-summary/admin.json
+          E2E_SUMMARY_LABEL: admin
 
-      - name: Upload Admin E2E Test Report
+      - name: Upload Admin E2E Test Summary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
+        if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled' && steps.e2e_admin.outcome != 'skipped'
         with:
-          name: playwright-report-aws-admin
-          path: playwright-report-aws/
+          name: e2e-summary-admin-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-safe-summary/admin.json
+          if-no-files-found: warn
           retention-days: 3
 
       # 手動で確認していた公開契約 (#683: API/RSS が内部フィールドを漏らさない、

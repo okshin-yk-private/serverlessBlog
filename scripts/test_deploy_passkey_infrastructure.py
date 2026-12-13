@@ -18,7 +18,7 @@ class DeploymentOrderTest(unittest.TestCase):
             self.assertIn('-lock-timeout=10m', call)
 
     def run_deploy(self, environment='dev', unsafe=False, fail_bootstrap=False, unsafe_backup=False,
-                   mfa_update=True, sms='create', upgrade=False, e2e='', tf_wrapper=False):
+                   mfa_update=True, sms='create', upgrade=False, e2e='', tf_wrapper=False, sign_in='disabled'):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'scripts').mkdir()
@@ -65,18 +65,36 @@ elif 'show' in args:
     if os.environ['E2E'] and not args[-1].endswith('sms-recovery'):
         # Fictitious generations: SSM holds B; the generator still holds A.
         auth = 'module.auth.'
-        user = {'username': 'test-user', 'user_pool_id': 'test-pool', 'enabled': False, 'password': 'fixture-a', 'sub': 'fixture-sub'}
+        user = {'username': 'test-user', 'user_pool_id': 'test-pool', 'enabled': False, 'password': 'fixture-a', 'sub': 'fixture-sub',
+                'last_modified_date': '2026-01-15T00:00:00Z'}
+        # Sign-in transitions (fictitious): before/after enabled and the reviewed approval
+        # ("<UTC issue time> <reason>"; the second generation follows the user's last change).
+        before_user, after_user, approval = dict(user), dict(user), None
+        if os.environ['E2E'] in ('reenable-approved', 'reenable-unapproved', 'reenable-with-extra'):
+            after_user['enabled'] = True
+            old, new = '2026-01-01T00:00:00Z fixture-approval', '2026-02-01T00:00:00Z fixture-approval'
+            new = old if os.environ['E2E'] == 'reenable-unapproved' else new
+            approval = {'actions': ['update' if new != old else 'no-op'],
+                        'before': {'input': old}, 'after': {'input': new}}
+            if os.environ['E2E'] == 'reenable-with-extra':
+                # A module-wide dependency once deferred these reads into unknown updates.
+                changes.append({'address': 'module.lambda.aws_lambda_function.fixture', 'change': {'actions': ['update']}})
+        elif os.environ['E2E'] == 'stay-enabled':
+            before_user['enabled'] = after_user['enabled'] = True
         ssm = {'name': 'fixture-name', 'type': 'SecureString', 'value': 'fixture-b'}
         email = {'name': 'fixture-email', 'type': 'SecureString', 'value': 'test-user'}
         after_ssm = dict(ssm, value='fixture-a') if os.environ['E2E'] == 'ssm-rewrite' else ssm
         changes += [
             {'address': auth + 'random_password.e2e_admin[0]', 'change': {'actions': ['no-op'], 'before': {'result': 'fixture-a'}, 'after': {'result': 'fixture-a'}}},
-            {'address': auth + 'aws_cognito_user.e2e_admin[0]', 'change': {'actions': ['no-op'], 'before': user, 'after': user}},
+            {'address': auth + 'aws_cognito_user.e2e_admin[0]', 'change': {
+                'actions': ['no-op' if before_user == after_user else 'update'], 'before': before_user, 'after': after_user}},
             {'address': auth + 'aws_cognito_user_in_group.e2e_admin[0]', 'change': {'actions': ['no-op']}},
             {'address': auth + 'aws_ssm_parameter.e2e_admin_password[0]', 'change': {
                 'actions': ['update' if after_ssm != ssm else 'no-op'], 'before': ssm, 'after': after_ssm}},
             {'address': auth + 'aws_ssm_parameter.e2e_admin_email[0]', 'change': {'actions': ['no-op'], 'before': email, 'after': email}},
         ]
+        if approval:
+            changes.append({'address': 'terraform_data.e2e_admin_sign_in_approval', 'change': approval})
     if os.environ['UNSAFE_BACKUP'] == 'true':
         changes.append({'address': 'module.content_backup.aws_s3_bucket.backup', 'type': 'aws_s3_bucket', 'change': {'actions': ['delete', 'create']}})
     print(json.dumps({'format_version': '1.2', 'resource_changes': changes}))
@@ -97,7 +115,7 @@ elif 'show' in args:
                      'UNSAFE_BACKUP': str(unsafe_backup).lower(), 'MFA_UPDATE': str(mfa_update).lower(),
                      'SMS': sms, 'RESTORED': str(root / 'restored'), 'UPGRADE': str(upgrade).lower(),
                      'FAIL_MFA_BOOTSTRAP': str(fail_bootstrap).lower(), 'E2E': e2e,
-                     'DEV_E2E_ADMIN_SIGN_IN': 'disabled'},
+                     'DEV_E2E_ADMIN_SIGN_IN': sign_in},
                 capture_output=True, text=True)
             return result, [json.loads(line) for line in log.read_text().splitlines()]
 
@@ -184,6 +202,35 @@ elif 'show' in args:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('must not write or recreate the E2E password parameter', result.stderr)
             self.assertNotIn('fixture-', result.stdout + result.stderr)
+            self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+
+    def test_reviewed_re_enable_passes_every_stage_and_unapproved_stops_before_apply(self):
+        for upgrade in (False, True):
+            result, calls = self.run_deploy(upgrade=upgrade, mfa_update=False, sms='no-op',
+                                            e2e='reenable-approved', sign_in='enabled')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+            result, calls = self.run_deploy(upgrade=upgrade, mfa_update=False, sms='no-op',
+                                            e2e='reenable-unapproved', sign_in='enabled')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('needs a new reviewed sign-in approval', result.stderr)
+            self.assertNotIn('fixture-', result.stdout + result.stderr)
+            self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+            # Any other change in the re-enable plan (e.g. a deferred Lambda update) stops it too.
+            result, calls = self.run_deploy(upgrade=upgrade, mfa_update=False, sms='no-op',
+                                            e2e='reenable-with-extra', sign_in='enabled')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only change besides its approval", result.stderr)
+            self.assertNotIn('fixture-', result.stdout + result.stderr)
+            self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+
+    def test_enabled_steady_state_applies_and_mode_mismatch_stops(self):
+        result, calls = self.run_deploy(mfa_update=False, sms='no-op', e2e='stay-enabled', sign_in='enabled')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for e2e, sign_in in (('stay-enabled', 'disabled'), ('safe', 'enabled'), ('reenable-approved', 'disabled')):
+            result, calls = self.run_deploy(mfa_update=False, sms='no-op', e2e=e2e, sign_in=sign_in)
+            self.assertNotEqual(result.returncode, 0, (e2e, sign_in))
+            self.assertIn('differs from the intended state', result.stderr)
             self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
 
     def test_dev_refuses_the_terraform_wrapper_before_any_terraform_call(self):

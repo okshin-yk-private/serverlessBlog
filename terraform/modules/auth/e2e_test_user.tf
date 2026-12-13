@@ -56,6 +56,14 @@ resource "aws_cognito_user" "e2e_admin" {
       condition     = var.environment != "prd"
       error_message = "E2E test user must never be created in production."
     }
+    # 承認記録 (DEV の terraform_data) への参照が、このユーザーの更新を記録の後に
+    # 並べる (承認の消費を有効化より先に state へ入れる)。値の内容と再有効化の
+    # 可否は plan ガード (scripts/rotate_dev_access.py) が判定する。null (既定) の
+    # ときは順序も結果も変わらない。
+    precondition {
+      condition     = var.e2e_sign_in_approval == null || try(trimspace(var.e2e_sign_in_approval) != "", false)
+      error_message = "E2E sign-in approval, when given, must be a non-empty value."
+    }
   }
 }
 

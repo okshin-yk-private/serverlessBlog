@@ -9,6 +9,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { verifyAwsAdminApi } from '../e2e/global-teardown';
+import type { CleanupHttpClient } from '../e2e/utils/awsCleanup';
+import { SafeE2EError } from '../e2e/utils/safeErrors';
 
 const workflow = readFileSync('.github/workflows/deploy.yml', 'utf8');
 const jobStart = workflow.indexOf('\n  post-deploy-e2e-dev:\n');
@@ -101,8 +104,15 @@ esac`;
 describe('DEV E2E admin while sign-in is intentionally disabled', () => {
   test('the workflow mode matches the Terraform literal and username', () => {
     const devMain = readFileSync('terraform/environments/dev/main.tf', 'utf8');
-    expect(devMain).toMatch(/^\s*e2e_test_user_enabled\s*=\s*false\s*$/m);
-    expect(workflow).toMatch(/^ {2}DEV_E2E_ADMIN_SIGN_IN: 'disabled'$/m);
+    const literal = devMain.match(
+      /^\s*e2e_test_user_enabled\s*=\s*(true|false)\s*$/m
+    )?.[1];
+    expect(literal).toBeTruthy();
+    const mode = literal === 'true' ? 'enabled' : 'disabled';
+    expect(workflow).toMatch(
+      new RegExp(`^ {2}DEV_E2E_ADMIN_SIGN_IN: '${mode}'$`, 'm')
+    );
+    expect(workflow.match(/^ {2}DEV_E2E_ADMIN_SIGN_IN:/gm)).toHaveLength(1);
     const variables = readFileSync(
       'terraform/modules/auth/variables.tf',
       'utf8'
@@ -187,10 +197,10 @@ describe('DEV E2E admin while sign-in is intentionally disabled', () => {
     expect(stepBlock(VERIFY)).not.toContain('continue-on-error');
     const order = [
       '- name: Run Post-Deploy E2E Tests (Public)',
-      '- name: Upload Public E2E Test Report',
+      '- name: Upload Public E2E Test Summary',
       `- name: ${VERIFY}`,
       '- name: Run Post-Deploy E2E Tests (Admin)',
-      '- name: Upload Admin E2E Test Report',
+      '- name: Upload Admin E2E Test Summary',
       '- name: Verify public contract (no internal fields, strict CSP)',
     ].map((step) => e2eJob.indexOf(step));
     expect(order.every((index) => index >= 0)).toBe(true);
@@ -212,9 +222,31 @@ describe('DEV E2E admin while sign-in is intentionally disabled', () => {
     expect(admin).toContain(
       'TEST_ADMIN_PASSWORD: ${{ steps.config.outputs.e2e_admin_password }}'
     );
-    expect(stepBlock('Upload Admin E2E Test Report')).toContain(
-      "if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'"
+    expect(admin).toContain('E2E_ADMIN_API_CHECK: required');
+    const upload = stepBlock('Upload Admin E2E Test Summary');
+    // 実行ステップが skip されたら (無効時・前段の失敗時) 同名ファイルを上げない
+    expect(upload).toContain(
+      "if: always() && env.DEV_E2E_ADMIN_SIGN_IN == 'enabled' && steps.e2e_admin.outcome != 'skipped'"
     );
+    expect(admin).toContain('id: e2e_admin');
+    expect(stepBlock('Upload Public E2E Test Summary')).toContain(
+      "if: always() && steps.e2e_public.outcome != 'skipped'"
+    );
+    expect(stepBlock('Run Post-Deploy E2E Tests (Public)')).toContain(
+      'id: e2e_public'
+    );
+    // 開始前に出力先を空にする (以前の同名サマリーを残さない)
+    expect(stepBlock('Reset E2E safe summaries')).toContain(
+      'run: rm -rf "$RUNNER_TEMP/e2e-safe-summary"'
+    );
+    expect(e2eJob.indexOf('- name: Reset E2E safe summaries')).toBeLessThan(
+      e2eJob.indexOf('- name: Run Post-Deploy E2E Tests (Public)')
+    );
+    // 今回の Admin 実行が書いたサマリーだけを上げる (共有レポートは上げない)
+    expect(upload).toContain(
+      'path: ${{ runner.temp }}/e2e-safe-summary/admin.json'
+    );
+    expect(upload).not.toContain('playwright-report-aws');
     const env = { DEV_E2E_ADMIN_USERNAME: 'fixture-user@example.invalid' };
     const ok = runStep(
       VERIFY,
@@ -245,5 +277,108 @@ describe('DEV E2E admin while sign-in is intentionally disabled', () => {
     ]) {
       expect(readFileSync(path, 'utf8')).toContain('terraform-bin');
     }
+  });
+});
+
+// The Admin step env as the workflow builds it from the config step outputs.
+function adminStepEnv(output: string): NodeJS.ProcessEnv {
+  const outputs = Object.fromEntries(
+    output
+      .split('\n')
+      .filter((line) => line.includes('='))
+      .map((line) => [
+        line.slice(0, line.indexOf('=')),
+        line.slice(line.indexOf('=') + 1),
+      ])
+  );
+  const env: NodeJS.ProcessEnv = {};
+  const block = stepBlock('Run Post-Deploy E2E Tests (Admin)');
+  const envLines = block.slice(block.indexOf('\n        env:\n')).split('\n');
+  for (const line of envLines) {
+    const m = line.match(/^ {10}([A-Z0-9_]+): (.+)$/);
+    if (!m) continue;
+    const ref = m[2].match(
+      /^\$\{\{ steps\.config\.outputs\.([a-z0-9_]+) \}\}$/
+    );
+    if (ref) env[m[1]] = outputs[ref[1]] ?? '';
+    else if (!m[2].includes('${{')) env[m[1]] = m[2].replace(/^'|'$/g, '');
+  }
+  return env;
+}
+
+// Runs the teardown admin API check (read-only list) with fake login and HTTP.
+async function adminApiCheck(env: NodeJS.ProcessEnv, listStatus: number) {
+  const calls: string[] = [];
+  const http: CleanupHttpClient = {
+    get: async (url) => {
+      calls.push(`GET ${url}`);
+      return {
+        ok: () => listStatus >= 200 && listStatus < 300,
+        status: () => listStatus,
+        json: async () => ({ items: [] }),
+      };
+    },
+    delete: async (url) => {
+      calls.push(`DELETE ${url}`);
+      return { ok: () => true, status: () => 204, json: async () => null };
+    },
+  };
+  const error = await verifyAwsAdminApi({
+    env,
+    selectedProjects: ['admin-chromium'],
+    adminBaseURL: 'https://dev.example.test/admin/',
+    obtainSession: async (_url, email, password) => {
+      calls.push(`login ${email === env.TEST_ADMIN_EMAIL && !!password}`);
+      return { idToken: 'fixture-id-token', cookies: [] };
+    },
+    createClient: async () => ({ http, dispose: async () => {} }),
+    log: () => {},
+  }).then(
+    () => null,
+    (e: unknown) => e
+  );
+  return { error, calls };
+}
+
+describe('enabled sign-in: workflow outputs feed the required admin API check', () => {
+  test('SSM credentials reach login and the read-only list; a 401 fails; nothing is deleted', async () => {
+    const config = runStep(
+      CONFIG,
+      { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+      fakeSsm
+    );
+    expect(config.status, config.stdout).toBe(0);
+    const env = adminStepEnv(config.output);
+    expect(env.E2E_ADMIN_API_CHECK).toBe('required');
+    expect(env.TEST_ADMIN_EMAIL).toBe('fixture-user@example.invalid');
+    expect(env.TEST_ADMIN_PASSWORD).toBe('fixture-secret-value');
+
+    const ok = await adminApiCheck(env, 200);
+    expect(ok.error).toBeNull();
+    expect(ok.calls[0]).toBe('login true');
+    expect(ok.calls.filter((c) => c.startsWith('GET ')).length).toBe(2);
+
+    const denied = await adminApiCheck(env, 401);
+    expect(denied.error).toBeInstanceOf(SafeE2EError);
+    expect(String((denied.error as Error).message)).not.toContain(
+      'fixture-secret'
+    );
+    for (const run of [ok, denied]) {
+      expect(run.calls.some((c) => c.startsWith('DELETE '))).toBe(false);
+    }
+  });
+
+  test('an unreadable SSM credential fails the admin check instead of skipping it', async () => {
+    const config = runStep(
+      CONFIG,
+      { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+      `case "$*" in *e2e/*) exit 254 ;; *) echo fixture-config ;; esac`
+    );
+    expect(config.status, config.stdout).toBe(0);
+    const env = adminStepEnv(config.output);
+    expect(env.TEST_ADMIN_PASSWORD).toBe('');
+    const result = await adminApiCheck(env, 200);
+    expect(result.error).toBeInstanceOf(SafeE2EError);
+    expect(result.calls).toEqual([]);
   });
 });

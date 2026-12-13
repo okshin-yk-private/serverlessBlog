@@ -53,6 +53,12 @@ variable "e2e_test_user_enabled" {
   description = "Whether the E2E test user may sign in. Defaults to false so a normal apply never re-enables a user disabled outside Terraform; changing it updates the user in place."
 }
 
+variable "e2e_sign_in_approval" {
+  type        = string
+  default     = null
+  description = "Ordering only: a reviewed sign-in approval record (DEV) that must be written before the E2E user is updated. Its content is judged by the plan guard, not here. Null (default) changes nothing."
+}
+
 variable "e2e_test_user_email" {
   type        = string
   default     = "e2e-admin@example.com"

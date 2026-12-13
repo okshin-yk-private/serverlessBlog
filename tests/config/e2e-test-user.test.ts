@@ -49,11 +49,85 @@ const prdAuth = code(
   )
 );
 
-describe('DEV E2E Cognito user stays disabled on a normal apply', () => {
-  test('DEV keeps the user and pins sign-in to a literal false', () => {
+const devMain = code(
+  readFileSync('terraform/environments/dev/main.tf', 'utf8')
+);
+
+describe('DEV E2E Cognito user sign-in is explicit and reviewed', () => {
+  test('DEV keeps the user and pins sign-in to one boolean literal', () => {
     expect(devAuth).toMatch(/^\s*create_e2e_test_user\s*=\s*true\s*$/m);
-    // A literal, not a root variable: TF_VAR_* or -var must not re-enable it.
-    expect(devAuth).toMatch(/^\s*e2e_test_user_enabled\s*=\s*false\s*$/m);
+    // A literal, not a root variable: TF_VAR_* or -var must not flip it. Either
+    // value is valid (an emergency-disable PR sets false together with the
+    // workflow mode, which dev-e2e-disabled.test.ts ties to this literal).
+    expect(
+      devAuth.match(/^\s*e2e_test_user_enabled\s*=\s*(true|false)\s*$/gm)
+    ).toHaveLength(1);
+    expect(devAuth.match(/e2e_test_user_enabled/g)).toHaveLength(1);
+  });
+
+  test('re-enabling is gated by a reviewed approval recorded before the user update', () => {
+    const approval = block(
+      devMain,
+      'resource "terraform_data" "e2e_admin_sign_in_approval" {'
+    );
+    // "<UTC issue time> <reason>" literal only: no variable, secret or
+    // environment-specific id. The guard parses the same format.
+    expect(approval).toMatch(
+      /^\s*input\s*=\s*"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z [0-9a-z][0-9a-z-]{2,63}"\s*$/m
+    );
+    const guard = readFileSync('scripts/rotate_dev_access.py', 'utf8');
+    expect(guard).toContain(
+      String.raw`APPROVAL_FORMAT = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) [0-9a-z][0-9a-z-]{2,63}")`
+    );
+    expect(approval).not.toMatch(/var\.|local\.|data\.|module\./);
+    expect(approval).not.toMatch(/\b\d{12}\b|ap-northeast-1_|arn:aws/);
+    // The record must not wait for module.auth: the user is ordered after it.
+    expect(approval).not.toMatch(
+      /depends_on|count|for_each|lifecycle|triggers_replace/
+    );
+    expect(devAuth).toMatch(
+      /^\s*e2e_sign_in_approval\s*=\s*terraform_data\.e2e_admin_sign_in_approval\.output\s*$/m
+    );
+    expect(devMain.match(/e2e_admin_sign_in_approval/g)).toHaveLength(2);
+    // The guard watches exactly this address.
+    expect(guard).toContain(
+      'E2E_SIGN_IN_APPROVAL = "terraform_data.e2e_admin_sign_in_approval"'
+    );
+  });
+
+  test('the user update is ordered after the approval only through an inert precondition', () => {
+    const user = block(moduleTf, 'resource "aws_cognito_user" "e2e_admin" {');
+    expect(user).toMatch(
+      /condition\s*=\s*var\.e2e_sign_in_approval == null \|\|/
+    );
+    // No attribute of the user (and nothing else in the module) reads the approval.
+    expect(moduleTf.match(/var\.e2e_sign_in_approval/g)).toHaveLength(2);
+    const variables = readFileSync(
+      'terraform/modules/auth/variables.tf',
+      'utf8'
+    );
+    expect(block(variables, 'variable "e2e_sign_in_approval" {')).toMatch(
+      /default\s*=\s*null/
+    );
+    // PRD (and any other caller) keeps the null default.
+    expect(prdAuth).not.toContain('e2e_sign_in_approval');
+  });
+
+  test('no DEV module waits for the whole auth module', () => {
+    // A module-wide dependency defers every data source behind it whenever any
+    // auth resource (such as the E2E user) changes, turning Lambda, IAM and SQS
+    // into unknown updates. Input references already order pool and client.
+    const dependsOn = devMain.match(/depends_on\s*=\s*\[[^\]]*\]/g) ?? [];
+    expect(dependsOn.length).toBeGreaterThan(0);
+    for (const deps of dependsOn) expect(deps).not.toContain('module.auth');
+    const lambda = block(devMain, 'module "lambda" {');
+    expect(lambda).toMatch(/user_pool_id\s*=\s*module\.auth\.user_pool_id/);
+    expect(lambda).toMatch(
+      /user_pool_client_id\s*=\s*module\.auth\.user_pool_client_id/
+    );
+    expect(block(devMain, 'module "api" {')).toMatch(
+      /cognito_user_pool_arn\s*=\s*module\.auth\.user_pool_arn/
+    );
   });
 
   test('the module manages enabled explicitly and defaults to disabled', () => {
