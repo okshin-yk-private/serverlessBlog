@@ -381,6 +381,7 @@ describe('workflow wiring', () => {
       'scripts/deploy/**',
       'scripts/ci/detect-changes.sh',
       'scripts/ci/deploy-base.sh',
+      'scripts/ci/dev_e2e_auth.py',
     ]) {
       expect(deploy.split('  workflow_dispatch:')[0]).toContain(`- '${path}'`);
     }

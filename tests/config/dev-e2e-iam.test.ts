@@ -516,6 +516,14 @@ describe('the authenticated principal is checked without disclosing it (fictitio
     ['IAM user', principal(`arn:aws:iam::${FAKE_ACCOUNT}:user/${ROLE_NAME}`)],
     ['empty identity', 'echo'],
     [
+      'nul byte in principal',
+      `/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/${session}\\x00\\n")'`,
+    ],
+    [
+      'newline in principal',
+      `printf 'arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/${session}\\nextra\\n'`,
+    ],
+    [
       'STS failure with an ARN in the error',
       `echo "arn:aws:sts::${OTHER_ACCOUNT}:assumed-role/x/y is not authorized" >&2; exit 254`,
     ],
@@ -527,6 +535,7 @@ describe('the authenticated principal is checked without disclosing it (fictitio
       expect(result.log).not.toContain(FAKE_ACCOUNT);
       expect(result.log).not.toContain(OTHER_ACCOUNT);
       expect(result.log).not.toContain('arn:aws');
+      expect(result.log).not.toContain('null byte');
     });
   }
 });
@@ -705,14 +714,89 @@ describe('browser runs get no AWS credentials or OIDC request values', () => {
       ).toEqual([]);
     }
     for (const name of [PRINCIPAL_STEP, CONFIG_STEP, VERIFY_DISABLED]) {
+      expect(step(name).run, name).toContain('set -o pipefail');
       expect(step(name).run, name).toContain(
-        'unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI'
+        'AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE'
+      );
+      expect(step(name).run, name).toContain(
+        'AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE'
       );
     }
     // 認証情報を GITHUB_ENV へ書き出さない
     expect(steps.map((s) => s.run ?? '').join('\n')).not.toContain(
       'GITHUB_ENV'
     );
+  });
+
+  test('AWS CLI steps scrub endpoint overrides, proxies, CA overrides, and stray credentials', () => {
+    const allowedEnv = {
+      AWS_REGION: 'ap-northeast-1',
+      AWS_CONFIG_FILE: '/dev/null',
+      AWS_PROFILE: 'dev-e2e',
+      AWS_EC2_METADATA_DISABLED: 'true',
+      AWS_SHARED_CREDENTIALS_FILE: '/fixture/credentials',
+    };
+    const pollutedEnv = {
+      AWS_ENDPOINT_URL: 'https://fixture-endpoint.invalid',
+      AWS_ENDPOINT_URL_STS: 'https://fixture-sts.invalid',
+      AWS_ENDPOINT_URL_SSM: 'https://fixture-ssm.invalid',
+      AWS_ENDPOINT_URL_COGNITO_IDP: 'https://fixture-cognito.invalid',
+      AWS_CA_BUNDLE: '/fixture/ca.pem',
+      AWS_DEFAULT_REGION: 'us-east-1',
+      AWS_DEFAULT_PROFILE: 'default',
+      AWS_ACCESS_KEY_ID: 'fixture-access-key',
+      AWS_SECRET_ACCESS_KEY: 'fixture-secret-key',
+      AWS_SESSION_TOKEN: 'fixture-session-token',
+      AWS_WEB_IDENTITY_TOKEN_FILE: '/fixture/token',
+      AWS_ROLE_ARN: 'fixture-role',
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: 'https://fixture.invalid/creds',
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: '/creds',
+      HTTP_PROXY: 'http://127.0.0.1:9999',
+      HTTPS_PROXY: 'http://127.0.0.1:9999',
+      ALL_PROXY: 'http://127.0.0.1:9999',
+      http_proxy: 'http://127.0.0.1:9999',
+      https_proxy: 'http://127.0.0.1:9999',
+      all_proxy: 'http://127.0.0.1:9999',
+      REQUESTS_CA_BUNDLE: '/fixture/requests-ca.pem',
+      CURL_CA_BUNDLE: '/fixture/curl-ca.pem',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://fixture.invalid/token',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'fixture-request-token',
+    };
+    const cases: [string, Record<string, string>, string][] = [
+      [
+        PRINCIPAL_STEP,
+        {
+          DEV_E2E_ROLE_NAME: ROLE_NAME,
+          GITHUB_RUN_ID: '1234567890',
+          GITHUB_RUN_ATTEMPT: '2',
+        },
+        `env > "$DUMP_FILE"\necho "arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/GitHubActions-E2E-DEV-1234567890-2"`,
+      ],
+      [
+        CONFIG_STEP,
+        { DEV_E2E_ADMIN_SIGN_IN: 'disabled' },
+        'env > "$DUMP_FILE"\necho fixture-config',
+      ],
+      [
+        VERIFY_DISABLED,
+        { DEV_E2E_ADMIN_USERNAME: 'fixture-user@example.invalid' },
+        'env > "$DUMP_FILE"\ncase "$1" in ssm) echo fixture-pool ;; *) echo False ;; esac',
+      ],
+    ];
+    for (const [name, stepEnv, aws] of cases) {
+      const result = runScript(
+        step(name).run as string,
+        { ...allowedEnv, ...pollutedEnv, ...stepEnv },
+        { aws }
+      );
+      expect(result.status, `${name}: ${result.log}`).toBe(0);
+      for (const [key, value] of Object.entries(allowedEnv)) {
+        expect(result.envDump, `${name}:${key}`).toContain(`${key}=${value}`);
+      }
+      for (const key of Object.keys(pollutedEnv)) {
+        expect(result.envDump, `${name}:${key}`).not.toContain(`${key}=`);
+      }
+    }
   });
 });
 
@@ -764,23 +848,47 @@ esac`;
     'e2e/admin-email',
     'e2e/admin-password',
   ]) {
-    for (const [label, printed] of [
+    for (const [label, awsCommand] of [
       [
         'an embedded newline and key=value line',
-        String.raw`fixture-secret-a\ninjected=fixture-secret-b\n`,
+        String.raw`printf 'fixture-secret-a\ninjected=fixture-secret-b\n'`,
       ],
-      ['a trailing newline', String.raw`fixture-secret-a\n\n`],
-      ['a carriage return', String.raw`fixture-secret-a\rfixture-secret-b\n`],
-      ['a tab', String.raw`fixture-secret-a\tb\n`],
-      ['an escape character', String.raw`fixture-secret-a\033[2Kb\n`],
-      ['only a newline', String.raw`\n\n`],
+      ['a trailing newline', String.raw`printf 'fixture-secret-a\n\n'`],
+      [
+        'a carriage return',
+        String.raw`printf 'fixture-secret-a\rfixture-secret-b\n'`,
+      ],
+      ['a tab', String.raw`printf 'fixture-secret-a\tb\n'`],
+      ['an escape character', String.raw`printf 'fixture-secret-a\033[2Kb\n'`],
+      ['only a newline', String.raw`printf '\n\n'`],
+      [
+        'a NUL byte',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\x00injected\n")'`,
+      ],
+      [
+        'only a NUL byte',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"\x00\n")'`,
+      ],
+      [
+        'a C1 control byte',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\xc2\x85b\n")'`,
+      ],
+      [
+        'a Unicode line separator',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\xe2\x80\xa8b\n")'`,
+      ],
+      [
+        'invalid UTF-8 bytes',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\xffb\n")'`,
+      ],
+      ['non-zero exit with stdout value', 'echo fixture-secret-a; exit 254'],
     ]) {
-      test(`${name}: ${label} is rejected without showing or outputting it`, () => {
+      test(`${name}: ${label} is rejected before shell storage without output or masks`, () => {
         const result = runScript(
           script(),
           { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
           {
-            aws: `case "$*" in *"/serverless-blog/dev/${name} "*) printf '${printed}'; exit 0 ;; esac\n${valid}`,
+            aws: `case "$*" in *"/serverless-blog/dev/${name} "*) ${awsCommand}; exit ;; esac\n${valid}`,
           }
         );
         expect(result.status).not.toBe(0);
@@ -789,6 +897,7 @@ esac`;
         expect(result.log).not.toContain('fixture-secret');
         expect(result.log).not.toContain('fixture-basic-secret');
         expect(result.log).not.toContain('injected=');
+        expect(result.log).not.toContain('null byte');
         for (const line of result.masks) {
           expect(line).not.toContain('fixture-secret-a');
         }
@@ -796,21 +905,32 @@ esac`;
     }
   }
 
-  test('a % in a value is escaped for the mask command and output as one line', () => {
+  test('a % in a value is escaped for the mask command without duplicate unescaped or empty masks', () => {
     const result = runScript(
       script(),
       { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
       {
-        aws: `case "$*" in *e2e/admin-password*) echo 'fixture%0Asecret%25x'; exit 0 ;; esac\n${valid}`,
+        aws: `case "$*" in *basic-auth/password*) echo 'fixture%basic%25x'; exit 0 ;; *e2e/admin-password*) echo 'fixture%0Asecret%25x'; exit 0 ;; esac\n${valid}`,
       }
     );
     expect(result.status, result.log).toBe(0);
+    expect(result.masks).toContain('::add-mask::fixture%25basic%2525x');
+    expect(result.masks).not.toContain('::add-mask::fixture%basic%25x');
     expect(result.masks).toContain('::add-mask::fixture%250Asecret%2525x');
+    expect(result.masks).not.toContain('::add-mask::fixture%0Asecret%25x');
     expect(result.output).toContain(
       'e2e_admin_password=fixture%0Asecret%25x\n'
     );
     expect(result.output.split('\n').filter(Boolean)).toHaveLength(5);
     expect(result.log).not.toContain('fixture%0Asecret');
+
+    const disabledResult = runScript(
+      script(),
+      { DEV_E2E_ADMIN_SIGN_IN: 'disabled' },
+      { aws: valid }
+    );
+    expect(disabledResult.status, disabledResult.log).toBe(0);
+    expect(disabledResult.masks).not.toContain('::add-mask::');
   });
 });
 
@@ -835,8 +955,25 @@ describe('the disabled check validates the pool id and hides raw errors (fictiti
     ['None', 'echo None'],
     ['newline', String.raw`printf 'fixture-pool\nx\n'`],
     ['trailing newline', String.raw`printf 'fixture-pool\n\n'`],
+    [
+      'nul byte',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"dummy\x00test\n")'`,
+    ],
+    [
+      'only a nul byte',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"\x00\n")'`,
+    ],
+    [
+      'C1 control',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-pool\xc2\x85\n")'`,
+    ],
+    [
+      'invalid utf-8',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-pool\xff\n")'`,
+    ],
     ['unexpected characters', "echo 'fixture pool;x'"],
     ['too long', `echo ${'a'.repeat(56)}`],
+    ['non-zero exit with stdout pool', 'echo fixture-pool; exit 254'],
     [
       'SSM error with detail',
       'echo "fixture-detail arn:aws:sts::444455556666:x" >&2; exit 254',
@@ -845,18 +982,28 @@ describe('the disabled check validates the pool id and hides raw errors (fictiti
     test(`pool id ${label}: fails before calling Cognito, without raw stderr`, () => {
       const result = runScript(script(), env, {
         aws: `case "$1" in ssm) ${ssm} ;; *) echo False ;; esac`,
+        credentials: true,
       });
       expect(result.status).not.toBe(0);
       expect(result.calls).not.toContain('cognito-idp');
       expect(result.log).not.toContain('fixture-detail');
+      expect(result.log).not.toContain('dummy');
+      expect(result.log).not.toContain('null byte');
       expect(result.log).not.toContain('arn:aws');
       expect(result.summary).not.toContain('NOT PERFORMED');
+      expect(result.credentialsLeft).toBe(false);
     });
   }
 
   for (const [label, cognito] of [
     ['enabled user', 'echo True'],
     ['unknown state', 'echo None'],
+    [
+      'nul byte after False',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"False\x00\n")'`,
+    ],
+    ['trailing newline after False', String.raw`printf 'False\n\n'`],
+    ['False with non-zero exit', 'echo False; exit 254'],
     [
       'Cognito error with detail',
       'echo "(UserNotFoundException) fixture-detail" >&2; exit 254',
@@ -865,10 +1012,100 @@ describe('the disabled check validates the pool id and hides raw errors (fictiti
     test(`${label}: fails without raw stderr or the NOT PERFORMED declaration`, () => {
       const result = runScript(script(), env, {
         aws: `case "$1" in ssm) echo fixture-pool ;; *) ${cognito} ;; esac`,
+        credentials: true,
       });
       expect(result.status).not.toBe(0);
       expect(result.log).not.toContain('fixture-detail');
+      expect(result.log).not.toContain('null byte');
       expect(result.summary).not.toContain('NOT PERFORMED');
+      expect(result.credentialsLeft).toBe(false);
     });
   }
+});
+
+describe('deploy path triggers and CI/deploy detection match documented rollout behavior', () => {
+  test('standalone dev_e2e_auth.py changes trigger Deploy without changing deploy flags, PRD, or weekly release rules', () => {
+    const pushBlock = deployText.slice(
+      deployText.indexOf('  push:\n'),
+      deployText.indexOf('  workflow_dispatch:\n')
+    );
+    expect(pushBlock).toContain("- 'scripts/ci/dev_e2e_auth.py'");
+
+    const repo = mkdtempSync(join(tmpdir(), 'dev-e2e-detect-'));
+    try {
+      const git = (...args: string[]) => {
+        const res = spawnSync(
+          'git',
+          [
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.com',
+            '-c',
+            'commit.gpgsign=false',
+            ...args,
+          ],
+          { cwd: repo, encoding: 'utf8' }
+        );
+        expect(res.status, res.stderr).toBe(0);
+        return res.stdout.trim();
+      };
+      git('init', '-q');
+      writeFileSync(join(repo, 'README.md'), 'init\n');
+      git('add', '.');
+      git('commit', '-qm', 'base');
+      const base = git('rev-parse', 'HEAD');
+      mkdirSync(join(repo, 'scripts', 'ci'), { recursive: true });
+      writeFileSync(
+        join(repo, 'scripts', 'ci', 'dev_e2e_auth.py'),
+        'changed\n'
+      );
+      git('add', '.');
+      git('commit', '-qm', 'auth');
+      const head = git('rev-parse', 'HEAD');
+
+      const deployRun = spawnSync(
+        'bash',
+        [`${process.cwd()}/scripts/ci/detect-changes.sh`, 'deploy', base, head],
+        { cwd: repo, encoding: 'utf8' }
+      );
+      expect(deployRun.status, deployRun.stderr).toBe(0);
+      expect(deployRun.stdout.trim()).toBe(
+        'astro=false\nadmin=false\ninfrastructure=false\ndeploy-scripts=false'
+      );
+
+      const ciRun = spawnSync(
+        'bash',
+        [`${process.cwd()}/scripts/ci/detect-changes.sh`, 'ci', base, head],
+        { cwd: repo, encoding: 'utf8' }
+      );
+      expect(ciRun.status, ciRun.stderr).toBe(0);
+      expect(ciRun.stdout.trim()).toBe(
+        'astro=true\nadmin=true\ninfrastructure=false\ndeploy-scripts=false\ngo=true\nterraform=true'
+      );
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+
+    const weeklyCheck = spawnSync(
+      'python3',
+      [
+        '-c',
+        'import sys; sys.path.insert(0, "scripts/ci"); import weekly_release; assert weekly_release.administrative_path("scripts/ci/dev_e2e_auth.py") is False',
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(weeklyCheck.status, weeklyCheck.stderr).toBe(0);
+  });
+
+  test('docs/dev-e2e-iam.md accurately distinguishes PR/merge_group DEV Plan from post-push Apply/delivery', () => {
+    const doc = readFileSync('docs/dev-e2e-iam.md', 'utf8');
+    expect(doc).toContain('scripts/ci/dev_e2e_auth.py');
+    expect(doc).toContain('terraform-plan-dev');
+    expect(doc).toContain('merge_group');
+    expect(doc).toContain('detect-changes.sh deploy');
+    expect(doc).toContain('detect-changes.sh ci');
+  });
 });

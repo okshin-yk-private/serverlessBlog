@@ -13,7 +13,10 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("dev_e2e_auth", HERE / "dev_e2e_auth.py")
@@ -52,8 +55,10 @@ def jwt(**overrides):
 
 
 def sts_xml(arn=None, role_id=ROLE_ID, subject=SUBJECT, audience="sts.amazonaws.com",
-            access_key=ACCESS_KEY, secret=SECRET_KEY):
+            access_key=ACCESS_KEY, secret=SECRET_KEY, expiration=None):
     arn = arn or f"arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/{SESSION}"
+    if expiration is None:
+        expiration = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return f"""<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
   <AssumeRoleWithWebIdentityResult>
     <SubjectFromWebIdentityToken>{subject}</SubjectFromWebIdentityToken>
@@ -63,7 +68,7 @@ def sts_xml(arn=None, role_id=ROLE_ID, subject=SUBJECT, audience="sts.amazonaws.
       <AccessKeyId>{access_key}</AccessKeyId>
       <SecretAccessKey>{secret}</SecretAccessKey>
       <SessionToken>{SESSION_TOKEN}</SessionToken>
-      <Expiration>2030-01-01T00:00:00Z</Expiration>
+      <Expiration>{expiration}</Expiration>
     </Credentials>
   </AssumeRoleWithWebIdentityResult>
 </AssumeRoleWithWebIdentityResponse>""".encode()
@@ -133,7 +138,10 @@ class AuthTest(unittest.TestCase):
             "RUNNER_TEMP": str(self.temp),
             "AWS_SHARED_CREDENTIALS_FILE": str(self.credentials),
             "AWS_PROFILE": "dev-e2e",
-            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://fixture.invalid/token?api-version=2.0",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": (
+                "https://pipelinesghubeus13.actions.githubusercontent.com/"
+                "fixture-plan/_apis/distributedtask/hubs/Actions/plans/1/jobs/1/idtoken?api-version=2.0"
+            ),
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": REQUEST_TOKEN,
         }
         env.update(overrides)
@@ -207,11 +215,110 @@ class AuthTest(unittest.TestCase):
                 FakeOpener(), "GitHub OIDC is not available")
             self.assertEqual(opener.requests, [])
 
-    def test_non_https_or_odd_request_url_is_refused(self):
-        for url in ("http://fixture.invalid/token", "file:///etc/passwd", "https://fixture.invalid/t\nx"):
-            opener = self.assert_rejected(self.env(ACTIONS_ID_TOKEN_REQUEST_URL=url), FakeOpener(),
-                                          "GitHub OIDC request URL is invalid")
-            self.assertEqual(opener.requests, [])
+    def test_valid_github_oidc_request_urls_are_accepted(self):
+        cases = [
+            (
+                "https://a.actions.githubusercontent.com/token",
+                "https://a.actions.githubusercontent.com/token?audience=sts.amazonaws.com",
+            ),
+            (
+                "https://Pipelines.EastUs.ACTIONS.GITHUBUSERCONTENT.COM:443/custom/oidc",
+                "https://pipelines.eastus.actions.githubusercontent.com:443/custom/oidc?audience=sts.amazonaws.com",
+            ),
+            (
+                "https://run-1.actions.githubusercontent.com/oidc?api-version=2.0&foo=bar",
+                "https://run-1.actions.githubusercontent.com/oidc?api-version=2.0&foo=bar&audience=sts.amazonaws.com",
+            ),
+        ]
+        for raw_url, expected_url in cases:
+            with self.subTest(raw_url=raw_url):
+                self.credentials.unlink(missing_ok=True)
+                if self.credentials.parent.exists():
+                    self.credentials.parent.rmdir()
+                opener = FakeOpener()
+                error, _, _ = self.run_auth(self.env(ACTIONS_ID_TOKEN_REQUEST_URL=raw_url), opener)
+                self.assertIsNone(error)
+                self.assertEqual(opener.requests[0].full_url, expected_url)
+
+    def test_non_github_or_malformed_request_url_is_refused_without_requests(self):
+        bad_urls = [
+            "https://fixture.invalid/token?api-version=2.0",
+            "https://actions.githubusercontent.com/token",
+            "https://evilactions.githubusercontent.com/token",
+            "https://actions.githubusercontent.com.evil.invalid/token",
+            "https://token.actions.githubusercontent.com.evil.invalid/token",
+            "https://.actions.githubusercontent.com/token",
+            "https://a..actions.githubusercontent.com/token",
+            "https://-a.actions.githubusercontent.com/token",
+            "https://a-.actions.githubusercontent.com/token",
+            "https://a_b.actions.githubusercontent.com/token",
+            "https://a.actions.githubusercontent.com./token",
+            f"https://{'a' * 64}.actions.githubusercontent.com/token",
+            f"https://{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}.actions.githubusercontent.com/token",
+            "https://a.actions.githubusercontent.com:8443/token",
+            "https://a.actions.githubusercontent.com:80/token",
+            "https://a.actions.githubusercontent.com:/token",
+            "https://a.actions.githubusercontent.com:0443/token",
+            "https://a.actions.githubusercontent.com:abc/token",
+            "https://user@a.actions.githubusercontent.com/token",
+            "https://user:pass@a.actions.githubusercontent.com/token",
+            "https://@a.actions.githubusercontent.com/token",
+            "https://a.actions.githubusercontent.com@evil.invalid/token",
+            "https://a.actions.githubusercontent.com/token#fragment",
+            "https://a.actions.githubusercontent.com/token#",
+            "https://a.actions.githubusercontent.com\\@evil.invalid/token",
+            "https://a.actions.githubusercontent.com",
+            "http://a.actions.githubusercontent.com/token",
+            "file:///etc/passwd",
+            "https://[2001:db8::1]/token",
+            "https://a.actions.githubusercontent.com/t\nx",
+            "https://a.actions.githubusercontent.com/t\rx",
+            "https://a.actions.githubusercontent.com/t\x00x",
+            "https://a.actions.githubusercontent.com/t x",
+            " https://a.actions.githubusercontent.com/token",
+            "https://\uff41.actions.githubusercontent.com/token",
+        ]
+        for url in bad_urls:
+            with self.subTest(url=url):
+                opener = self.assert_rejected(self.env(ACTIONS_ID_TOKEN_REQUEST_URL=url), FakeOpener(),
+                                              "GitHub OIDC request URL is invalid")
+                self.assertEqual(opener.requests, [])
+
+    def test_malformed_request_token_is_refused_before_request(self):
+        for bad_token in (f"{REQUEST_TOKEN}\r\nX-Injected: 1", f"{REQUEST_TOKEN}\x00x"):
+            with self.subTest(bad_token=bad_token):
+                error, visible, masks = self.run_auth(
+                    self.env(ACTIONS_ID_TOKEN_REQUEST_TOKEN=bad_token),
+                    FakeOpener(),
+                )
+                self.assertEqual(error, "GitHub OIDC request token is invalid")
+                self.assert_nothing_disclosed(visible)
+                self.assertNotIn("X-Injected", visible)
+                self.assertFalse(self.credentials.exists())
+                self.assertTrue(any(m.startswith("::add-mask::") for m in masks))
+
+    def test_default_opener_allows_only_https_without_proxy_or_redirects(self):
+        with patch.dict(os.environ, {
+            "HTTP_PROXY": "http://127.0.0.1:9999",
+            "HTTPS_PROXY": "http://127.0.0.1:9999",
+            "ALL_PROXY": "http://127.0.0.1:9999",
+        }):
+            opener = auth.default_opener()
+        handler_types = [type(h) for h in opener.handlers]
+        self.assertIn(urllib.request.HTTPSHandler, handler_types)
+        self.assertIn(urllib.request.UnknownHandler, handler_types)
+        self.assertIn(auth._NoRedirect, handler_types)
+        for forbidden in (
+            urllib.request.ProxyHandler,
+            urllib.request.HTTPHandler,
+            urllib.request.FileHandler,
+            urllib.request.FTPHandler,
+            urllib.request.DataHandler,
+        ):
+            self.assertNotIn(forbidden, handler_types)
+        self.assertEqual(sorted(opener.handle_open.keys()), ["https", "unknown"])
+        with self.assertRaises(urllib.error.URLError):
+            opener.open("http://a.actions.githubusercontent.com/token")
 
     def test_ref_role_account_and_context_are_checked_before_any_request(self):
         cases = [
@@ -268,9 +375,14 @@ class AuthTest(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 self.assert_rejected(self.env(), FakeOpener(sts=sts_xml(**overrides)),
                                      "not the dedicated DEV E2E role session", sts_called=True)
-        for overrides in (dict(access_key=""), dict(secret="line1\nline2")):
+        for overrides in (dict(access_key=""), dict(secret="line1\nline2"),
+                          dict(expiration=""), dict(expiration="not-a-date"),
+                          dict(expiration="2030-01-01T00:00:00")):
             self.assert_rejected(self.env(), FakeOpener(sts=sts_xml(**overrides)),
                                  "incomplete credentials", sts_called=True)
+        past = (datetime.now(timezone.utc) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assert_rejected(self.env(), FakeOpener(sts=sts_xml(expiration=past)),
+                             "expired credentials", sts_called=True)
 
     def test_existing_credentials_file_is_never_reused(self):
         self.credentials.parent.mkdir(mode=0o700)

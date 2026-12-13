@@ -9,9 +9,11 @@ and, without an OIDC request token, falls back to other credential sources
 - requires the GitHub OIDC request variables and never looks at any other
   credential source (environment keys, web identity token files, profiles,
   instance metadata). The STS call is unsigned AssumeRoleWithWebIdentity;
-- checks the ref, the dedicated role ARN in the DEV account, the token's
-  audience / subject / ref / environment / repository / run before calling STS,
-  and the returned assumed-role ARN, subject and audience afterwards;
+- checks the ref, the dedicated role ARN in the DEV account, the GitHub OIDC
+  request URL (HTTPS on standard port 443 under .actions.githubusercontent.com
+  with no userinfo, fragment, or redirects), the token's audience / subject /
+  ref / environment / repository / run before calling STS, and the returned
+  assumed-role ARN, subject, audience, and expiration afterwards;
 - masks every identifier and secret before anything else is printed, and
   prints only fixed messages (never STS or HTTP error bodies);
 - writes the session credentials to a new 0600 file (AWS_SHARED_CREDENTIALS_FILE)
@@ -27,10 +29,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 
 AUDIENCE = "sts.amazonaws.com"
 ISSUER = "https://token.actions.githubusercontent.com"
+OIDC_HOST_SUFFIX = ".actions.githubusercontent.com"
 ENVIRONMENT = "dev-e2e"
 REF = "refs/heads/develop"
 REGION = "ap-northeast-1"
@@ -40,6 +44,8 @@ DURATION_SECONDS = 1800
 STS_NS = "{https://sts.amazonaws.com/doc/2011-06-15/}"
 ACCOUNT_SOURCE = Path("scripts/rotate_dev_access.py")
 TIMEOUT_SECONDS = 15
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_PRINTABLE_ASCII_RE = re.compile(r"^[\x21-\x7e]+$")
 
 
 class AuthError(Exception):
@@ -52,7 +58,77 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def default_opener():
-    return urllib.request.build_opener(_NoRedirect())
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        _NoRedirect(),
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def validate_oidc_request_url(request_url):
+    """Validate the GitHub OIDC request URL and append the STS audience."""
+    require(
+        isinstance(request_url, str)
+        and _PRINTABLE_ASCII_RE.fullmatch(request_url) is not None
+        and "\\" not in request_url
+        and "#" not in request_url
+        and request_url[:8].lower() == "https://",
+        "GitHub OIDC request URL is invalid",
+    )
+    parsed = urllib.parse.urlsplit(request_url)
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1
+    require(
+        parsed.scheme == "https"
+        and parsed.fragment == ""
+        and parsed.username is None
+        and parsed.password is None
+        and "@" not in parsed.netloc
+        and "[" not in parsed.netloc
+        and "]" not in parsed.netloc
+        and port in (None, 443),
+        "GitHub OIDC request URL is invalid",
+    )
+    netloc_parts = parsed.netloc.split(":")
+    require(
+        len(netloc_parts) == 1 or (len(netloc_parts) == 2 and netloc_parts[1] == "443"),
+        "GitHub OIDC request URL is invalid",
+    )
+    host = netloc_parts[0].lower()
+    require(
+        parsed.hostname == host
+        and len(host) <= 253
+        and host.endswith(OIDC_HOST_SUFFIX)
+        and parsed.path.startswith("/"),
+        "GitHub OIDC request URL is invalid",
+    )
+    prefix = host[: -len(OIDC_HOST_SUFFIX)]
+    require(
+        prefix != "" and all(_DNS_LABEL_RE.fullmatch(label) is not None for label in prefix.split(".")),
+        "GitHub OIDC request URL is invalid",
+    )
+    normalized_netloc = f"{host}:443" if len(netloc_parts) == 2 else host
+    audience_query = urllib.parse.urlencode({"audience": AUDIENCE})
+    query = f"{parsed.query}&{audience_query}" if parsed.query else audience_query
+    return urllib.parse.urlunsplit(("https", normalized_netloc, parsed.path, query, ""))
+
+
+def _parse_utc_timestamp(value):
+    require(single_line(value), "AssumeRoleWithWebIdentity returned incomplete credentials")
+    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        raise AuthError("AssumeRoleWithWebIdentity returned incomplete credentials") from None
+    require(parsed.tzinfo is not None, "AssumeRoleWithWebIdentity returned incomplete credentials")
+    return parsed.astimezone(timezone.utc)
 
 
 def escape_command_value(value):
@@ -100,8 +176,9 @@ def _text(node, path):
     return found.text if found is not None and found.text is not None else ""
 
 
-def run(env, opener=None, out=sys.stdout):
+def run(env, opener=None, out=sys.stdout, now_fn=None):
     opener = opener or default_opener()
+    now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
     require(env.get("GITHUB_REF") == REF, "DEV E2E runs only on refs/heads/develop")
     require(env.get("AWS_REGION") == REGION, "DEV E2E authentication requires the DEV region")
@@ -136,12 +213,10 @@ def run(env, opener=None, out=sys.stdout):
     require(request_url != "" and request_token != "",
             "GitHub OIDC is not available (the job needs id-token: write)")
     mask(request_token, out)
-    parsed = urllib.parse.urlsplit(request_url)
-    require(parsed.scheme == "https" and parsed.hostname and single_line(request_url),
-            "GitHub OIDC request URL is invalid")
-    separator = "&" if parsed.query else "?"
+    require(single_line(request_token), "GitHub OIDC request token is invalid")
+    oidc_url = validate_oidc_request_url(request_url)
     oidc_request = urllib.request.Request(
-        request_url + separator + urllib.parse.urlencode({"audience": AUDIENCE}),
+        oidc_url,
         headers={"Authorization": f"bearer {request_token}", "Accept": "application/json"},
     )
     try:
@@ -207,6 +282,8 @@ def run(env, opener=None, out=sys.stdout):
             and _text(result, f"{STS_NS}SubjectFromWebIdentityToken") == subject
             and _text(result, f"{STS_NS}Audience") == AUDIENCE,
             "AWS principal is not the dedicated DEV E2E role session")
+    expiration = _parse_utc_timestamp(_text(result, f"{STS_NS}Credentials/{STS_NS}Expiration"))
+    require(expiration > now_fn(), "AssumeRoleWithWebIdentity returned expired credentials")
 
     directory = Path(target).parent
     try:

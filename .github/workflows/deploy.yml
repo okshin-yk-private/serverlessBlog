@@ -33,6 +33,7 @@ on:
       - 'scripts/ci/deploy-base.sh'
       - 'scripts/ci/verify-public-contract.sh'
       - 'scripts/ci/verify_public_contract.py'
+      - 'scripts/ci/dev_e2e_auth.py'
       - '.github/workflows/deploy.yml'
       - '.github/actions/cache-astro-images/**'
       - 'tests/e2e/**'
@@ -1331,10 +1332,34 @@ jobs:
         env:
           AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/dev-e2e-aws/credentials
         run: |
-          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+          set -o pipefail
+          for name in $(compgen -e); do
+            case "$name" in
+              AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE) ;;
+              AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)
+                unset "$name" ;;
+            esac
+          done
           EXPECTED_ACCOUNT=$(sed -n 's/^DEV_ACCOUNT = "\([0-9]\{12\}\)"$/\1/p' scripts/rotate_dev_access.py)
           EXPECTED="arn:aws:sts::${EXPECTED_ACCOUNT}:assumed-role/${DEV_E2E_ROLE_NAME}/GitHubActions-E2E-DEV-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          if ! ACTUAL=$(aws sts get-caller-identity --query Arn --output text 2>/dev/null); then
+          if ! ACTUAL=$(
+            aws sts get-caller-identity --query Arn --output text 2>/dev/null \
+            | python3 -I -c '
+          import sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if not raw:
+              sys.exit(2)
+          try:
+              text = raw.decode("utf-8")
+          except UnicodeDecodeError:
+              sys.exit(3)
+          if any(ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f or c in ("\u2028", "\u2029") for c in text):
+              sys.exit(3)
+          sys.stdout.buffer.write(raw)
+          '
+          ); then
             echo "❌ Could not confirm the AWS principal"
             exit 1
           fi
@@ -1344,31 +1369,46 @@ jobs:
           fi
           echo "✓ AWS principal is the dedicated DEV E2E role session"
 
-      # 取得失敗・空値・None・改行や制御文字を含む値 (末尾の改行を含む) は、マスク指示と
-      # 出力より前に失敗にする (以前は空文字に置き換えて先へ進んでいた)。値は1行に限る
-      # ので GITHUB_OUTPUT に別の行を足せない。AWS CLI のエラー (主体の ARN を含みうる)
-      # は出力しない。
+      # 取得失敗・空値・None・NUL や改行など制御文字を含む値 (末尾の改行を含む) は、
+      # シェル変数へ格納したりマスク指示・出力を行う前に生バイトで失敗にする (以前は空文字に
+      # 置き換えて先へ進んでいた)。値は1行に限るので GITHUB_OUTPUT に別の行を足せない。
+      # AWS CLI のエラー (主体の ARN を含みうる) は出力しない。
       - name: Get DEV environment config from SSM
         id: config
         env:
           AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/dev-e2e-aws/credentials
         run: |
-          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+          set -o pipefail
+          for name in $(compgen -e); do
+            case "$name" in
+              AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE) ;;
+              AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)
+                unset "$name" ;;
+            esac
+          done
           read_parameter() {
             local value
-            # 末尾の x で値の末尾の改行を $(...) に削らせない。CLI が足す改行1つだけを外す。
-            if ! value=$(aws ssm get-parameter --name "/serverless-blog/dev/$1" "${@:2}" --query "Parameter.Value" --output text 2>/dev/null && printf x); then
-              echo "❌ Could not read SSM parameter $1" >&2
-              return 1
-            fi
-            value="${value%x}"
-            value="${value%$'\n'}"
-            if [ -z "$value" ] || [ "$value" == "None" ]; then
-              echo "❌ SSM parameter $1 is empty" >&2
-              return 1
-            fi
-            if [[ "$value" == *[[:cntrl:]]* ]]; then
-              echo "❌ SSM parameter $1 is not a single line" >&2
+            # NUL を含む制御文字と末尾の改行は、シェル変数に入る前に生バイトで検査する。
+            # AWS CLI (--output text) が末尾に付ける改行1つだけを外し、値側の改行や空値・None を拒否する。
+            if ! value=$(
+              aws ssm get-parameter --name "/serverless-blog/dev/$1" "${@:2}" --query "Parameter.Value" --output text 2>/dev/null \
+              | python3 -I -c '
+          import sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if not raw or raw == b"None":
+              sys.exit(2)
+          try:
+              text = raw.decode("utf-8")
+          except UnicodeDecodeError:
+              sys.exit(3)
+          if any(ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f or c in ("\u2028", "\u2029") for c in text):
+              sys.exit(3)
+          sys.stdout.buffer.write(raw)
+          '
+            ); then
+              echo "❌ Could not read a valid single-line SSM parameter $1" >&2
               return 1
             fi
             printf '%s' "$value"
@@ -1381,11 +1421,16 @@ jobs:
           BASIC_USER=$(read_parameter basic-auth/username) || exit 1
           BASIC_PASS=$(read_parameter basic-auth/password --with-decryption) || exit 1
 
-          mask "$BASIC_USER"
-          mask "$BASIC_PASS"
-          # % を含まない値はそのまま登録される (含む場合は上の符号化した登録が有効)
-          echo "::add-mask::$BASIC_USER"
-          echo "::add-mask::$BASIC_PASS"
+          if [[ "$BASIC_USER" == *%* ]]; then
+            mask "$BASIC_USER"
+          else
+            echo "::add-mask::$BASIC_USER"
+          fi
+          if [[ "$BASIC_PASS" == *%* ]]; then
+            mask "$BASIC_PASS"
+          else
+            echo "::add-mask::$BASIC_PASS"
+          fi
           if [ -n "$BASIC_USER" ] && [ -n "$BASIC_PASS" ]; then
             # Basic ヘッダーの符号化値もマスクする (ログに出さない前提の多重防御)
             echo "::add-mask::$(printf '%s:%s' "$BASIC_USER" "$BASIC_PASS" | base64 | tr -d '\n')"
@@ -1412,8 +1457,6 @@ jobs:
 
           mask "$E2E_ADMIN_EMAIL"
           mask "$E2E_ADMIN_PASSWORD"
-          echo "::add-mask::$E2E_ADMIN_EMAIL"
-          echo "::add-mask::$E2E_ADMIN_PASSWORD"
 
           echo "base_url=$BASE_URL" >> $GITHUB_OUTPUT
           echo "basic_user=$BASIC_USER" >> $GITHUB_OUTPUT
@@ -1496,22 +1539,51 @@ jobs:
         # SSM / Cognito のエラーは生の stderr を出さず固定文で失敗させる。
         # disabled 用の権限 (pool ID 読取と AdminGetUser) は disabled の間だけ付ける。
         run: |
-          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+          set -o pipefail
+          for name in $(compgen -e); do
+            case "$name" in
+              AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE) ;;
+              AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)
+                unset "$name" ;;
+            esac
+          done
           remove_credentials() {
             if [ -n "${AWS_SHARED_CREDENTIALS_FILE:-}" ]; then rm -f -- "$AWS_SHARED_CREDENTIALS_FILE"; fi
           }
           trap remove_credentials EXIT
-          if ! POOL_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text 2>/dev/null && printf x); then
-            echo "❌ Could not read the DEV Cognito user pool id"
+          if ! POOL_ID=$(
+            aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text 2>/dev/null \
+            | python3 -I -c '
+          import re, sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if not raw or raw == b"None":
+              sys.exit(2)
+          try:
+              text = raw.decode("ascii")
+          except UnicodeDecodeError:
+              sys.exit(3)
+          if re.fullmatch(r"[A-Za-z0-9_-]{1,55}", text) is None:
+              sys.exit(3)
+          sys.stdout.buffer.write(raw)
+          '
+          ); then
+            echo "❌ Could not read a valid DEV Cognito user pool id"
             exit 1
           fi
-          POOL_ID="${POOL_ID%x}"
-          POOL_ID="${POOL_ID%$'\n'}"
-          if ! [[ "$POOL_ID" =~ ^[A-Za-z0-9_-]{1,55}$ ]] || [ "$POOL_ID" == "None" ]; then
-            echo "❌ DEV Cognito user pool id is empty or invalid"
-            exit 1
-          fi
-          if ! ENABLED=$(aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text 2>/dev/null); then
+          if ! ENABLED=$(
+            aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text 2>/dev/null \
+            | python3 -I -c '
+          import sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if raw != b"False":
+              sys.exit(2)
+          sys.stdout.buffer.write(raw)
+          '
+          ); then
             echo "❌ Could not read the DEV E2E admin state"
             exit 1
           fi

@@ -85,6 +85,8 @@ trust は従来の `StringLike` を **置換** する。新旧の併存、別 Al
 
 ## 4. workflow 側の検査（`.github/workflows/deploy.yml`）
 
+- `on.push.paths` に `scripts/ci/dev_e2e_auth.py` を含め、認証補助の単独変更でも `develop` push で DEV Deploy と E2E が実行されるようにする
+  （`scripts/ci/weekly_release.py` の判定や PRD 配信動作は変えない）。
 - `detect-changes` の冒頭で、DEV の `workflow_dispatch` を `refs/heads/develop` 以外から拒否する。別 ref で Apply や
   配信を済ませた後で `dev-e2e` の E2E だけが止まる状態を作らない。PRD は従来どおり `main` 限定。
 - E2E job は `environment: dev-e2e`、job ID・名前・依存・公開/管理テストの順序・成果物・summary は従来どおり。
@@ -93,33 +95,42 @@ trust は従来の `StringLike` を **置換** する。新旧の併存、別 Al
   `<DEV_ACCOUNT_ID>` はリポジトリ内の既存定数 `scripts/rotate_dev_access.py` の `DEV_ACCOUNT` から読む（新しい識別子を
   workflow に書かない）。旧 `AWS_ROLE_ARN`、repo 変数、静的キーへのフォールバックはない。
 - `Assume dedicated DEV E2E role (GitHub OIDC)`: `scripts/ci/dev_e2e_auth.py`（Python 標準ライブラリのみ）で引き受ける。
-  `aws-actions/configure-aws-credentials` はこのジョブでは使わない。固定版（v6.3.1）は成功時に `AssumedRoleId`
+  `aws-actions/configure-aws-credentials` はこのジョブでは使わない。固定版（v6.3.1 で確認したように）は成功時に `AssumedRoleId`
   （ロール固有 ID とセッション名）を info ログに出し、マスクの対象外である。また OIDC の要求トークンが無いと SDK 既定の
   資格情報探索や `WEB_IDENTITY_TOKEN_FILE` 経由の別経路へ進む。補助スクリプトは次だけを行う。
   - `ACTIONS_ID_TOKEN_REQUEST_URL` / `_TOKEN`（`id-token: write`）が無ければ失敗する。環境変数のキー、トークンファイル、
     プロファイル、インスタンスメタデータなど他の認証元は見ない。STS 呼び出しは署名なしの `AssumeRoleWithWebIdentity`。
+  - 初回 OIDC 要求の前に、`ACTIONS_ID_TOKEN_REQUEST_URL` が正規の HTTPS URL であり、ホストが
+    `*.actions.githubusercontent.com`（DNS ラベル境界・最大 253 文字）、標準ポート（明示時は `:443` のみ）、
+    `/` 始まりのパス、印字可能 ASCII のみであることを検証する（特定の 1 ホストやパス、`iss` との同一は仮定しない）。
+    userinfo・`#` fragment・`\`・制御文字・非標準ポート・想定外ホストは外部呼出し 0 件で拒否する。`request_token` の制御文字も
+    同様に拒否する。`OpenerDirector` は HTTPS のみ（`ProxyHandler` 除外・リダイレクト禁止）で構成し、プロキシ環境変数による
+    迂回を防ぐ。
   - 呼び出し前に ref、専用 ARN、トークンの `aud`（`sts.amazonaws.com`）・`iss`・`sub`・`ref`・`environment`・
     `repository`・run / attempt を照合する（署名検証は STS が行う。これは事前の取り違え検出）。
   - セッション名 `GitHubActions-E2E-DEV-<run_id>-<run_attempt>`、1800 秒。応答の assumed-role ARN・
-    `AssumedRoleId` の末尾・`SubjectFromWebIdentityToken`・`Audience` を照合する。
+    `AssumedRoleId` の末尾・`SubjectFromWebIdentityToken`・`Audience`・`Expiration`（現在時刻より後）を照合する。
   - 識別子と秘密値（アカウント、要求トークン、JWT、アクセスキー、セッショントークン、ARN、`AssumedRoleId`）は
     `%` などを符号化して `::add-mask::` に登録し、表示するのは固定文だけ（HTTP / STS のエラー本文は出さない）。
     リダイレクトは追わない。
   - 一時認証情報は GitHub の環境変数（`GITHUB_ENV`）に書かず、`$RUNNER_TEMP/dev-e2e-aws/credentials`（ディレクトリ 0700、
     ファイル 0600、既存なら失敗）の `dev-e2e` プロファイルにだけ書く。ジョブ env の `AWS_SHARED_CREDENTIALS_FILE`、
     `AWS_PROFILE=dev-e2e`、`AWS_CONFIG_FILE=/dev/null`、`AWS_EC2_METADATA_DISABLED=true` で AWS CLI にこのファイルだけを使わせ、
-    AWS を使う各ステップは環境変数のキー類を unset する。
+    AWS を使う各ステップは許可リスト 5 変数（`AWS_REGION`、`AWS_CONFIG_FILE`、`AWS_PROFILE`、`AWS_EC2_METADATA_DISABLED`、
+    `AWS_SHARED_CREDENTIALS_FILE`）以外の `AWS_*`（`AWS_ENDPOINT_URL*` や `AWS_CA_BUNDLE` を含む）、`ACTIONS_ID_TOKEN_*`、
+    プロキシ・CA 上書き変数を `unset` する。
   - enabled は config ステップの最後に、disabled は検査ステップの終了時にファイルを消す。最後の
     `Remove DEV E2E AWS credentials`（`always()`）も消す。
-- `Verify AWS principal is the dedicated DEV E2E role`: `sts get-caller-identity` の ARN が
-  `arn:aws:sts::<DEV_ACCOUNT_ID>:assumed-role/serverless-blog-dev-e2e/<今回のセッション名>` と完全一致することを確認し、
-  主体・アカウント・CLI のエラーは出力しない。
-- SSM はパラメータごとの `get-parameter` のみ。取得失敗・空値・`None`・改行や制御文字を含む値（末尾の改行を含む）は、
-  マスク指示と `GITHUB_OUTPUT` より前に config ステップを失敗させ、出力を書かない。値は1行に限るので出力に別の行を
-  足せない。マスクは `%` を `%25` に符号化して登録する。AWS CLI の stderr は出さない。
-- disabled の検査は pool ID も同じく1行・Cognito の pool ID に使える文字（英数字、`_`、`-`、55文字以内）だけかを
-  `AdminGetUser` の前に確かめる。SSM / Cognito のエラーは固定文で失敗させ、`Enabled=False` の明示確認と
-  未実施の明記は従来どおり。
+- `Verify AWS principal is the dedicated DEV E2E role`: `sts get-caller-identity` の出力を生バイトで検査（NUL・制御文字・空値を
+  シェル代入前に拒否）した上で、ARN が `arn:aws:sts::<DEV_ACCOUNT_ID>:assumed-role/serverless-blog-dev-e2e/<今回のセッション名>` と
+  完全一致することを確認し、主体・アカウント・CLI のエラーは出力しない。
+- SSM はパラメータごとの `get-parameter` のみ。取得失敗・空値・`None`・NUL を含む制御文字・改行を含む値（末尾の改行を含む。
+  CLI が付与する末尾 1 個の改行のみを除去して値側の改行と区別）は、シェル変数へ格納する前かつマスク指示と `GITHUB_OUTPUT` より前に
+  生バイト検査（`python3 -I`）で失敗させ、出力を書かない。値は 1 行に限るので出力に別の行を足せない。マスクは `%` を `%25` に
+  符号化して重複なく登録する。AWS CLI の stderr は出さない。
+- disabled の検査は pool ID も同じくシェル変数へ格納する前に生バイト検査（NUL・制御文字・非 ASCII を拒否、1 行かつ Cognito の
+  pool ID に使える文字 `[A-Za-z0-9_-]{1,55}` のみ）を `AdminGetUser` の前に確かめる。`AdminGetUser` の応答も生バイトで `False` を
+  確認してから処理し、SSM / Cognito のエラーは生 stderr を出さず固定文で失敗させ、`Enabled=False` の明示確認と未実施の明記は従来どおり。
 - Public / Admin の Playwright 実行前に、そのシェルから `AWS_*` の全変数（認証情報、プロファイル、ファイルの場所、
   リージョン）と `ACTIONS_ID_TOKEN_REQUEST_*` を外す。enabled ではその時点で一時認証情報のファイルも消えている。
 
@@ -148,8 +159,8 @@ trust は従来の `StringLike` を **置換** する。新旧の併存、別 Al
 | 0 所有者確認 | 旧ロールの管理元・担当者と SSO 復旧担当を特定し、既存 trust を再現可能な形で保存する。切替中の DEV push / dispatch と旧 run の再実行を止める合意を取る。 |
 | 1 旧 trust の縮小 | 旧ロール1件の trust だけを `sub` 完全一致へ置換し、読み戻してワイルドカードの消滅を確認する。provider・付与ポリシー・他ロールは不変。この期間は E2E を走らせない（旧定義の E2E はまだ管理者）。既発行セッションは trust 更新では失効しないため、期限切れか失効措置を確認する。 |
 | 2 新設 | 承認された管理元で `serverless-blog-dev-e2e` とモード別ポリシー、`dev-e2e` 環境（develop 限定）と `AWS_DEV_E2E_ROLE_ARN` を作る。provider 新設・アプリ Terraform・SSM 更新はしない。承認後に正負の引受テストを行う。 |
-| 3 repo 切替 | この変更（workflow・テスト・文書）を develop に入れる。他の差分がなければ E2E 以外の infra / frontend / astro は skip になる。 |
-| 4 完了確認 | 統合 SHA の push で E2E が新ロールで動くことを確認する。この差分だけでは infra / frontend / astro と CI の DEV Plan は通常 skip されるため、6用途が旧ロールで動くことはそれぞれの実行（別の対象変更の push や PR の Plan）で別途確認する。CloudTrail でセッション名（run / attempt）・時間・対象を突合する。E2E から旧ロール、旧 `dev` から新ロール、非 develop / タグから新ロールが拒否されることを確認する。enabled は Public / Admin / 認証済み一覧の成功と SSM 5件、disabled は管理者2件の取得なし・`Enabled=false`・Admin 未実施。 |
+| 3 repo 切替 | この変更（workflow・スクリプト・テスト・文書）を `develop` 向け PR へ入れ、`merge_group` を経て取り込む。`scripts/ci/*` と `tests/config/*` を含むため、`ci-secure.yml`（`scripts/ci/detect-changes.sh ci`）は `terraform=true`・`go=true`・`astro=true`・`admin=true` を返し、同一 repo の `develop` 向け PR と `merge_group` では前提ジョブ成功時に旧 `dev` ロールを使う `terraform-plan-dev` が必須実行される（手順 1 の旧 trust 置換を先に済ませておく必要がある）。一方、`develop` への統合 push（`deploy.yml` の `scripts/ci/detect-changes.sh deploy`）では 11 パスすべてが Apply・配信コンポーネントの対象外（`infrastructure=false`・`admin=false`・`astro=false`）となり、infra / admin / astro の Apply・配信ジョブは skip されて `post-deploy-e2e-dev` だけが実行される。 |
+| 4 完了確認 | PR / `merge_group` で 6 用途のうち DEV Plan が縮小後の旧 `dev` ロールで成功し、統合 SHA の `develop` push で E2E が新 `dev-e2e` ロールで成功することを確認する。push 後の DEV Apply・Admin build/deploy・Astro build/deploy（残り 5 用途）はこの差分だけでは skip されるため、対象パスの変更 push（または `develop` 上の `workflow_dispatch`）で別途確認する。CloudTrail でセッション名（run / attempt）・時間・対象を突合する。E2E から旧ロール、旧 `dev` から新ロール、非 develop / タグから新ロールが拒否されることを確認する。enabled は Public / Admin / 認証済み一覧の成功と SSM 5件、disabled は管理者2件の取得なし・`Enabled=false`・Admin 未実施。 |
 
 ## 7. 復旧（管理者ロールに戻さない）
 
