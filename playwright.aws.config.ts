@@ -96,6 +96,10 @@ export default defineConfig({
 
   // リトライ設定（実AWS環境では1回リトライ）
   retries: process.env.CI ? 1 : 0,
+  // 管理 E2E の required 実行 (deploy.yml の Admin ステップ・手元の required) では、
+  // 初回の 401 やログイン失敗を retry の成功で隠さない。retry は診断のために残し、
+  // 失敗した試行が 1 回でもあれば実行全体を失敗にする (safeReporter も同じ判定)。
+  failOnFlakyTests: process.env.E2E_ADMIN_API_CHECK === 'required',
 
   // ワーカー数（CI環境では1、ローカルでは並列実行）
   workers: process.env.CI ? 1 : undefined,

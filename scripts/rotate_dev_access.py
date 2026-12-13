@@ -12,6 +12,7 @@ only a normal deploy that carries a new reviewed sign-in approval may.
 import argparse
 import base64
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -39,10 +40,14 @@ E2E_SSM_PASSWORD = "module.auth.aws_ssm_parameter.e2e_admin_password[0]"
 E2E_SSM_EMAIL = "module.auth.aws_ssm_parameter.e2e_admin_email[0]"
 E2E_ADDRESSES = (E2E_PASSWORD, E2E_USER, E2E_MEMBERSHIP, E2E_SSM_PASSWORD, E2E_SSM_EMAIL)
 # Reviewed, one-shot approval for moving the disabled E2E user to enabled
-# (terraform/environments/dev/main.tf). Only a plan that records a NEW approval
-# value may re-enable; an unchanged approval never re-authorizes a later disable.
+# (terraform/environments/dev/main.tf), formatted "<UTC issue time> <reason>".
+# Only a plan that records a NEWER approval may re-enable, and only while the
+# user has not changed since the approval was issued; an unchanged, older,
+# deleted or lost approval never re-authorizes a later disable.
 E2E_SIGN_IN_APPROVAL = "terraform_data.e2e_admin_sign_in_approval"
 APPROVAL_WRITES = (["create"], ["update"], ["delete", "create"], ["create", "delete"])
+APPROVAL_FORMAT = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) [0-9a-z][0-9a-z-]{2,63}")
+APPROVAL_CLOCK_SKEW_SECONDS = 300
 USER_POOL = "module.auth.aws_cognito_user_pool.main"
 # Anchored on this file: the Deploy workflow runs the deploy script (and so this
 # helper) from terraform/environments/dev, prepare/verify run from the repo root.
@@ -290,13 +295,62 @@ def changed_keys(change):
     return {key for key in keys if before.get(key) != after.get(key) or unknown.get(key)}
 
 
-def approval_recorded(change):
-    """True only when this plan writes a new, non-empty approval value."""
-    if not change or change.get("actions") not in APPROVAL_WRITES:
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def approval_issued_at(value):
+    """Issue time of a '<UTC time> <reason>' approval, or None when malformed."""
+    match = APPROVAL_FORMAT.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def provider_time(value):
+    """An RFC 3339 timestamp from provider state, or None when absent or without a zone."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def check_approval_history(approval):
+    """The approval record is a monotonic ledger: never deleted, never moved back."""
+    if not approval:
+        return
+    actions = approval.get("actions") or []
+    require("delete" not in actions or "create" in actions,
+            "The E2E sign-in approval record must not be deleted")
+    before, after = approval.get("before") or {}, approval.get("after") or {}
+    if actions in APPROVAL_WRITES and before.get("input") is not None:
+        previous, issued = approval_issued_at(before.get("input")), approval_issued_at(after.get("input"))
+        require(previous is not None and issued is not None and issued > previous,
+                "The E2E sign-in approval must move to a newer issue time, never back")
+
+
+def approval_consumable(approval, user_before):
+    """True only when this plan records a new approval the user has not outlived.
+
+    Bound to the existing target: the user's refreshed last-modified time must not
+    be later than the approval's issue time, so an enable that was interrupted
+    before its record was saved, an emergency disable, a lost record or an older
+    value all need a newly issued approval.
+    """
+    if not approval or approval.get("actions") not in APPROVAL_WRITES:
         return False
-    before, after = change.get("before") or {}, change.get("after") or {}
-    value = after.get("input")
-    return isinstance(value, str) and bool(value.strip()) and value != before.get("input")
+    if (approval.get("after_unknown") or {}).get("input"):
+        return False
+    issued = approval_issued_at((approval.get("after") or {}).get("input"))
+    modified = provider_time(user_before.get("last_modified_date"))
+    return (issued is not None and modified is not None and modified <= issued and
+            (issued - utc_now()).total_seconds() <= APPROVAL_CLOCK_SKEW_SECONDS)
 
 
 def guard_e2e_plan(plan, mode):
@@ -305,9 +359,11 @@ def guard_e2e_plan(plan, mode):
     Terraform never writes the E2E password parameter after creation in any mode:
     it must stay no-op (tag-only updates allowed), so it is neither rewritten nor
     deleted/recreated. normal: the generator is kept and the user may only move
-    to the intended sign-in state; disabled -> enabled additionally needs a new
-    reviewed approval in the same plan, while enabled -> enabled and any move to
-    disabled need none. rotation: the generator is replaced and the existing
+    to the intended sign-in state; disabled -> enabled additionally needs a newer
+    reviewed approval in the same plan, issued after the user's last change, and
+    must be the plan's only change besides that approval, while enabled -> enabled
+    and any move to disabled need none. The approval record is never deleted or
+    moved back to an older issue time. rotation: the generator is replaced and the existing
     user's password is updated in place; sync-e2e later overwrites the same SSM
     parameter. targeted: E2E resources may be absent, and must be no-op when
     present. rotation and targeted plans never re-enable the user or record an
@@ -315,17 +371,21 @@ def guard_e2e_plan(plan, mode):
     """
     require(mode in ("normal", "rotation", "targeted"), "Unknown E2E plan guard mode")
     families = {address.rsplit("[", 1)[0] for address in (*E2E_ADDRESSES, E2E_SIGN_IN_APPROVAL)}
-    changes, approval = {}, None
+    changes, approval, others = {}, None, set()
     for item in plan.get("resource_changes", []):
         address = item.get("address", "")
-        if address.split("[", 1)[0] in families:
-            require(address in (*E2E_ADDRESSES, E2E_SIGN_IN_APPROVAL) and address not in changes and
-                    not (address == E2E_SIGN_IN_APPROVAL and approval is not None),
-                    "Unexpected E2E resource instance in plan; target is ambiguous")
-            if address == E2E_SIGN_IN_APPROVAL:
-                approval = item.get("change") or {}
-            else:
-                changes[address] = item.get("change") or {}
+        if address.split("[", 1)[0] not in families:
+            if (item.get("change") or {}).get("actions") != ["no-op"]:
+                others.add(address)
+            continue
+        require(address in (*E2E_ADDRESSES, E2E_SIGN_IN_APPROVAL) and address not in changes and
+                not (address == E2E_SIGN_IN_APPROVAL and approval is not None),
+                "Unexpected E2E resource instance in plan; target is ambiguous")
+        if address == E2E_SIGN_IN_APPROVAL:
+            approval = item.get("change") or {}
+        else:
+            changes[address] = item.get("change") or {}
+    check_approval_history(approval)
     if mode != "normal":
         require(approval is None or approval.get("actions") == ["no-op"],
                 "Only a normal deploy may record an E2E sign-in approval")
@@ -355,18 +415,30 @@ def guard_e2e_plan(plan, mode):
             "Planned E2E sign-in state differs from the intended state")
     if before.get("enabled") is not True and after.get("enabled") is True:
         # A disabled (or unknown) user may become enabled only through a reviewed,
-        # one-shot approval recorded in this same normal plan. An unchanged
-        # approval cannot re-enable a user disabled later (e.g. in an emergency).
+        # one-shot approval recorded in this same normal plan and issued after the
+        # user's last change. An unchanged approval cannot re-enable a user disabled
+        # later (e.g. in an emergency), and neither can a recreated or older one.
         require(mode == "normal", "Only a normal deploy may re-enable the E2E user")
-        require(approval_recorded(approval),
-                "Re-enabling the E2E user needs a new reviewed sign-in approval in the same plan")
+        require(approval_consumable(approval, before),
+                "Re-enabling the E2E user needs a new reviewed sign-in approval in the same plan, "
+                "issued after the user's last change")
+        require(not any(value for key, value in (user.get("after_unknown") or {}).items()
+                        if key not in USER_COMPUTED),
+                "Re-enabling the E2E user must not leave user attributes unknown")
+        # The first transition is reviewed as exactly two changes: enabled false -> true
+        # and the approval. Anything else (a deferred data read, an update, a
+        # replacement, an E2E parameter tag update) stops the deploy before apply.
+        require(not others and all(actions[address] == ["no-op"] for address in E2E_ADDRESSES
+                                   if address != E2E_USER),
+                f"Re-enabling the E2E user must be the plan's only change besides its approval; "
+                f"{len(others)} other change(s): {', '.join(sorted(others)[:5]) or 'E2E resources'}")
     require(not after.get("temporary_password") and "temporary_password" not in changed_keys(user),
             "E2E user must not receive a temporary password")
     user_changes = changed_keys(user) - USER_COMPUTED
     if mode == "normal":
         require(actions[E2E_PASSWORD] == ["no-op"], "Only an explicit rotation may regenerate the E2E password")
         require(actions[E2E_USER] in (["no-op"], ["update"]) and user_changes <= {"enabled"},
-                "A normal deploy may only disable the E2E user, never write its password")
+                "A normal deploy may only change the E2E user's sign-in state, never write its password")
         require(before.get("password") and before.get("password") == after.get("password"),
                 "E2E password is missing from or differs in state; run an explicit rotation instead")
         return

@@ -70,7 +70,9 @@ terraform_private() {
 }
 
 # Every DEV apply stage, including tier-upgrade and the targeted SMS recovery,
-# must not write an older E2E password generation or re-enable the E2E user.
+# must not write an older E2E password generation, and must not re-enable the
+# E2E user unless that normal plan records a newer reviewed approval issued after
+# the user's last change and carries no other change (rotate_dev_access.py).
 # Only the final plan of an explicit rotation may move it to a new generation.
 E2E_GUARD_MODE=normal
 guard_e2e_plan() {

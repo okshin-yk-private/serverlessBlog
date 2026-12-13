@@ -4,6 +4,7 @@ import {
   checkAdminListFromBrowser,
   resolveApiBase,
 } from '../utils/adminAuth';
+import { ADMIN_LOGIN_LIST_ANNOTATION } from '../utils/safeReporter';
 
 /**
  * 管理画面認証フローの最小限E2Eテスト
@@ -81,6 +82,9 @@ test.describe('Admin Authentication - Minimal E2E', () => {
       // 境界が中止したリクエスト (API の転送など) があれば、その種別で先に失敗させる
       await adminLoginPage.assertNoBlockedRequests('the admin API check');
       expect(problem, 'admin API list from the logged-in browser').toBeNull();
+      // 正常ログイン → 画面からの一覧が通った試行だけに付ける印。required の実行は
+      // この印を持つ成功試行が無ければ失敗になる (utils/safeReporter.ts)。
+      test.info().annotations.push({ ...ADMIN_LOGIN_LIST_ANNOTATION });
     }
   });
 

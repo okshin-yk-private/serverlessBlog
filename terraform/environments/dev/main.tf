@@ -65,21 +65,23 @@ module "auth" {
   # deploy.yml の DEV_E2E_ADMIN_SIGN_IN と一致させる (plan ガードが不一致を拒否)。
   # 無効から有効への遷移は、下の承認値を同じ PR で新しい値にしたときだけ許可される。
   e2e_test_user_enabled = true
+  # 承認の記録をユーザー更新より先に行わせる順序制御 (値は前提条件の検査にだけ使う)
+  e2e_sign_in_approval = terraform_data.e2e_admin_sign_in_approval.output
 
   tags = local.common_tags
 }
 
 # E2E テストユーザーを無効から有効へ戻す、レビュー済みの一回限りの承認
-# (scripts/rotate_dev_access.py guard-plan)。この値が state と異なる plan だけが
-# disabled -> enabled を適用できる。適用後は同じ値のままでは再有効化できないため、
-# 後から (緊急時に Terraform 外で) 無効化されたユーザーを通常の Deploy が勝手に
-# 戻すことはない (Deploy はガードで停止する)。再び有効化するときは、理由を
-# レビューしたうえで新しい値に変える。秘密値や環境固有の ID は書かない。
-# depends_on: ユーザーの更新が失敗した apply では承認を記録しない (同じ値で再試行可)。
+# (scripts/rotate_dev_access.py guard-plan)。形式は "<発行時刻 UTC> <理由>"。
+# disabled -> enabled は、同じ normal plan がこの値を前回より新しい発行時刻で記録し、
+# かつ refresh 後のユーザー最終更新時刻が発行時刻以前 (承認後にユーザーが一度も
+# 変更されていない) のときだけ適用できる。承認はユーザー更新より先に記録される
+# (module.auth の e2e_sign_in_approval)。有効化の途中失敗・記録の欠損・緊急無効化・
+# 過去の値への巻き戻しのいずれの後も、同じ値では再有効化できず Deploy はガードで
+# 停止する。再び有効化するときは、理由をレビューしたうえで現在時刻の新しい値に
+# 変える。秘密値や環境固有の ID は書かない。記録の削除はガードが拒否する。
 resource "terraform_data" "e2e_admin_sign_in_approval" {
-  input = "2026-12-13-reenable-after-password-update"
-
-  depends_on = [module.auth]
+  input = "2026-12-13T07:45:00Z reenable-after-password-update"
 }
 
 #------------------------------------------------------------------------------
@@ -149,7 +151,12 @@ module "lambda" {
 
   tags = local.common_tags
 
-  depends_on = [module.database, module.storage, module.auth]
+  # auth は依存先に含めない。user_pool_id / user_pool_arn / user_pool_client_id の
+  # 参照が User Pool と App Client への正確な依存 (作成・破棄順序) を既に作る。
+  # モジュール単位で auth に依存すると、E2E ユーザーの有効化などユーザー更新だけで
+  # このモジュールと下流 (api・cdn・monitoring・codebuild) の data source が apply 時
+  # 読取りに延期され、Lambda・IAM・SQS が unknown 値で更新予定になる。
+  depends_on = [module.database, module.storage]
 }
 
 #------------------------------------------------------------------------------
@@ -203,7 +210,9 @@ module "api" {
 
   tags = local.common_tags
 
-  depends_on = [module.auth, module.lambda]
+  # auth は依存先に含めない。cognito_user_pool_arn の参照が User Pool への正確な
+  # 依存を作る (理由は module "lambda" の depends_on を参照)。
+  depends_on = [module.lambda]
 }
 
 #------------------------------------------------------------------------------

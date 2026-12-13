@@ -810,6 +810,46 @@ run "e2e_user_re_enabled_in_place_without_touching_credentials" {
   }
 }
 
+# Test 36c-36d: e2e_sign_in_approval は順序制御のみ。値を渡しても有効化の結果・資格情報は
+# 変わらず、空の値は前提条件で止まる (承認の内容は rotate_dev_access.py guard-plan が判定)。
+run "e2e_user_re_enabled_after_an_approval_record" {
+  command   = plan
+  state_key = "e2e_sign_in_toggle"
+
+  variables {
+    user_pool_name        = "test-blog-user-pool"
+    environment           = "dev"
+    create_e2e_test_user  = true
+    e2e_test_user_enabled = true
+    e2e_sign_in_approval  = "2026-02-01T00:00:00Z fixture-approval"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == true && aws_ssm_parameter.e2e_admin_password[0].version == 3
+    error_message = "An approval record must only order the update, not change its result"
+  }
+
+  assert {
+    condition     = nonsensitive(aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "An approval record must not change the password"
+  }
+}
+
+run "e2e_blank_sign_in_approval_is_refused" {
+  command   = plan
+  state_key = "e2e_sign_in_toggle"
+
+  variables {
+    user_pool_name        = "test-blog-user-pool"
+    environment           = "dev"
+    create_e2e_test_user  = true
+    e2e_test_user_enabled = true
+    e2e_sign_in_approval  = "   "
+  }
+
+  expect_failures = [aws_cognito_user.e2e_admin]
+}
+
 # =============================================================================
 # E2E credential generations (fictitious local values only)
 # =============================================================================

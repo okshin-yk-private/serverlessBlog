@@ -16,6 +16,7 @@ import {
   toSafeMessage,
 } from '../e2e/utils/safeErrors';
 import SafeReporter, {
+  ADMIN_LOGIN_LIST_ANNOTATION,
   isPurgeableOutputDir,
   requiredAdminRunProblem,
   safeErrorText,
@@ -124,7 +125,7 @@ describe('SafeReporter', () => {
     expectClean(text);
   });
 
-  test('terminal output and summary.json contain pass/fail but no credentials', () => {
+  test('terminal output and summary.json contain pass/fail but no credentials', async () => {
     const outputFile = join(dir, 'playwright-report-aws', 'summary.json');
     const reporter = new SafeReporter({ outputFile });
     const lines: string[] = [];
@@ -164,7 +165,7 @@ describe('SafeReporter', () => {
         } as never
       );
       reporter.onError({ message: PLAYWRIGHT_LIKE_ERROR });
-      reporter.onEnd({
+      await reporter.onEnd({
         status: 'failed',
         startTime: new Date(0),
         duration: 20,
@@ -189,7 +190,7 @@ describe('SafeReporter', () => {
     expect(reporter.printsToStdio()).toBe(true);
   });
 
-  test('purgeOutputDir removes only test-results/aws output dirs (error-context.md)', () => {
+  test('purgeOutputDir removes only test-results/aws output dirs (error-context.md)', async () => {
     const awsDir = join(dir, 'test-results', 'aws');
     const otherDir = join(dir, 'test-results', 'local');
     for (const d of [awsDir, otherDir]) {
@@ -214,7 +215,7 @@ describe('SafeReporter', () => {
         } as never,
         { allTests: () => [] } as never
       );
-      reporter.onEnd({
+      await reporter.onEnd({
         status: 'failed',
         startTime: new Date(0),
         duration: 1,
@@ -377,13 +378,27 @@ describe('SafeReporter summary file lifecycle (per run, no stale content)', () =
     }
   }
 
+  // onEnd は Reporter の契約どおり Promise を返す。結果を待ってから出力を戻す。
+  async function quietAsync<T>(fn: () => Promise<T>): Promise<T> {
+    const log = console.log;
+    const err = console.error;
+    console.log = () => {};
+    console.error = () => {};
+    try {
+      return await fn();
+    } finally {
+      console.log = log;
+      console.error = err;
+    }
+  }
+
   const fakeTest = (project: string) => ({
     parent: { project: () => ({ name: project }) },
     titlePath: () => ['', project, 'x.spec.ts', 'case'],
     location: { file: join(ROOT, 'x.spec.ts'), line: 1 },
   });
 
-  test('the env path wins, a stale file is removed at start, running is written at onBegin', () => {
+  test('the env path wins, a stale file is removed at start, running is written at onBegin', async () => {
     const file = join(dir, 'step', 'admin.json');
     mkdirSync(join(dir, 'step'), { recursive: true });
     writeFileSync(file, 'STALE-MARKER-r5');
@@ -413,7 +428,7 @@ describe('SafeReporter summary file lifecycle (per run, no stale content)', () =
     expect(
       (globalThis as Record<symbol, unknown>)[SELECTED_PROJECTS_KEY]
     ).toEqual(['admin-chromium']);
-    quiet(() =>
+    await quietAsync(() =>
       reporter.onEnd({
         status: 'passed',
         startTime: new Date(0),
@@ -426,13 +441,13 @@ describe('SafeReporter summary file lifecycle (per run, no stale content)', () =
     expect(existsSync(join(dir, 'ignored.json'))).toBe(false);
   });
 
-  test('labels and run ids are only accepted in a safe shape', () => {
+  test('labels and run ids are only accepted in a safe shape', async () => {
     const file = join(dir, 'label.json');
     process.env[SUMMARY_FILE_ENV] = file;
     process.env[SUMMARY_LABEL_ENV] = `admin ${ENV.TEST_ADMIN_PASSWORD}`;
     process.env.GITHUB_RUN_ID = 'not-a-number';
     const reporter = new SafeReporter();
-    quiet(() =>
+    await quietAsync(() =>
       reporter.onEnd({
         status: 'failed',
         startTime: new Date(0),
@@ -498,39 +513,122 @@ describe('E2E_ADMIN_API_CHECK=required: the admin project must actually run and 
   const t = (
     project: string,
     status: 'passed' | 'failed' | 'skipped' | 'timedOut' | 'interrupted',
-    title = 'login',
-    location = 'tests/e2e/specs/admin-auth.spec.ts:35'
-  ) => ({ project, title, location, status });
+    adminCheck = false
+  ) => ({ project, status, adminCheck });
+  const LIST = t('admin-chromium', 'passed', true);
 
-  test('no run, a skip or no pass is a problem; a retry that passes is not', () => {
+  test('no run, a skip, any failed attempt or a missing login-and-list mark is a problem', () => {
     expect(requiredAdminRunProblem([])).toContain('no admin-chromium test ran');
-    expect(requiredAdminRunProblem([t('chromium', 'passed')])).toContain(
+    expect(requiredAdminRunProblem([t('chromium', 'passed', true)])).toContain(
       'no admin-chromium test ran'
     );
     expect(
-      requiredAdminRunProblem([
-        t('admin-chromium', 'passed'),
-        t('admin-chromium', 'skipped', 'other'),
-      ])
+      requiredAdminRunProblem([LIST, t('admin-chromium', 'skipped')])
     ).toContain('skipped');
-    expect(requiredAdminRunProblem([t('admin-chromium', 'failed')])).toContain(
-      'no admin-chromium test passed'
+    // 初回の 401・ログイン失敗を retry の成功で隠さない
+    for (const failed of ['failed', 'timedOut', 'interrupted'] as const) {
+      expect(
+        requiredAdminRunProblem([t('admin-chromium', failed), LIST])
+      ).toContain('attempt failed');
+    }
+    // 負のテストだけ (grep・絞り込み) や印の無い成功では、画面一覧が未実施
+    expect(requiredAdminRunProblem([t('admin-chromium', 'passed')])).toContain(
+      'login-and-list'
     );
     expect(
       requiredAdminRunProblem([
-        t('admin-chromium', 'failed'),
+        t('admin-chromium', 'passed'),
         t('admin-chromium', 'passed'),
       ])
-    ).toBeNull();
+    ).toContain('login-and-list');
+    // 印は成功した試行にだけ意味がある
     expect(
       requiredAdminRunProblem([
-        t('admin-chromium', 'passed'),
-        t('admin-chromium', 'passed', 'invalid credentials', 'x.spec.ts:87'),
+        t('admin-chromium', 'passed', false),
+        t('chromium', 'passed', true),
       ])
+    ).toContain('login-and-list');
+    expect(requiredAdminRunProblem([LIST])).toBeNull();
+    expect(
+      requiredAdminRunProblem([LIST, t('admin-chromium', 'passed')])
     ).toBeNull();
   });
 
-  test('onEnd overrides a passed result, records why, and keeps credentials out', () => {
+  test('onTestEnd records the mark only from a passed attempt that carries it', () => {
+    const reporter = new SafeReporter();
+    const tests = (reporter as unknown as { tests: { adminCheck: boolean }[] })
+      .tests;
+    const mark = [{ type: 'e2e-admin-check', description: 'login-and-list' }];
+    const testCase = (annotations: unknown[]) =>
+      ({
+        parent: { project: () => ({ name: 'admin-chromium' }) },
+        titlePath: () => ['', 'admin-chromium', 'admin-auth.spec.ts', 'login'],
+        location: { file: join(ROOT, 'admin-auth.spec.ts'), line: 1 },
+        annotations,
+      }) as never;
+    const log = console.log;
+    console.log = () => {};
+    try {
+      for (const [status, resultMarks, testMarks] of [
+        ['passed', mark, []],
+        ['passed', [], mark],
+        ['failed', mark, mark],
+        ['passed', [{ type: 'e2e-admin-check', description: 'other' }], []],
+        ['passed', [], []],
+      ] as const) {
+        reporter.onTestEnd(testCase([...testMarks]), {
+          status,
+          errors: [],
+          retry: 0,
+          duration: 1,
+          annotations: [...resultMarks],
+        } as never);
+      }
+    } finally {
+      console.log = log;
+    }
+    expect(tests.map((x) => x.adminCheck)).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
+    expect(ADMIN_LOGIN_LIST_ANNOTATION).toEqual(mark[0]);
+  });
+
+  test('the spec marks only the logged-in browser list check, after it passed', () => {
+    const spec = readFileSync(
+      resolve(ROOT, 'tests/e2e/specs/admin-auth.spec.ts'),
+      'utf8'
+    );
+    const marks = spec.match(/\.\.\.ADMIN_LOGIN_LIST_ANNOTATION/g) ?? [];
+    expect(marks).toHaveLength(1);
+    const check = spec.indexOf(
+      "expect(problem, 'admin API list from the logged-in browser').toBeNull();"
+    );
+    const mark = spec.indexOf(
+      'test.info().annotations.push({ ...ADMIN_LOGIN_LIST_ANNOTATION });'
+    );
+    expect(check).toBeGreaterThan(0);
+    expect(mark).toBeGreaterThan(check);
+    // 成功テストの中 (invalid credentials テストより前) にだけある
+    expect(mark).toBeLessThan(
+      spec.indexOf("test('should show error message with invalid credentials'")
+    );
+  });
+
+  test('required runs fail on flaky tests in the config, not only in the workflow', () => {
+    const config = readFileSync(
+      resolve(ROOT, 'playwright.aws.config.ts'),
+      'utf8'
+    );
+    expect(config).toMatch(
+      /^\s*failOnFlakyTests: process\.env\.E2E_ADMIN_API_CHECK === 'required',$/m
+    );
+  });
+
+  test('onEnd overrides a passed result, records why, and keeps credentials out', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'safe-required-'));
     const saved = {
       check: process.env.E2E_ADMIN_API_CHECK,
@@ -544,38 +642,69 @@ describe('E2E_ADMIN_API_CHECK=required: the admin project must actually run and 
     try {
       const file = join(dir, 'admin.json');
       process.env[SUMMARY_FILE_ENV] = file;
-      const end = (required: boolean, tests: [string, string][]) => {
+      const mark = [{ type: 'e2e-admin-check', description: 'login-and-list' }];
+      const end = async (
+        required: boolean,
+        tests: [string, string, boolean?][]
+      ) => {
         if (required) process.env.E2E_ADMIN_API_CHECK = 'required';
         else delete process.env.E2E_ADMIN_API_CHECK;
         const reporter = new SafeReporter();
-        for (const [project, status] of tests) {
+        for (const [index, [project, status, marked]] of tests.entries()) {
           reporter.onTestEnd(
             {
               parent: { project: () => ({ name: project }) },
               titlePath: () => ['', project, 'admin-auth.spec.ts', 'login'],
               location: { file: join(ROOT, 'admin-auth.spec.ts'), line: 1 },
+              annotations: [],
             } as never,
-            { status, errors: [], retry: 0, duration: 1 } as never
+            {
+              status,
+              errors: [],
+              retry: index,
+              duration: 1,
+              annotations: marked ? mark : [],
+            } as never
           );
         }
-        const override = reporter.onEnd({
+        const override = await reporter.onEnd({
           status: 'passed',
           startTime: new Date(0),
           duration: 1,
         } as never);
         return { override, summary: JSON.parse(readFileSync(file, 'utf8')) };
       };
-      const skipped = end(true, [['admin-chromium', 'skipped']]);
+      const skipped = await end(true, [['admin-chromium', 'skipped']]);
       expect(skipped.override).toEqual({ status: 'failed' });
       expect(skipped.summary.status).toBe('failed');
       expect(skipped.summary.globalErrors.join('\n')).toContain('skipped');
-      const none = end(true, [['chromium', 'passed']]);
+      const none = await end(true, [['chromium', 'passed', true]]);
       expect(none.override).toEqual({ status: 'failed' });
-      const ok = end(true, [['admin-chromium', 'passed']]);
+      // 初回 401 → retry 成功 (失敗試行数 1) は失敗
+      const flaky = await end(true, [
+        ['admin-chromium', 'failed'],
+        ['admin-chromium', 'passed', true],
+      ]);
+      expect(flaky.override).toEqual({ status: 'failed' });
+      expect(flaky.summary.status).toBe('failed');
+      expect(flaky.summary.counts).toMatchObject({ passed: 1, failed: 1 });
+      // 負のテストだけ通った (印なし) 実行は失敗
+      const negativeOnly = await end(true, [['admin-chromium', 'passed']]);
+      expect(negativeOnly.override).toEqual({ status: 'failed' });
+      expect(negativeOnly.summary.globalErrors.join('\n')).toContain(
+        'login-and-list'
+      );
+      const ok = await end(true, [
+        ['admin-chromium', 'passed', true],
+        ['admin-chromium', 'passed'],
+      ]);
       expect(ok.override).toBeUndefined();
       expect(ok.summary.status).toBe('passed');
+      expect(
+        ok.summary.tests.map((x: { adminCheck: boolean }) => x.adminCheck)
+      ).toEqual([true, false]);
       // required でない実行 (公開側・手元) は従来どおり
-      const notRequired = end(false, [['chromium', 'passed']]);
+      const notRequired = await end(false, [['chromium', 'passed']]);
       expect(notRequired.override).toBeUndefined();
       expectClean(printed.join('\n'));
     } finally {

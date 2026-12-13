@@ -66,6 +66,8 @@ interface SummaryTest {
   retry: number;
   durationMs: number;
   errors: string[];
+  /** この試行が正常ログイン後の画面からの管理 API 一覧検査まで通ったか (印の有無)。 */
+  adminCheck: boolean;
 }
 
 const MAX_ERROR_CHARS = 2000;
@@ -74,35 +76,53 @@ const MAX_ERROR_CHARS = 2000;
 const ADMIN_PROJECT = 'admin-chromium';
 
 /**
- * `E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップ) の実行で、
- * admin-chromium のテストが実際に通ったかを判定する。問題があれば固定文言を返す。
- * 各テストは最後の試行の結果で判定する (retry で通ったものは passed)。
- * 1 件も実行されない (filter・grep・設定漏れ)、skip を含む、1 件も passed が無い
- * 場合は、検査を実行しないまま成功に見えるので失敗にする。
+ * admin-auth.spec.ts の成功テストが、実環境で正常ログイン → ログインした画面からの
+ * 管理 API 一覧 (HTTP 200 + items) まで通ったときだけ付ける印 (testInfo.annotations)。
+ * テスト名や選択された件数ではなく、この印で必須の検査が実行されたことを確かめる。
+ */
+export const ADMIN_LOGIN_LIST_ANNOTATION = {
+  type: 'e2e-admin-check',
+  description: 'login-and-list',
+} as const;
+
+/**
+ * `E2E_ADMIN_API_CHECK=required` (deploy.yml の Admin ステップ・手元の required 実行)
+ * で、admin-chromium の検査が実際に通ったかを判定する。問題があれば固定文言を返す。
+ * 試行ごとに判定する: 1 件も実行されない (filter・grep・設定漏れ)、skip を含む、
+ * どれかの試行が失敗した (初回の 401 やログイン失敗を retry の成功で隠さない)、
+ * 正常ログイン後の画面一覧の印を持つ成功試行が無い (負のテストだけ・絞り込み) 場合は、
+ * 検査が成功したとは言えないので失敗にする。global-teardown の一覧検査は別セッション
+ * なので、この印の代わりにはならない。
  */
 export function requiredAdminRunProblem(
-  tests: readonly Pick<
-    SummaryTest,
-    'project' | 'title' | 'location' | 'status'
-  >[]
+  tests: readonly (Pick<SummaryTest, 'project' | 'status'> & {
+    adminCheck?: boolean;
+  })[]
 ): string | null {
-  const last = new Map<string, TestResult['status']>();
-  for (const t of tests) {
-    if (t.project === ADMIN_PROJECT) {
-      last.set(`${t.location}\u0000${t.title}`, t.status);
-    }
-  }
-  const statuses = [...last.values()];
-  if (statuses.length === 0) {
+  const admin = tests.filter((t) => t.project === ADMIN_PROJECT);
+  if (admin.length === 0) {
     return 'E2E_ADMIN_API_CHECK=required but no admin-chromium test ran';
   }
-  if (statuses.includes('skipped')) {
+  if (admin.some((t) => t.status === 'skipped')) {
     return 'E2E_ADMIN_API_CHECK=required but an admin-chromium test was skipped';
   }
-  if (!statuses.includes('passed')) {
-    return 'E2E_ADMIN_API_CHECK=required but no admin-chromium test passed';
+  if (admin.some((t) => t.status !== 'passed')) {
+    return 'E2E_ADMIN_API_CHECK=required but an admin-chromium test attempt failed (a passing retry does not count)';
+  }
+  if (!admin.some((t) => t.status === 'passed' && t.adminCheck === true)) {
+    return 'E2E_ADMIN_API_CHECK=required but the logged-in admin list check (login-and-list) did not pass';
   }
   return null;
+}
+
+function hasAdminCheck(
+  annotations: readonly { type: string; description?: string }[]
+): boolean {
+  return annotations.some(
+    (a) =>
+      a.type === ADMIN_LOGIN_LIST_ANNOTATION.type &&
+      a.description === ADMIN_LOGIN_LIST_ANNOTATION.description
+  );
 }
 
 export function safeErrorText(
@@ -206,6 +226,14 @@ export default class SafeReporter implements Reporter {
       retry: result.retry,
       durationMs: result.duration,
       errors,
+      // 試行ごとの印 (result.annotations) を優先し、無い場合だけテストの印を見る
+      adminCheck:
+        result.status === 'passed' &&
+        hasAdminCheck(
+          (result.annotations ?? []).length
+            ? result.annotations
+            : (test.annotations ?? [])
+        ),
     });
     const mark =
       result.status === 'passed'
@@ -225,7 +253,11 @@ export default class SafeReporter implements Reporter {
     console.error(`Error: ${text}`);
   }
 
-  onEnd(result: FullResult): { status?: FullResult['status'] } | undefined {
+  // Reporter の契約 (Promise を返す) に合わせて async。上書きした status は
+  // Playwright が終了コードに反映する。
+  async onEnd(
+    result: FullResult
+  ): Promise<{ status?: FullResult['status'] } | undefined> {
     const count = (s: TestResult['status']) =>
       this.tests.filter((t) => t.status === s).length;
     // Admin ステップ (required) で admin のテストが通っていなければ、全体を失敗にする

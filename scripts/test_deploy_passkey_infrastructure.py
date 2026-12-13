@@ -65,14 +65,20 @@ elif 'show' in args:
     if os.environ['E2E'] and not args[-1].endswith('sms-recovery'):
         # Fictitious generations: SSM holds B; the generator still holds A.
         auth = 'module.auth.'
-        user = {'username': 'test-user', 'user_pool_id': 'test-pool', 'enabled': False, 'password': 'fixture-a', 'sub': 'fixture-sub'}
-        # Sign-in transitions (fictitious): before/after enabled and the reviewed approval.
+        user = {'username': 'test-user', 'user_pool_id': 'test-pool', 'enabled': False, 'password': 'fixture-a', 'sub': 'fixture-sub',
+                'last_modified_date': '2026-01-15T00:00:00Z'}
+        # Sign-in transitions (fictitious): before/after enabled and the reviewed approval
+        # ("<UTC issue time> <reason>"; the second generation follows the user's last change).
         before_user, after_user, approval = dict(user), dict(user), None
-        if os.environ['E2E'] in ('reenable-approved', 'reenable-unapproved'):
+        if os.environ['E2E'] in ('reenable-approved', 'reenable-unapproved', 'reenable-with-extra'):
             after_user['enabled'] = True
-            new = 'fixture-approval-2' if os.environ['E2E'] == 'reenable-approved' else 'fixture-approval-1'
-            approval = {'actions': ['update' if new != 'fixture-approval-1' else 'no-op'],
-                        'before': {'input': 'fixture-approval-1'}, 'after': {'input': new}}
+            old, new = '2026-01-01T00:00:00Z fixture-approval', '2026-02-01T00:00:00Z fixture-approval'
+            new = old if os.environ['E2E'] == 'reenable-unapproved' else new
+            approval = {'actions': ['update' if new != old else 'no-op'],
+                        'before': {'input': old}, 'after': {'input': new}}
+            if os.environ['E2E'] == 'reenable-with-extra':
+                # A module-wide dependency once deferred these reads into unknown updates.
+                changes.append({'address': 'module.lambda.aws_lambda_function.fixture', 'change': {'actions': ['update']}})
         elif os.environ['E2E'] == 'stay-enabled':
             before_user['enabled'] = after_user['enabled'] = True
         ssm = {'name': 'fixture-name', 'type': 'SecureString', 'value': 'fixture-b'}
@@ -208,6 +214,13 @@ elif 'show' in args:
                                             e2e='reenable-unapproved', sign_in='enabled')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('needs a new reviewed sign-in approval', result.stderr)
+            self.assertNotIn('fixture-', result.stdout + result.stderr)
+            self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+            # Any other change in the re-enable plan (e.g. a deferred Lambda update) stops it too.
+            result, calls = self.run_deploy(upgrade=upgrade, mfa_update=False, sms='no-op',
+                                            e2e='reenable-with-extra', sign_in='enabled')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only change besides its approval", result.stderr)
             self.assertNotIn('fixture-', result.stdout + result.stderr)
             self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
 

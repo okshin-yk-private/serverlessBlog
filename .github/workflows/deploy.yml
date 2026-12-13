@@ -1418,8 +1418,9 @@ jobs:
           # 管理者の認証情報が欠けていたら (SSM 読み取り失敗等) skip せず失敗にする。
           # admin-auth.spec のログイン成功テストと global-teardown の認証済み一覧検査
           # (読み取りのみ・削除なし) が未実施のまま緑になるのを防ぐ。admin-chromium の
-          # テストが 1 件も通らない・skip を含む・実行されない場合も失敗にする
-          # (safeReporter / global-teardown)。
+          # テストが skip を含む・実行されない、どれかの試行が失敗した (retry で通っても)、
+          # 正常ログイン後の画面一覧の印 (login-and-list) を持つ成功が無い場合も失敗にする
+          # (safeReporter / global-teardown / playwright.aws.config.ts の failOnFlakyTests)。
           E2E_ADMIN_API_CHECK: required
           E2E_SAFE_SUMMARY_FILE: ${{ runner.temp }}/e2e-safe-summary/admin.json
           E2E_SUMMARY_LABEL: admin

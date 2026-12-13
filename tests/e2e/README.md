@@ -400,8 +400,13 @@ post-deploy-e2e-dev
 - 資格情報の欠落 (admin-auth のログイン成功テストと teardown が失敗)
 - ログイン失敗、ログイン後の画面からの管理 API 一覧の失敗 (3xx・HTML・`items` 欠落など)
 - 後処理 (`global-teardown.ts`) の認証済み一覧検査の失敗 (401 を含む)。読み取り専用で削除はしない
-- admin-chromium のテストが 1 件も実行されない・skip を含む・1 件も成功しない (`safeReporter.ts`)、
+- admin-chromium のテストが 1 件も実行されない・skip を含む (`safeReporter.ts`)、
   または admin-chromium が実行されていない (`global-teardown.ts`)
+- admin-chromium のどれかの試行が失敗した。初回の 401 やログイン失敗の後に retry で通っても失敗にする
+  (`playwright.aws.config.ts` の `failOnFlakyTests` と `safeReporter.ts` の試行ごとの判定。retry は診断用に残す)
+- 正常ログイン → ログイン後の画面からの管理 API 一覧まで通った試行の印 (`e2e-admin-check` / `login-and-list`、
+  `admin-auth.spec.ts` が検査の成功後にだけ付ける) が無い。負のテストだけの実行、`--grep` などの絞り込みで
+  成功テストが外れた場合も失敗する。後処理の一覧検査は別セッションなので、この印の代わりにはならない
 
 アップロードは対応する実行ステップが実際に動いたときだけ行い (`steps.<id>.outcome != 'skipped'`)、
 開始前に `$RUNNER_TEMP/e2e-safe-summary` を空にするため、skip されたステップの同名の古いサマリーは上がらない。
