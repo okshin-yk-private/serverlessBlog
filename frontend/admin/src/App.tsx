@@ -13,6 +13,7 @@ import { PageLoadBoundary } from './components/PageLoadBoundary';
 const SecurityPage = lazy(() => import('./pages/SecurityPage'));
 const LoginPage = lazy(() => import('./pages/LoginPage'));
 const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage'));
+const JourneyPage = lazy(() => import('./pages/JourneyPage'));
 const DashboardPage = lazy(() => import('./pages/DashboardPage'));
 const PostListPage = lazy(() => import('./pages/PostListPage'));
 const PostCreatePage = lazy(() => import('./pages/PostCreatePage'));
@@ -58,6 +59,14 @@ function App() {
             />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+            <Route
+              path="/journey"
+              element={
+                <AuthGuard>
+                  <JourneyPage />
+                </AuthGuard>
+              }
+            />
             <Route
               path="/dashboard"
               element={

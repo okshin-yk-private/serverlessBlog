@@ -2034,3 +2034,71 @@ func TestHandler_ConcurrentWriteFailsCondition(t *testing.T) {
 		t.Fatalf("expected conflict: %+v %v", response, err)
 	}
 }
+
+func TestJourneyReflection(t *testing.T) {
+	defer setupTest(t)()
+	author := testUserID
+	postStatus := domain.PublishStatusPublished
+	publishedAt := testCreatedAt
+	writes := 0
+	client := &MockDynamoDBClient{
+		GetItemFunc: func(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+			if in.Key["id"].(*types.AttributeValueMemberS).Value == "JOURNEY#user-123" {
+				return &dynamodb.GetItemOutput{}, nil
+			}
+			item, err := attributevalue.MarshalMap(domain.BlogPost{ID: testPostID, Title: "Original", PublishStatus: postStatus, AuthorID: author, CreatedAt: testCreatedAt, PublishedAt: &publishedAt})
+			return &dynamodb.GetItemOutput{Item: item}, err
+		},
+		TransactFunc: func(_ context.Context, in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+			writes++
+			if len(in.TransactItems) != 2 {
+				t.Fatal("expected journal and unique milestone")
+			}
+			for _, op := range in.TransactItems {
+				if op.Put == nil || op.Put.ConditionExpression == nil {
+					t.Fatal("unconditional write")
+				}
+				for _, key := range []string{"publishStatus", "createdAt", "category", "slug", "contentMarkdown"} {
+					if op.Put.Item[key] != nil {
+						t.Fatal("indexed journal", key)
+					}
+				}
+			}
+			if writes > 1 {
+				return nil, &types.ConditionalCheckFailedException{}
+			}
+			return &dynamodb.TransactWriteItemsOutput{}, nil
+		}}
+	dynamoClientGetter = func() (DynamoDBClientInterface, error) { return client, nil }
+	const valid = `{"postId":"test-post-id","stance":"same","note":" 忘れない ","days":365}`
+	send := func(body string, want int) string {
+		t.Helper()
+		resp, err := Handler(t.Context(), createAuthenticatedRequest("_journey", body))
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("want %d got %v %v", want, resp, err)
+		}
+		return resp.Body
+	}
+	send("{}", 400)
+	send(`{"postId":"test-post-id","stance":"same","note":"   ","days":365}`, 400)
+	author = "different"
+	send(valid, 403)
+	author = testUserID
+	postStatus = domain.PublishStatusDraft
+	send(valid, 400)
+	postStatus = domain.PublishStatusPublished
+	publishedAt = ""
+	send(valid, 400)
+	publishedAt = testCreatedAt
+	var got struct {
+		Title, Note string
+		Days        int
+	}
+	if err := json.Unmarshal([]byte(send(valid, 200)), &got); err != nil || got.Title != "Original" || got.Note != "忘れない" || got.Days != 365 {
+		t.Fatal(got, err)
+	}
+	send(valid, 409)
+	if writes != 2 {
+		t.Fatal(writes)
+	}
+}

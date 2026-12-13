@@ -9,6 +9,9 @@
 - [テスト戦略](./testing-strategy.md)
 - [カバレッジガイド](./coverage.md)
 
+## 執筆と振り返り
+- [Journey の冒険地図・クエスト・年表](./journey.md)
+
 ## 記事公開と配信
 - [記事公開ビルドの構成と進捗表示](./codebuild-architecture.md) - Astro SSG ビルド・デプロイ
 - [公開サイトの atomic deployment](./atomic-public-deployment.md)

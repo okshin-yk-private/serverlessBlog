@@ -64,6 +64,7 @@ const checkAuth = (request: Request): boolean => {
   return token.split('.').length === 3;
 };
 
+const reflections: Record<string, string | number>[] = [];
 export const handlers = [
   // カテゴリ一覧取得（公開サイト・管理画面共用）
   http.get(`${API_BASE_URL}/categories`, () => {
@@ -362,6 +363,20 @@ export const handlers = [
     }
 
     const url = new URL(request.url);
+    if (url.searchParams.get('view') === 'journey') {
+      return HttpResponse.json({
+        items: mockPosts
+          .filter((p) => p.publishStatus === 'published')
+          .map(({ id, title, createdAt, publishedAt, slug, excerpt }) => ({
+            id,
+            title,
+            createdAt,
+            publishedAt,
+            slug,
+            excerpt,
+          })),
+      });
+    }
     const publishStatus = url.searchParams.get('publishStatus');
     const limit = Number(url.searchParams.get('limit')) || 10;
 
@@ -428,7 +443,38 @@ export const handlers = [
     );
   }),
 
-  // 管理画面: 記事取得
+  // 管理画面: 振り返りは記事と別に保持する
+  http.get(`${API_BASE_URL}/admin/posts/_journey`, ({ request }) => {
+    if (!checkAuth(request)) return new HttpResponse(null, { status: 401 });
+    return HttpResponse.json({ entries: reflections });
+  }),
+  http.put(`${API_BASE_URL}/admin/posts/_journey`, async ({ request }) => {
+    if (!checkAuth(request)) return new HttpResponse(null, { status: 401 });
+    const { postId, note, stance, days } = (await request.json()) as {
+      postId: string;
+      note: string;
+      stance: string;
+      days: number;
+    };
+    const post = mockPosts.find(
+      (p) => p.id === postId && p.publishStatus === 'published'
+    );
+    if (!post) return new HttpResponse(null, { status: 404 });
+    if (reflections.some((r) => r.postId === postId && r.days === days))
+      return new HttpResponse(null, { status: 409 });
+    const entry = {
+      postId,
+      note,
+      stance,
+      days,
+      title: post.title,
+      publishedAt: post.publishedAt || post.createdAt,
+      recordedAt: new Date().toISOString(),
+    };
+    reflections.push(entry);
+    return HttpResponse.json(entry);
+  }),
+
   http.get(`${API_BASE_URL}/admin/posts/:id`, ({ request, params }) => {
     // 認証チェック
     if (!checkAuth(request)) {
