@@ -369,16 +369,51 @@ describe('enabled sign-in: workflow outputs feed the required admin API check', 
   });
 
   test('an unreadable SSM credential fails the admin check instead of skipping it', async () => {
-    const config = runStep(
-      CONFIG,
-      { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
-      `case "$*" in *e2e/*) exit 254 ;; *) echo fixture-config ;; esac`
+    // config が失敗すれば、if: に always() を持たない Admin 実行は走らず、
+    // そのアップロードも Admin 実行が skip なら上げない
+    const admin = stepBlock('Run Post-Deploy E2E Tests (Admin)');
+    expect(admin).not.toContain('always()');
+    expect(admin).not.toContain('continue-on-error');
+    expect(stepBlock('Upload Admin E2E Test Summary')).toContain(
+      "steps.e2e_admin.outcome != 'skipped'"
     );
-    expect(config.status, config.stdout).toBe(0);
-    const env = adminStepEnv(config.output);
-    expect(env.TEST_ADMIN_PASSWORD).toBe('');
-    const result = await adminApiCheck(env, 200);
-    expect(result.error).toBeInstanceOf(SafeE2EError);
-    expect(result.calls).toEqual([]);
+    expect(stepBlock(CONFIG)).not.toContain('continue-on-error');
+    for (const name of ['e2e/admin-email', 'e2e/admin-password']) {
+      for (const failure of [
+        'echo "(AccessDeniedException) fixture-secret-detail" >&2; exit 254',
+        'echo "(ParameterNotFound)" >&2; exit 254',
+        'echo',
+        'echo None',
+      ]) {
+        const config = runStep(
+          CONFIG,
+          { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+          `case "$*" in
+  *${name}*) ${failure}; exit ;;
+  *e2e/admin-password*) echo fixture-secret-value ;;
+  *e2e/admin-email*) echo fixture-user@example.invalid ;;
+  *) echo fixture-config ;;
+esac`
+        );
+        const label = `${name}: ${failure}`;
+        // 旧実装 (|| echo "") はここで exit 0 と空の資格情報を出していた
+        expect(config.status, label).not.toBe(0);
+        expect(config.output, label).toBe('');
+        const visible = config.stdout
+          .split('\n')
+          .filter((line) => !line.startsWith('::add-mask::'))
+          .join('\n');
+        expect(visible, label).not.toContain('fixture-secret');
+        expect(visible, label).not.toContain('fixture-user@example.invalid');
+        expect(visible, label).toContain(`SSM parameter ${name}`);
+        // 万一後続へ進んでも空の資格情報では認証済み検査が成功・skip にならない
+        const env = adminStepEnv(config.output);
+        expect(env.E2E_ADMIN_API_CHECK).toBe('required');
+        expect(env.TEST_ADMIN_PASSWORD).toBe('');
+        const result = await adminApiCheck(env, 200);
+        expect(result.error).toBeInstanceOf(SafeE2EError);
+        expect(result.calls).toEqual([]);
+      }
+    }
   });
 });
