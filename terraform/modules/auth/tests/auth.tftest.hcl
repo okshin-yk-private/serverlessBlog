@@ -630,3 +630,112 @@ run "prevent_user_existence_errors_enabled" {
     error_message = "App Client must explicitly set prevent_user_existence_errors = ENABLED to avoid user enumeration"
   }
 }
+
+# =============================================================================
+# E2E Test User sign-in state
+# =============================================================================
+# aws_cognito_user.enabled defaults to true in the provider and is refreshed
+# from the live user, so leaving it unset lets a normal apply re-enable a user
+# that was disabled outside Terraform.
+
+# Test 33: 作成しても既定ではサインイン不可
+run "e2e_user_sign_in_disabled_by_default" {
+  command = plan
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "E2E test user must stay disabled unless e2e_test_user_enabled is set explicitly"
+  }
+}
+
+# Test 34: サインイン可否は変数で明示的にのみ切り替わる
+run "e2e_user_sign_in_follows_variable" {
+  command = plan
+
+  variables {
+    user_pool_name        = "test-blog-user-pool"
+    environment           = "dev"
+    create_e2e_test_user  = true
+    e2e_test_user_enabled = true
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == true
+    error_message = "e2e_test_user_enabled must control aws_cognito_user.enabled"
+  }
+}
+
+# Test 35-36: state 上は有効な既存ユーザーを、置換せず in-place で無効化する。
+# 置換・再生成が計画されると id / result が unknown になり assert が失敗する。
+run "e2e_user_existing_enabled_state" {
+  command = apply
+
+  variables {
+    user_pool_name        = "test-blog-user-pool"
+    environment           = "dev"
+    create_e2e_test_user  = true
+    e2e_test_user_enabled = true
+  }
+
+  # 架空値。mock provider の乱数 id は user pool id の形式検証を通らない。
+  override_resource {
+    target = aws_cognito_user_pool.main
+    values = { id = "ap-northeast-1_Fixture00" }
+  }
+
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_password
+    values = { version = 1 }
+  }
+
+  override_resource {
+    target = aws_ssm_parameter.e2e_admin_email
+    values = { version = 1 }
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == true
+    error_message = "Fixture must start from an enabled user in state"
+  }
+}
+
+run "e2e_user_disabled_in_place_without_touching_credentials" {
+  command = plan
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "A normal apply must keep the E2E test user disabled"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].id != "" && aws_cognito_user.e2e_admin[0].sub != ""
+    error_message = "Disabling must update the existing user in place, never replace it"
+  }
+
+  assert {
+    condition     = aws_cognito_user_in_group.e2e_admin[0].id != "" && aws_cognito_user_in_group.e2e_admin[0].group_name == aws_cognito_user_group.admin.name
+    error_message = "Disabling must keep the existing admin group membership"
+  }
+
+  assert {
+    condition     = aws_ssm_parameter.e2e_admin_password[0].version > 0 && aws_ssm_parameter.e2e_admin_email[0].version > 0
+    error_message = "Disabling must keep the existing SSM parameters"
+  }
+
+  assert {
+    condition     = nonsensitive(length(random_password.e2e_admin[0].result) > 0 && aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "Disabling must not regenerate or change the password"
+  }
+}

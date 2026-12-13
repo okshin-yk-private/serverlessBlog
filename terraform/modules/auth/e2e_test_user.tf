@@ -44,6 +44,13 @@ resource "aws_cognito_user" "e2e_admin" {
   # 招待メールを送らない (宛先は実在しない)
   message_action = "SUPPRESS"
 
+  # サインイン可否は明示的に管理する。provider の既定値は true で、refresh で
+  # 実環境の値を読み込むため、未指定だと外部で無効化したユーザーを通常の apply が
+  # AdminEnableUser で再有効化してしまう。値の変更は AdminEnableUser /
+  # AdminDisableUser だけで反映され、ユーザーの置換・グループ所属・パスワードには
+  # 触れない。新規作成時は AdminCreateUser の直後に AdminDisableUser が呼ばれる。
+  enabled = var.e2e_test_user_enabled
+
   lifecycle {
     precondition {
       condition     = var.environment != "prd"

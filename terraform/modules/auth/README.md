@@ -55,6 +55,8 @@ module "auth" {
 | environment | Environment identifier (dev, prd) | `string` | n/a | yes |
 | mfa_configuration | MFA configuration (OFF, OPTIONAL, ON) | `string` | `"OPTIONAL"` | no |
 | password_minimum_length | Minimum password length | `number` | `12` | no |
+| create_e2e_test_user | Create a Cognito user for post-deploy E2E tests (non-production only) | `bool` | `false` | no |
+| e2e_test_user_enabled | Whether the E2E test user may sign in | `bool` | `false` | no |
 | tags | Additional tags for resources | `map(string)` | `{}` | no |
 
 ## Outputs
@@ -91,6 +93,20 @@ App Clientで有効な認証フロー（管理画面はAmplify経由でCognito�
 | Access Token | 1時間 |
 | ID Token | 1時間 |
 | Refresh Token | 7日 |
+
+## E2E テストユーザーのサインイン可否
+
+`create_e2e_test_user = true` で作成するテストユーザーのサインイン可否は
+`e2e_test_user_enabled`（既定 `false`）で明示的に管理します。
+
+- `aws_cognito_user` の `enabled` は provider 既定値が `true` で、refresh 時に実環境の値を読み込みます。
+  未指定のままだと、Terraform 外で無効化したユーザーを通常の apply が再有効化します。
+- 値の変更は既存ユーザーへの in-place 更新（`AdminEnableUser` / `AdminDisableUser`）だけで反映され、
+  ユーザーの置換、`admin` グループ所属、パスワード、SSM パラメータは変更しません。
+- 新規作成時は `AdminCreateUser` の直後に `AdminDisableUser` が呼ばれるため、作成から無効化までの
+  短い間はユーザーが有効です。無効化に失敗するとリソースは tainted になり、次回 apply で置換されます。
+- 再有効化する場合は `e2e_test_user_enabled = true` へ明示的に変更し、plan が
+  `aws_cognito_user.e2e_admin[0]` の `enabled` だけの update であることを確認してから apply します。
 
 ## 既存リソースのインポート
 
