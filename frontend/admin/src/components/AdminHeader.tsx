@@ -76,6 +76,7 @@ const AdminHeader = () => {
             ['/posts', 'Articles'],
             ['/categories', 'Categories'],
             ['/dashboard', 'Dashboard'],
+            ['/journey', 'Journey'],
           ].map(([path, label]) => (
             <Link
               key={path}

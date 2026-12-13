@@ -3221,3 +3221,26 @@ func TestHandler_AuthenticatedIncludeCountFalseSkipsCountQuery(t *testing.T) {
 		t.Errorf("expected count to be omitted when includeCount=false, got %v", body["count"])
 	}
 }
+
+func TestJourneyArticles(t *testing.T) {
+	defer setupTest(t)()
+	dynamoClientGetter = func() (DynamoDBClientInterface, error) {
+		return &MockDynamoDBClient{QueryFunc: func(_ context.Context, in *dynamodb.QueryInput, _ ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+			if *in.FilterExpression != "authorId = :authorId" || in.ExpressionAttributeValues[":authorId"].(*types.AttributeValueMemberS).Value != "me" || in.ExpressionAttributeValues[":publishStatus"].(*types.AttributeValueMemberS).Value != "published" || strings.Contains(*in.ProjectionExpression, "contentHtml") {
+				t.Fatal("expected private metadata query")
+			}
+			item, err := attributevalue.MarshalMap(createTestPost("p1", "published", "tech", testCreatedAt))
+			return &dynamodb.QueryOutput{Items: []map[string]types.AttributeValue{item}}, err
+		}}, nil
+	}
+	req := events.APIGatewayProxyRequest{QueryStringParameters: map[string]string{"view": "journey", "publishStatus": "draft"}}
+	resp, _ := Handler(t.Context(), req)
+	if resp.StatusCode != 401 {
+		t.Fatal(resp)
+	}
+	req.RequestContext.Authorizer = map[string]any{"claims": map[string]any{"sub": "me"}}
+	resp, _ = Handler(t.Context(), req)
+	if resp.StatusCode != 200 || !strings.Contains(resp.Body, `"id":"p1"`) || !strings.Contains(resp.Body, testPublishedAt) || strings.Contains(resp.Body, "contentHtml") || strings.Contains(resp.Body, "authorId") {
+		t.Fatal(resp)
+	}
+}
