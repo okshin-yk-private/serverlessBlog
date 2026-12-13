@@ -33,6 +33,7 @@ on:
       - 'scripts/ci/deploy-base.sh'
       - 'scripts/ci/verify-public-contract.sh'
       - 'scripts/ci/verify_public_contract.py'
+      - 'scripts/ci/dev_e2e_auth.py'
       - '.github/workflows/deploy.yml'
       - '.github/actions/cache-astro-images/**'
       - 'tests/e2e/**'
@@ -119,6 +120,13 @@ jobs:
       - name: Detect changed paths
         id: changes
         run: |
+          # DEV の手動実行は develop だけ。別 ref で Apply や配信を済ませた後に、
+          # develop 限定の dev-e2e 環境で E2E が止まる状態を作らない (docs/dev-e2e-iam.md)。
+          # PRD (main 限定) は下の Determine target environment が従来どおり判定する。
+          if [ "$EVENT_NAME" == "workflow_dispatch" ] && [ "$INPUT_ENVIRONMENT" != "prd" ] && [ "$GITHUB_REF" != "refs/heads/develop" ]; then
+            echo "DEV workflow_dispatch requires refs/heads/develop" >&2
+            exit 1
+          fi
           if [ "$ROTATE_DEV_ACCESS" == "true" ]; then
             if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$GITHUB_REF" != "refs/heads/develop" ] || [ "$INPUT_ENVIRONMENT" != "dev" ] || { [ "$COMPONENTS" != "all" ] && [ "$COMPONENTS" != "infrastructure" ]; }; then
               echo "DEV rotation requires workflow_dispatch on develop, environment dev, and infrastructure/all"
@@ -1207,12 +1215,16 @@ jobs:
   post-deploy-e2e-dev:
     permissions:
       contents: read
-      id-token: write # AWS OIDC authentication
+      id-token: write # AWS OIDC authentication (dedicated DEV E2E role only)
     name: Post-Deploy E2E Tests (DEV)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs: [detect-changes, deploy-infrastructure-dev, deploy-admin-dev, deploy-astro-dev]
-    environment: dev
+    # DEV の管理者ロールを引き受ける dev とは別の環境 (OIDC の sub が
+    # environment:dev-e2e になる)。develop だけに制限し、専用の最小権限ロール
+    # だけを信頼させる。旧 dev の trust が environment:dev の完全一致に
+    # 狭められていることが前提 (docs/dev-e2e-iam.md)。
+    environment: dev-e2e
     # deploy-admin-dev / deploy-astro-dev はどちらも deploy-infrastructure-dev が
     # 'failure' でも 'skipped' 扱いになりうる (それぞれの if: が
     # `result == 'success' || result == 'skipped'` を許容するため)。そのため
@@ -1228,6 +1240,17 @@ jobs:
       (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
       (needs.deploy-admin-dev.result == 'success' || needs.deploy-admin-dev.result == 'skipped') &&
       (needs.deploy-astro-dev.result == 'success' || needs.deploy-astro-dev.result == 'skipped')
+    env:
+      # 専用ロールの名前 (パスなし)。アカウントは scripts/rotate_dev_access.py の
+      # DEV_ACCOUNT を唯一の値として読む。
+      DEV_E2E_ROLE_NAME: serverless-blog-dev-e2e
+      # AWS CLI はこのジョブ用の一時ファイル (AWS を使うステップの env で
+      # AWS_SHARED_CREDENTIALS_FILE に指定) の dev-e2e プロファイルだけを使う。
+      # scripts/ci/dev_e2e_auth.py が作り、使い終えたステップと最後のステップが消す。
+      # 設定ファイル・インスタンスメタデータからの認証情報探索はさせない。
+      AWS_CONFIG_FILE: /dev/null
+      AWS_PROFILE: dev-e2e
+      AWS_EC2_METADATA_DISABLED: 'true'
 
     steps:
       - name: Checkout code
@@ -1270,22 +1293,144 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/azure-cli.list || true
           bunx playwright install-deps chromium
 
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: GitHubActions-E2E-DEV
+      # 専用ロールの ARN だけを受け付ける。空・別アカウント・別ロール (DEV の
+      # 管理者ロールを含む)・パス付きは引き受け前に失敗させ、旧 AWS_ROLE_ARN、
+      # repo 変数、静的キーには戻らない。値は出力しない。
+      - name: Verify dedicated DEV E2E role
+        env:
+          DEV_E2E_ROLE_ARN: ${{ secrets.AWS_DEV_E2E_ROLE_ARN }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/develop" ]; then
+            echo "❌ DEV E2E runs only on refs/heads/develop"
+            exit 1
+          fi
+          EXPECTED_ACCOUNT=$(sed -n 's/^DEV_ACCOUNT = "\([0-9]\{12\}\)"$/\1/p' scripts/rotate_dev_access.py)
+          if ! [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]] || [ -z "$DEV_E2E_ROLE_NAME" ]; then
+            echo "❌ Expected DEV account or E2E role name is not defined"
+            exit 1
+          fi
+          if [ "$DEV_E2E_ROLE_ARN" != "arn:aws:iam::${EXPECTED_ACCOUNT}:role/${DEV_E2E_ROLE_NAME}" ]; then
+            echo "❌ AWS_DEV_E2E_ROLE_ARN is missing or is not the dedicated DEV E2E role"
+            exit 1
+          fi
+          echo "✓ Dedicated DEV E2E role ARN accepted"
 
+      # GitHub OIDC だけで専用ロールを引き受ける。configure-aws-credentials は成功時に
+      # AssumedRoleId をログへ出し、OIDC の要求トークンが無いと既存の資格情報や
+      # トークンファイルへ進むため、このジョブでは使わない (docs/dev-e2e-iam.md)。
+      # セッション名は CloudTrail で実行と再試行を追える
+      # GitHubActions-E2E-DEV-<run_id>-<run_attempt>、1800 秒。値・主体は出力しない。
+      - name: Assume dedicated DEV E2E role (GitHub OIDC)
+        env:
+          DEV_E2E_ROLE_ARN: ${{ secrets.AWS_DEV_E2E_ROLE_ARN }}
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/dev-e2e-aws/credentials
+        run: python3 -I scripts/ci/dev_e2e_auth.py
+
+      # 認証後の主体が想定アカウントの専用ロールと今回のセッション名であることを
+      # AWS 側からも確かめる。主体・アカウント・CLI のエラーは出力しない。
+      - name: Verify AWS principal is the dedicated DEV E2E role
+        env:
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/dev-e2e-aws/credentials
+        run: |
+          set -o pipefail
+          for name in $(compgen -e); do
+            case "$name" in
+              AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE) ;;
+              AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)
+                unset "$name" ;;
+            esac
+          done
+          EXPECTED_ACCOUNT=$(sed -n 's/^DEV_ACCOUNT = "\([0-9]\{12\}\)"$/\1/p' scripts/rotate_dev_access.py)
+          EXPECTED="arn:aws:sts::${EXPECTED_ACCOUNT}:assumed-role/${DEV_E2E_ROLE_NAME}/GitHubActions-E2E-DEV-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if ! ACTUAL=$(
+            aws sts get-caller-identity --query Arn --output text 2>/dev/null \
+            | python3 -I -c '
+          import sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if not raw:
+              sys.exit(2)
+          try:
+              text = raw.decode("utf-8")
+          except UnicodeDecodeError:
+              sys.exit(3)
+          if any(ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f or c in ("\u2028", "\u2029") for c in text):
+              sys.exit(3)
+          sys.stdout.buffer.write(raw)
+          '
+          ); then
+            echo "❌ Could not confirm the AWS principal"
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]] || [ -z "$DEV_E2E_ROLE_NAME" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "❌ AWS principal is not the dedicated DEV E2E role session"
+            exit 1
+          fi
+          echo "✓ AWS principal is the dedicated DEV E2E role session"
+
+      # 取得失敗・空値・None・NUL や改行など制御文字を含む値 (末尾の改行を含む) は、
+      # シェル変数へ格納したりマスク指示・出力を行う前に生バイトで失敗にする (以前は空文字に
+      # 置き換えて先へ進んでいた)。値は1行に限るので GITHUB_OUTPUT に別の行を足せない。
+      # AWS CLI のエラー (主体の ARN を含みうる) は出力しない。
       - name: Get DEV environment config from SSM
         id: config
+        env:
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/dev-e2e-aws/credentials
         run: |
-          BASE_URL=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/public-url" --query "Parameter.Value" --output text 2>/dev/null || echo "")
-          BASIC_USER=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/username" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
-          BASIC_PASS=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+          set -o pipefail
+          for name in $(compgen -e); do
+            case "$name" in
+              AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE) ;;
+              AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)
+                unset "$name" ;;
+            esac
+          done
+          read_parameter() {
+            local value
+            # NUL を含む制御文字と末尾の改行は、シェル変数に入る前に生バイトで検査する。
+            # AWS CLI (--output text) が末尾に付ける改行1つだけを外し、値側の改行や空値・None を拒否する。
+            if ! value=$(
+              aws ssm get-parameter --name "/serverless-blog/dev/$1" "${@:2}" --query "Parameter.Value" --output text 2>/dev/null \
+              | python3 -I -c '
+          import sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if not raw or raw == b"None":
+              sys.exit(2)
+          try:
+              text = raw.decode("utf-8")
+          except UnicodeDecodeError:
+              sys.exit(3)
+          if any(ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f or c in ("\u2028", "\u2029") for c in text):
+              sys.exit(3)
+          sys.stdout.buffer.write(raw)
+          '
+            ); then
+              echo "❌ Could not read a valid single-line SSM parameter $1" >&2
+              return 1
+            fi
+            printf '%s' "$value"
+          }
+          # ワークフローコマンド用に % を符号化してマスクする (改行・CR は上で拒否済み)
+          mask() {
+            if [ -n "$1" ]; then echo "::add-mask::${1//%/%25}"; fi
+          }
+          BASE_URL=$(read_parameter cdn/public-url) || exit 1
+          BASIC_USER=$(read_parameter basic-auth/username) || exit 1
+          BASIC_PASS=$(read_parameter basic-auth/password --with-decryption) || exit 1
 
-          echo "::add-mask::$BASIC_USER"
-          echo "::add-mask::$BASIC_PASS"
+          if [[ "$BASIC_USER" == *%* ]]; then
+            mask "$BASIC_USER"
+          else
+            echo "::add-mask::$BASIC_USER"
+          fi
+          if [[ "$BASIC_PASS" == *%* ]]; then
+            mask "$BASIC_PASS"
+          else
+            echo "::add-mask::$BASIC_PASS"
+          fi
           if [ -n "$BASIC_USER" ] && [ -n "$BASIC_PASS" ]; then
             # Basic ヘッダーの符号化値もマスクする (ログに出さない前提の多重防御)
             echo "::add-mask::$(printf '%s:%s' "$BASIC_USER" "$BASIC_PASS" | base64 | tr -d '\n')"
@@ -1300,8 +1445,8 @@ jobs:
           E2E_ADMIN_PASSWORD=""
           case "$DEV_E2E_ADMIN_SIGN_IN" in
             enabled)
-              E2E_ADMIN_EMAIL=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-email" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
-              E2E_ADMIN_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+              E2E_ADMIN_EMAIL=$(read_parameter e2e/admin-email --with-decryption) || exit 1
+              E2E_ADMIN_PASSWORD=$(read_parameter e2e/admin-password --with-decryption) || exit 1
               ;;
             disabled) ;;
             *)
@@ -1310,8 +1455,8 @@ jobs:
               ;;
           esac
 
-          echo "::add-mask::$E2E_ADMIN_EMAIL"
-          echo "::add-mask::$E2E_ADMIN_PASSWORD"
+          mask "$E2E_ADMIN_EMAIL"
+          mask "$E2E_ADMIN_PASSWORD"
 
           echo "base_url=$BASE_URL" >> $GITHUB_OUTPUT
           echo "basic_user=$BASIC_USER" >> $GITHUB_OUTPUT
@@ -1319,10 +1464,16 @@ jobs:
           echo "e2e_admin_email=$E2E_ADMIN_EMAIL" >> $GITHUB_OUTPUT
           echo "e2e_admin_password=$E2E_ADMIN_PASSWORD" >> $GITHUB_OUTPUT
 
-      # The SSM read above swallows errors, so an unreadable parameter used to
-      # skip the E2E run silently and still report the job green. The cdn module
-      # creates /serverless-blog/dev/cdn/public-url unconditionally, so an empty
-      # value means the post-deploy verification did not happen at all. (#480)
+          # enabled では以降に AWS を使うステップがない。ブラウザ実行の前に一時認証情報を消す。
+          if [ "$DEV_E2E_ADMIN_SIGN_IN" == "enabled" ] && [ -n "${AWS_SHARED_CREDENTIALS_FILE:-}" ]; then
+            rm -f -- "$AWS_SHARED_CREDENTIALS_FILE"
+          fi
+
+      # The SSM read above now fails on errors and empty values; this stays as a
+      # second guard. An unreadable parameter used to skip the E2E run silently and
+      # still report the job green. The cdn module creates
+      # /serverless-blog/dev/cdn/public-url unconditionally, so an empty value means
+      # the post-deploy verification did not happen at all. (#480)
       - name: Verify BASE_URL was resolved
         env:
           BASE_URL: ${{ steps.config.outputs.base_url }}
@@ -1350,6 +1501,11 @@ jobs:
       - name: Run Post-Deploy E2E Tests (Public)
         id: e2e_public
         run: |
+          # ブラウザ実行に AWS_* (認証情報・プロファイル・ファイルの場所・リージョン) と
+          # OIDC トークン取得用の値を渡さない
+          for name in $(compgen -e); do
+            case "$name" in AWS_* | ACTIONS_ID_TOKEN_*) unset "$name" ;; esac
+          done
           rm -f "$E2E_SAFE_SUMMARY_FILE"
           bun run test:e2e:aws -- --project=chromium --workers=1
         env:
@@ -1377,9 +1533,60 @@ jobs:
       # サマリーに明示する。資格情報は使わず、Enabled 以外の属性も出力しない。
       - name: Verify DEV E2E admin stays disabled
         if: always() && !cancelled() && steps.config.outcome == 'success' && env.DEV_E2E_ADMIN_SIGN_IN == 'disabled'
+        env:
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/dev-e2e-aws/credentials
+        # pool ID も1行・Cognito の pool ID に使える文字だけを確かめてから呼ぶ。
+        # SSM / Cognito のエラーは生の stderr を出さず固定文で失敗させる。
+        # disabled 用の権限 (pool ID 読取と AdminGetUser) は disabled の間だけ付ける。
         run: |
-          POOL_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text)
-          ENABLED=$(aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text)
+          set -o pipefail
+          for name in $(compgen -e); do
+            case "$name" in
+              AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE) ;;
+              AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)
+                unset "$name" ;;
+            esac
+          done
+          remove_credentials() {
+            if [ -n "${AWS_SHARED_CREDENTIALS_FILE:-}" ]; then rm -f -- "$AWS_SHARED_CREDENTIALS_FILE"; fi
+          }
+          trap remove_credentials EXIT
+          if ! POOL_ID=$(
+            aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text 2>/dev/null \
+            | python3 -I -c '
+          import re, sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if not raw or raw == b"None":
+              sys.exit(2)
+          try:
+              text = raw.decode("ascii")
+          except UnicodeDecodeError:
+              sys.exit(3)
+          if re.fullmatch(r"[A-Za-z0-9_-]{1,55}", text) is None:
+              sys.exit(3)
+          sys.stdout.buffer.write(raw)
+          '
+          ); then
+            echo "❌ Could not read a valid DEV Cognito user pool id"
+            exit 1
+          fi
+          if ! ENABLED=$(
+            aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text 2>/dev/null \
+            | python3 -I -c '
+          import sys
+          raw = sys.stdin.buffer.read()
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if raw != b"False":
+              sys.exit(2)
+          sys.stdout.buffer.write(raw)
+          '
+          ); then
+            echo "❌ Could not read the DEV E2E admin state"
+            exit 1
+          fi
           if [ "$ENABLED" != "False" ]; then
             echo "❌ DEV E2E admin is not confirmed disabled"
             exit 1
@@ -1405,6 +1612,11 @@ jobs:
         # サインインが有効なときだけ実行する (無効時は上の Verify が未実施を明示)
         if: env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
         run: |
+          # ブラウザ実行に AWS_* (認証情報・プロファイル・ファイルの場所・リージョン) と
+          # OIDC トークン取得用の値を渡さない
+          for name in $(compgen -e); do
+            case "$name" in AWS_* | ACTIONS_ID_TOKEN_*) unset "$name" ;; esac
+          done
           rm -f "$E2E_SAFE_SUMMARY_FILE"
           bun run test:e2e:aws:admin -- --workers=1
         env:
@@ -1445,6 +1657,11 @@ jobs:
         env:
           BASE_URL: ${{ steps.config.outputs.base_url }}
           BASIC_AUTH: ${{ steps.config.outputs.basic_user }}:${{ steps.config.outputs.basic_pass }}
+
+      # 途中で失敗・中断しても一時認証情報を残さない
+      - name: Remove DEV E2E AWS credentials
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/dev-e2e-aws"
 
   # =======================================
   # Post-Deploy Smoke Test (PRD)

@@ -104,6 +104,8 @@ terraform apply -target=module.cdn
 GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）を使用します。
 
 > **OIDC認証の仕組み**: GitHub Actionsワークフロー内で`aws-actions/configure-aws-credentials@v4`アクションを使用することで、長期的なアクセスキーを保存せずに、短期的なAWS認証情報を自動的に取得できます。ワークフロー実行時にGitHubが発行するOIDCトークンを使用して、AWSのSTSサービスからセッション認証情報を取得します。
+>
+> 例外として DEV の管理 E2E（`post-deploy-e2e-dev`）はこのアクションを使わず、`scripts/ci/dev_e2e_auth.py` が GitHub OIDC だけで専用ロールを引き受ける（[dev-e2e-iam.md](dev-e2e-iam.md)）。
 
 **設定済みの機能**:
 - ✅ `.github/workflows/deploy.yml`でOIDC認証を設定済み
@@ -136,6 +138,10 @@ GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）
 8. ロール名：`GitHubActions-Deploy-Dev-Role`
 9. 信頼関係を編集して、GitHubリポジトリを指定：
 
+DEV の job は `environment: dev` を指定するため、OIDC トークンの `sub` は ref ではなく
+`repo:YOUR_ORG/YOUR_REPO:environment:dev` になる。ワイルドカード（`StringLike`）にせず完全一致で指定する。
+`dev` 以外の環境（後述の `dev-e2e` を含む）がこのロールに一致してはならない。
+
 ```json
 {
   "Version": "2012-10-17",
@@ -148,16 +154,21 @@ GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
-        },
-        "StringLike": {
-          "token.actions.githubusercontent.com:sub": "repo:YOUR_ORG/YOUR_REPO:ref:refs/heads/develop"
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:YOUR_ORG/YOUR_REPO:environment:dev"
         }
       }
     }
   ]
 }
 ```
+
+##### DEV 管理 E2E 用 IAM ロール
+
+`post-deploy-e2e-dev` だけは管理者ロールを使わず、専用の最小権限ロール `serverless-blog-dev-e2e`
+（パスなし、`ssm:GetParameter` を対象パラメータに限定）を `dev-e2e` 環境から引き受ける。trust の `sub` は
+`repo:YOUR_ORG/YOUR_REPO:environment:dev-e2e`、`ref` は `refs/heads/develop`。権限・切替・復旧は
+[dev-e2e-iam.md](dev-e2e-iam.md) を参照。上の DEV ロールの `sub` を完全一致に狭めることが分離の前提。
 
 ##### prd環境用IAMロール
 
@@ -190,6 +201,16 @@ GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）
    - **Name**: `AWS_ROLE_ARN`
    - **Value**: dev環境のIAMロールARN（例: `arn:aws:iam::123456789012:role/GitHubActions-Deploy-Dev-Role`）
 
+##### dev-e2e環境（DEV 管理 E2E 専用）
+
+1. Name: `dev-e2e`（job の初回実行より前に作成し、自動作成に任せない）
+2. Deployment branches: **Selected branches** で `develop` のみ（タグは許可しない）
+3. 「Environment secrets」で以下のシークレットだけを追加：
+   - **Name**: `AWS_DEV_E2E_ROLE_ARN`
+   - **Value**: 専用ロール `serverless-blog-dev-e2e` の ARN（パスなし）
+4. `AWS_ROLE_ARN` はこの環境に置かない。workflow は `AWS_DEV_E2E_ROLE_ARN` が DEV アカウントの専用ロールと
+   完全一致しない場合に失敗し、他の ARN へフォールバックしない（[dev-e2e-iam.md](dev-e2e-iam.md)）。
+
 ##### prd環境
 
 1. Name: `prd`
@@ -201,7 +222,7 @@ GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）
    - **Value**: prd環境のIAMロールARN（例: `arn:aws:iam::987654321098:role/GitHubActions-Deploy-Prd-Role`）
 
 **ポイント**:
-- 両環境で同じSecret名（`AWS_ROLE_ARN`）を使用
+- 両環境で同じSecret名（`AWS_ROLE_ARN`）を使用（例外: DEV の管理 E2E は `dev-e2e` 環境の `AWS_DEV_E2E_ROLE_ARN`）
 - ワークフロー内でEnvironment名が動的に決定される（develop → dev, main → prd）
 - 各Environmentから適切なARNが自動的に読み込まれる
 
@@ -220,6 +241,7 @@ GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）
 **動作フロー**:
 ```
 develop ブランチ push → Environment: dev → secrets.AWS_ROLE_ARN (dev環境のARN)
+                      → (E2E のみ) Environment: dev-e2e → secrets.AWS_DEV_E2E_ROLE_ARN (専用ロール)
 main ブランチ push → Environment: prd → secrets.AWS_ROLE_ARN (prd環境のARN) + 手動承認
 ```
 

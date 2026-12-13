@@ -1,0 +1,1111 @@
+// DEV の管理 E2E だけを専用の最小権限ロールへ分離する契約 (docs/dev-e2e-iam.md)。
+// AWS へは接続しない。アカウント・ARN・資格情報はすべて架空値で、実値は出力しない。
+import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+type Step = {
+  name?: string;
+  id?: string;
+  if?: string;
+  uses?: string;
+  run?: string;
+  with?: Record<string, unknown>;
+  env?: Record<string, unknown>;
+};
+type Job = {
+  name?: string;
+  environment?: unknown;
+  permissions?: Record<string, string>;
+  env?: Record<string, string>;
+  if?: string;
+  steps?: Step[];
+};
+type Workflow = { jobs: Record<string, Job> };
+
+const deployText = readFileSync('.github/workflows/deploy.yml', 'utf8');
+const deploy = Bun.YAML.parse(deployText) as Workflow;
+const ciSecure = Bun.YAML.parse(
+  readFileSync('.github/workflows/ci-secure.yml', 'utf8')
+) as Workflow;
+const e2e = deploy.jobs['post-deploy-e2e-dev'];
+const steps = e2e.steps ?? [];
+
+const ROLE_STEP = 'Verify dedicated DEV E2E role';
+const CREDENTIALS_STEP = 'Assume dedicated DEV E2E role (GitHub OIDC)';
+const CLEANUP_STEP = 'Remove DEV E2E AWS credentials';
+const PRINCIPAL_STEP = 'Verify AWS principal is the dedicated DEV E2E role';
+const CONFIG_STEP = 'Get DEV environment config from SSM';
+const VERIFY_DISABLED = 'Verify DEV E2E admin stays disabled';
+const PUBLIC_RUN = 'Run Post-Deploy E2E Tests (Public)';
+const ADMIN_RUN = 'Run Post-Deploy E2E Tests (Admin)';
+
+// 架空のアカウントとロール名 (AWS ドキュメントの例示値)
+const FAKE_ACCOUNT = '111122223333';
+const OTHER_ACCOUNT = '444455556666';
+const ROLE_NAME = 'serverless-blog-dev-e2e';
+const GOOD_ARN = `arn:aws:iam::${FAKE_ACCOUNT}:role/${ROLE_NAME}`;
+
+function step(name: string): Step {
+  const found = steps.find((s) => s.name === name);
+  expect(found, `missing step ${name}`).toBeDefined();
+  return found as Step;
+}
+
+function stepIndex(name: string): number {
+  return steps.findIndex((s) => s.name === name);
+}
+
+function allJobs(): [string, string, Job][] {
+  return [
+    ...Object.entries(deploy.jobs).map(
+      ([id, job]) => ['deploy.yml', id, job] as [string, string, Job]
+    ),
+    ...Object.entries(ciSecure.jobs).map(
+      ([id, job]) => ['ci-secure.yml', id, job] as [string, string, Job]
+    ),
+  ];
+}
+
+function credentialStep(job: Job): Step | undefined {
+  return job.steps?.find((s) =>
+    s.uses?.startsWith('aws-actions/configure-aws-credentials@')
+  );
+}
+
+// Runs a step script in a temporary checkout with fake `aws` / `bun`. Nothing
+// leaves the directory, and the directory is removed afterwards.
+function runScript(
+  script: string,
+  env: Record<string, string>,
+  options: {
+    aws?: string;
+    account?: string | null;
+    bun?: string;
+    credentials?: boolean;
+  } = {}
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'dev-e2e-iam-'));
+  try {
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    mkdirSync(join(dir, 'scripts'));
+    if (options.account !== null) {
+      writeFileSync(
+        join(dir, 'scripts', 'rotate_dev_access.py'),
+        `PREFIX = "/serverless-blog/dev"\nDEV_ACCOUNT = "${options.account ?? FAKE_ACCOUNT}"\n`
+      );
+    }
+    writeFileSync(
+      join(bin, 'aws'),
+      `#!/bin/bash\necho "$*" >> "${dir}/calls"\n${options.aws ?? 'exit 99'}\n`
+    );
+    writeFileSync(
+      join(bin, 'bun'),
+      `#!/bin/bash\n${options.bun ?? 'env > "$DUMP_FILE"'}\n`
+    );
+    chmodSync(join(bin, 'aws'), 0o700);
+    chmodSync(join(bin, 'bun'), 0o700);
+    for (const file of ['output', 'summary', 'calls', 'env-dump']) {
+      writeFileSync(join(dir, file), '');
+    }
+    const credentialsFile = join(dir, 'dev-e2e-aws', 'credentials');
+    if (options.credentials) {
+      mkdirSync(join(dir, 'dev-e2e-aws'));
+      writeFileSync(credentialsFile, '[dev-e2e]\nfixture-credentials\n');
+    }
+    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        PATH: `${bin}:/usr/bin:/bin`,
+        GITHUB_OUTPUT: join(dir, 'output'),
+        GITHUB_STEP_SUMMARY: join(dir, 'summary'),
+        DUMP_FILE: join(dir, 'env-dump'),
+        RUNNER_TEMP: dir,
+        ...(options.credentials
+          ? { AWS_SHARED_CREDENTIALS_FILE: credentialsFile }
+          : {}),
+        ...env,
+      },
+    });
+    const read = (file: string) => readFileSync(join(dir, file), 'utf8');
+    return {
+      status: result.status,
+      // GitHub は ::add-mask:: 行そのものを表示しないので、見える出力から除く
+      log: (result.stdout + result.stderr)
+        .split('\n')
+        .filter((line) => !line.startsWith('::add-mask::'))
+        .join('\n'),
+      masks: (result.stdout + result.stderr)
+        .split('\n')
+        .filter((line) => line.startsWith('::add-mask::')),
+      output: read('output'),
+      calls: read('calls'),
+      envDump: read('env-dump'),
+      summary: read('summary'),
+      credentialsLeft: options.credentials
+        ? spawnSync('test', ['-e', credentialsFile]).status === 0
+        : false,
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('only the DEV E2E job moves to dev-e2e and its dedicated role', () => {
+  test('the E2E job keeps its id, name and dependencies and uses dev-e2e', () => {
+    expect(e2e.name).toBe('Post-Deploy E2E Tests (DEV)');
+    expect(e2e.environment).toBe('dev-e2e');
+    expect(e2e.permissions).toEqual({
+      contents: 'read',
+      'id-token': 'write',
+    });
+    expect(e2e.env).toEqual({
+      DEV_E2E_ROLE_NAME: ROLE_NAME,
+      AWS_CONFIG_FILE: '/dev/null',
+      AWS_PROFILE: 'dev-e2e',
+      AWS_EC2_METADATA_DISABLED: 'true',
+    });
+    expect(e2e.if).toContain(
+      "needs.detect-changes.outputs.target-env == 'dev'"
+    );
+  });
+
+  test('the E2E job reads only AWS_DEV_E2E_ROLE_ARN: no old ARN, variable or static key fallback', () => {
+    const job = deployText.slice(
+      deployText.indexOf('\n  post-deploy-e2e-dev:\n'),
+      deployText.indexOf('\n  post-deploy-smoke-prd:\n')
+    );
+    const secrets = [...job.matchAll(/secrets\.([A-Za-z0-9_]+)/g)].map(
+      (m) => m[1]
+    );
+    expect(secrets.length).toBeGreaterThan(0);
+    expect(new Set(secrets)).toEqual(new Set(['AWS_DEV_E2E_ROLE_ARN']));
+    const code = job
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    for (const forbidden of [
+      'secrets.AWS_ROLE_ARN',
+      'vars.',
+      'aws-access-key-id',
+      'aws-secret-access-key',
+      'aws-session-token',
+      'role-chaining',
+      'web-identity-token-file',
+      'AWS_ACCESS_KEY_ID:',
+      'AWS_SECRET_ACCESS_KEY:',
+      'AWS_SESSION_TOKEN:',
+    ]) {
+      expect(code, forbidden).not.toContain(forbidden);
+    }
+    // 専用 secret を読む行に代替値の式 (||) を置かない
+    for (const line of code.split('\n').filter((l) => l.includes('secrets.'))) {
+      expect(line).not.toContain('||');
+      expect(line).not.toContain('&&');
+    }
+    expect(step(CREDENTIALS_STEP).env).toEqual({
+      DEV_E2E_ROLE_ARN: '${{ secrets.AWS_DEV_E2E_ROLE_ARN }}',
+      AWS_SHARED_CREDENTIALS_FILE: '${{ runner.temp }}/dev-e2e-aws/credentials',
+    });
+    expect(step(ROLE_STEP).env).toEqual({
+      DEV_E2E_ROLE_ARN: '${{ secrets.AWS_DEV_E2E_ROLE_ARN }}',
+    });
+  });
+
+  test('authentication is GitHub OIDC only, through the reviewed helper (no configure-aws-credentials)', () => {
+    // configure-aws-credentials logs the AssumedRoleId and falls back to other
+    // credential sources without an OIDC request token (docs/dev-e2e-iam.md).
+    const credentials = step(CREDENTIALS_STEP);
+    expect(credentials.uses).toBeUndefined();
+    expect(credentials.run).toBe('python3 -I scripts/ci/dev_e2e_auth.py');
+    expect(JSON.stringify(e2e)).not.toContain('configure-aws-credentials');
+    const helper = readFileSync('scripts/ci/dev_e2e_auth.py', 'utf8');
+    expect(helper).toContain('SESSION_PREFIX = "GitHubActions-E2E-DEV"');
+    expect(helper).toContain('f"{SESSION_PREFIX}-{run_id}-{attempt}"');
+    expect(helper).toContain('DURATION_SECONDS = 1800');
+    expect(helper).toContain('AUDIENCE = "sts.amazonaws.com"');
+    expect(helper).toContain('ENVIRONMENT = "dev-e2e"');
+    expect(helper).toContain('REF = "refs/heads/develop"');
+    // 標準ライブラリだけ (新しい依存なし)。AWS SDK・CLI の認証情報探索を使わない。
+    for (const forbidden of ['boto', 'botocore', 'subprocess', 'requests']) {
+      expect(helper).not.toMatch(
+        new RegExp(`^import ${forbidden}|^from ${forbidden}`, 'm')
+      );
+    }
+  });
+
+  test('the helper passes its isolated tests (fictitious OIDC and STS)', () => {
+    const result = spawnSync('python3', ['scripts/ci/dev_e2e_auth.test.py'], {
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stderr).toMatch(/Ran \d+ tests/);
+    expect(result.stderr).toContain('OK');
+  });
+
+  test('temporary credentials are removed when no later step needs them', () => {
+    const config = step(CONFIG_STEP).run as string;
+    expect(config).toContain(
+      'if [ "$DEV_E2E_ADMIN_SIGN_IN" == "enabled" ] && [ -n "${AWS_SHARED_CREDENTIALS_FILE:-}" ]; then'
+    );
+    expect(step(VERIFY_DISABLED).run).toContain('trap remove_credentials EXIT');
+    const cleanup = step(CLEANUP_STEP);
+    expect(cleanup.if).toBe('always()');
+    expect(cleanup.run).toBe('rm -rf -- "$RUNNER_TEMP/dev-e2e-aws"');
+    expect(stepIndex(CLEANUP_STEP)).toBe(steps.length - 1);
+  });
+
+  test('role check, credentials, principal check and SSM run in that order before any browser', () => {
+    const order = [
+      ROLE_STEP,
+      CREDENTIALS_STEP,
+      PRINCIPAL_STEP,
+      CONFIG_STEP,
+      PUBLIC_RUN,
+      VERIFY_DISABLED,
+      ADMIN_RUN,
+    ].map(stepIndex);
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    for (const name of [ROLE_STEP, PRINCIPAL_STEP, CONFIG_STEP]) {
+      expect(step(name).if, name).toBeUndefined();
+      expect(JSON.stringify(step(name))).not.toContain('continue-on-error');
+    }
+    expect(
+      steps.filter((s) => s.run?.includes('dev_e2e_auth.py'))
+    ).toHaveLength(1);
+  });
+
+  test('the six existing DEV paths keep environment dev and the shared AWS_ROLE_ARN', () => {
+    const expected: [Workflow, string, string][] = [
+      [ciSecure, 'terraform-plan-dev', 'dev'],
+      [deploy, 'deploy-infrastructure-dev', 'dev'],
+      [
+        deploy,
+        'build-frontend-admin',
+        '${{ needs.detect-changes.outputs.github-env }}',
+      ],
+      [deploy, 'deploy-admin-dev', 'dev'],
+      [deploy, 'build-astro', '${{ needs.detect-changes.outputs.github-env }}'],
+      [deploy, 'deploy-astro-dev', 'dev'],
+    ];
+    for (const [workflow, id, environment] of expected) {
+      const job = workflow.jobs[id];
+      expect(job.environment, id).toBe(environment);
+      expect(credentialStep(job)?.with?.['role-to-assume'], id).toBe(
+        '${{ secrets.AWS_ROLE_ARN }}'
+      );
+    }
+    // 共用 build の環境マッピング (dev -> dev, prd -> prod) は変えない
+    const envStep = deploy.jobs['detect-changes'].steps?.find(
+      (s) => s.id === 'env'
+    );
+    expect(envStep?.run).toContain('echo "github-env=prod" >> $GITHUB_OUTPUT');
+    expect(envStep?.run).toContain(
+      'echo "github-env=${TARGET_ENV}" >> $GITHUB_OUTPUT'
+    );
+  });
+
+  test('no other job uses dev-e2e or the dedicated role, and no new job requests id-token', () => {
+    const idToken: string[] = [];
+    for (const [file, id, job] of allJobs()) {
+      if (job.permissions?.['id-token'] === 'write')
+        idToken.push(`${file}:${id}`);
+      if (id === 'post-deploy-e2e-dev') continue;
+      expect(job.environment, id).not.toBe('dev-e2e');
+      expect(JSON.stringify(job), id).not.toContain('AWS_DEV_E2E_ROLE_ARN');
+    }
+    expect(idToken.sort()).toEqual(
+      [
+        'ci-secure.yml:terraform-plan-dev',
+        'ci-secure.yml:terraform-plan-prd',
+        'deploy.yml:deploy-infrastructure-dev',
+        'deploy.yml:deploy-infrastructure-prd',
+        'deploy.yml:build-frontend-admin',
+        'deploy.yml:deploy-admin-dev',
+        'deploy.yml:deploy-admin-prd',
+        'deploy.yml:build-astro',
+        'deploy.yml:deploy-astro-dev',
+        'deploy.yml:deploy-astro-prd',
+        'deploy.yml:post-deploy-e2e-dev',
+      ].sort()
+    );
+    // 他の workflow も専用ロールや id-token を持たない
+    const others = spawnSync('git', ['ls-files', '.github/workflows'], {
+      encoding: 'utf8',
+    })
+      .stdout.split('\n')
+      .filter((f) => /\.ya?ml$/.test(f))
+      .filter((f) => !/\/(deploy|ci-secure)\.yml$/.test(f));
+    expect(others.length).toBeGreaterThan(0);
+    for (const file of others) {
+      const text = readFileSync(file, 'utf8');
+      expect(text, file).not.toContain('AWS_DEV_E2E_ROLE_ARN');
+      expect(text, file).not.toMatch(/environment:\s*dev-e2e/);
+    }
+  });
+
+  test('the expected DEV account comes from the existing repository constant', () => {
+    const script = step(ROLE_STEP).run as string;
+    const parse = script
+      .split('\n')
+      .find((line) => line.includes('EXPECTED_ACCOUNT=$('));
+    expect(parse).toBeDefined();
+    // 実ファイルから 12 桁がちょうど1つ得られること (値は出力しない)
+    const result = spawnSync(
+      'bash',
+      ['-c', `${parse}\n[[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]]`],
+      { encoding: 'utf8' }
+    );
+    expect(result.status).toBe(0);
+    expect(step(PRINCIPAL_STEP).run).toContain(parse?.trim() as string);
+    // workflow / 新規文書にアカウント ID らしい値を直書きしない
+    expect(deployText).not.toMatch(/\b\d{12}\b/);
+    expect(readFileSync('docs/dev-e2e-iam.md', 'utf8')).not.toMatch(
+      /\b\d{12}\b/
+    );
+  });
+});
+
+describe('dedicated role ARN is checked before assuming it (fictitious values)', () => {
+  const script = () => step(ROLE_STEP).run as string;
+  const base = {
+    GITHUB_REF: 'refs/heads/develop',
+    DEV_E2E_ROLE_NAME: ROLE_NAME,
+  };
+
+  test('the exact dedicated role on develop is accepted without printing it', () => {
+    const result = runScript(script(), { ...base, DEV_E2E_ROLE_ARN: GOOD_ARN });
+    expect(result.status, result.log).toBe(0);
+    expect(result.log).not.toContain(FAKE_ACCOUNT);
+    expect(result.log).not.toContain('arn:aws');
+    expect(result.calls).toBe('');
+  });
+
+  for (const [label, arn] of [
+    ['missing secret', ''],
+    [
+      'DEV administrator role',
+      `arn:aws:iam::${FAKE_ACCOUNT}:role/GitHubActions-Deploy-Dev-Role`,
+    ],
+    ['other account', `arn:aws:iam::${OTHER_ACCOUNT}:role/${ROLE_NAME}`],
+    ['role with a path', `arn:aws:iam::${FAKE_ACCOUNT}:role/e2e/${ROLE_NAME}`],
+    ['name prefix', `arn:aws:iam::${FAKE_ACCOUNT}:role/${ROLE_NAME}-admin`],
+    ['name suffix', `arn:aws:iam::${FAKE_ACCOUNT}:role/x-${ROLE_NAME}`],
+    [
+      'other partition',
+      `arn:aws-us-gov:iam::${FAKE_ACCOUNT}:role/${ROLE_NAME}`,
+    ],
+    ['trailing space', `${GOOD_ARN} `],
+    ['trailing newline', `${GOOD_ARN}\n`],
+    ['user instead of role', `arn:aws:iam::${FAKE_ACCOUNT}:user/${ROLE_NAME}`],
+    ['wildcard', `arn:aws:iam::${FAKE_ACCOUNT}:role/*`],
+  ]) {
+    test(`${label} is rejected`, () => {
+      const result = runScript(script(), { ...base, DEV_E2E_ROLE_ARN: arn });
+      expect(result.status).not.toBe(0);
+      expect(result.log).toContain(
+        'AWS_DEV_E2E_ROLE_ARN is missing or is not the dedicated DEV E2E role'
+      );
+      expect(result.log).not.toContain(FAKE_ACCOUNT);
+      expect(result.log).not.toContain(OTHER_ACCOUNT);
+    });
+  }
+
+  for (const ref of [
+    'refs/heads/main',
+    'refs/heads/feature/x',
+    'refs/tags/v1',
+    'refs/pull/1/merge',
+    '',
+  ]) {
+    test(`ref '${ref}' is rejected even with the right ARN`, () => {
+      const result = runScript(script(), {
+        ...base,
+        GITHUB_REF: ref,
+        DEV_E2E_ROLE_ARN: GOOD_ARN,
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.log).toContain('DEV E2E runs only on refs/heads/develop');
+    });
+  }
+
+  for (const [label, account] of [
+    ['missing account constant', null],
+    ['malformed account constant', '12345'],
+  ] as const) {
+    test(`${label} fails closed`, () => {
+      const result = runScript(
+        script(),
+        { ...base, DEV_E2E_ROLE_ARN: `arn:aws:iam:::role/${ROLE_NAME}` },
+        { account }
+      );
+      expect(result.status).not.toBe(0);
+    });
+  }
+
+  test('an empty role name fails closed', () => {
+    const result = runScript(script(), {
+      ...base,
+      DEV_E2E_ROLE_NAME: '',
+      DEV_E2E_ROLE_ARN: `arn:aws:iam::${FAKE_ACCOUNT}:role/`,
+    });
+    expect(result.status).not.toBe(0);
+  });
+});
+
+describe('the authenticated principal is checked without disclosing it (fictitious values)', () => {
+  const script = () => step(PRINCIPAL_STEP).run as string;
+  const env = {
+    DEV_E2E_ROLE_NAME: ROLE_NAME,
+    GITHUB_RUN_ID: '1234567890',
+    GITHUB_RUN_ATTEMPT: '2',
+  };
+  const session = 'GitHubActions-E2E-DEV-1234567890-2';
+  const principal = (arn: string) =>
+    `case "$*" in "sts get-caller-identity --query Arn --output text") echo "${arn}" ;; *) exit 99 ;; esac`;
+
+  test('the dedicated role session of this run attempt passes', () => {
+    const result = runScript(script(), env, {
+      aws: principal(
+        `arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/${session}`
+      ),
+    });
+    expect(result.status, result.log).toBe(0);
+    expect(result.log).not.toContain(FAKE_ACCOUNT);
+    expect(result.log).not.toContain('arn:aws');
+  });
+
+  for (const [label, aws] of [
+    [
+      'DEV administrator role',
+      principal(
+        `arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/GitHubActions-Deploy-Dev-Role/${session}`
+      ),
+    ],
+    [
+      'other account',
+      principal(
+        `arn:aws:sts::${OTHER_ACCOUNT}:assumed-role/${ROLE_NAME}/${session}`
+      ),
+    ],
+    [
+      'other run attempt',
+      principal(
+        `arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/GitHubActions-E2E-DEV-1234567890-1`
+      ),
+    ],
+    [
+      'old fixed session name',
+      principal(
+        `arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/GitHubActions-E2E-DEV`
+      ),
+    ],
+    ['IAM user', principal(`arn:aws:iam::${FAKE_ACCOUNT}:user/${ROLE_NAME}`)],
+    ['empty identity', 'echo'],
+    [
+      'nul byte in principal',
+      `/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/${session}\\x00\\n")'`,
+    ],
+    [
+      'newline in principal',
+      `printf 'arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/${session}\\nextra\\n'`,
+    ],
+    [
+      'STS failure with an ARN in the error',
+      `echo "arn:aws:sts::${OTHER_ACCOUNT}:assumed-role/x/y is not authorized" >&2; exit 254`,
+    ],
+    ['no credentials', 'echo "Unable to locate credentials" >&2; exit 253'],
+  ]) {
+    test(`${label} fails without disclosing the principal`, () => {
+      const result = runScript(script(), env, { aws });
+      expect(result.status).not.toBe(0);
+      expect(result.log).not.toContain(FAKE_ACCOUNT);
+      expect(result.log).not.toContain(OTHER_ACCOUNT);
+      expect(result.log).not.toContain('arn:aws');
+      expect(result.log).not.toContain('null byte');
+    });
+  }
+});
+
+describe('SSM reads are mode-specific, exact and fail closed (fictitious values)', () => {
+  const script = () => step(CONFIG_STEP).run as string;
+  const values = `case "$*" in
+  *e2e/admin-password*) echo fixture-secret-password ;;
+  *e2e/admin-email*) echo fixture-user@example.invalid ;;
+  *basic-auth/password*) echo fixture-basic-secret ;;
+  *) echo fixture-config ;;
+esac`;
+  const names = (calls: string) =>
+    calls
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => line.match(/--name (\S+)/)?.[1]);
+
+  test('enabled reads exactly the five parameters with GetParameter only', () => {
+    const result = runScript(
+      script(),
+      { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+      { aws: values }
+    );
+    expect(result.status, result.log).toBe(0);
+    expect(names(result.calls)).toEqual([
+      '/serverless-blog/dev/cdn/public-url',
+      '/serverless-blog/dev/basic-auth/username',
+      '/serverless-blog/dev/basic-auth/password',
+      '/serverless-blog/dev/e2e/admin-email',
+      '/serverless-blog/dev/e2e/admin-password',
+    ]);
+    for (const line of result.calls.trim().split('\n')) {
+      expect(line.startsWith('ssm get-parameter --name ')).toBe(true);
+    }
+    // SecureString だけ復号を要求する
+    expect(result.calls).not.toMatch(
+      /(public-url|basic-auth\/username) .*--with-decryption/
+    );
+    expect(result.log).not.toContain('fixture-secret');
+    expect(result.log).not.toContain('fixture-basic-secret');
+    // 秘密値は出力より前にマスクされる
+    for (const secret of [
+      'fixture-basic-secret',
+      'fixture-user@example.invalid',
+      'fixture-secret-password',
+    ]) {
+      expect(result.masks).toContain(`::add-mask::${secret}`);
+    }
+  });
+
+  test('disabled reads only the three shared parameters; the check adds only the pool id', () => {
+    const result = runScript(
+      script(),
+      { DEV_E2E_ADMIN_SIGN_IN: 'disabled' },
+      { aws: values }
+    );
+    expect(result.status, result.log).toBe(0);
+    expect(names(result.calls)).toEqual([
+      '/serverless-blog/dev/cdn/public-url',
+      '/serverless-blog/dev/basic-auth/username',
+      '/serverless-blog/dev/basic-auth/password',
+    ]);
+    const verify = step(VERIFY_DISABLED).run as string;
+    expect(verify.match(/aws ssm get-parameter --name "([^"]+)"/g)).toEqual([
+      'aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id"',
+    ]);
+  });
+
+  test('the job never uses multi-value, path, history or write SSM calls', () => {
+    const job = steps.map((s) => s.run ?? '').join('\n');
+    for (const forbidden of [
+      'get-parameters',
+      'get-parameters-by-path',
+      'get-parameter-history',
+      'describe-parameters',
+      'put-parameter',
+      '--recursive',
+      'kms ',
+      'sts assume-role',
+    ]) {
+      expect(job, forbidden).not.toContain(forbidden);
+    }
+  });
+
+  for (const name of [
+    'cdn/public-url',
+    'basic-auth/username',
+    'basic-auth/password',
+    'e2e/admin-email',
+    'e2e/admin-password',
+  ]) {
+    for (const [label, failure] of [
+      ['read error', 'echo "AccessDenied fixture-secret-arn" >&2; exit 254'],
+      ['empty value', 'echo'],
+      ['None', 'echo None'],
+    ]) {
+      test(`${name}: ${label} fails the config step without outputs`, () => {
+        const result = runScript(
+          script(),
+          { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+          {
+            aws: `case "$*" in *"/serverless-blog/dev/${name} "*) ${failure}; exit ;; esac\n${values}`,
+          }
+        );
+        expect(result.status).not.toBe(0);
+        expect(result.output).toBe('');
+        expect(result.log).toContain(`SSM parameter ${name}`);
+        expect(result.log).not.toContain('fixture-secret');
+        expect(result.log).not.toContain('fixture-basic-secret');
+      });
+    }
+  }
+});
+
+describe('browser runs get no AWS credentials or OIDC request values', () => {
+  const leaked = {
+    AWS_ACCESS_KEY_ID: 'fixture-access-key',
+    AWS_SECRET_ACCESS_KEY: 'fixture-secret-key',
+    AWS_SESSION_TOKEN: 'fixture-session-token',
+    AWS_PROFILE: 'fixture-profile',
+    AWS_ROLE_ARN: 'fixture-role',
+    AWS_WEB_IDENTITY_TOKEN_FILE: 'fixture-token-file',
+    AWS_SHARED_CREDENTIALS_FILE: '/fixture/credentials',
+    AWS_CONFIG_FILE: '/fixture/config',
+    AWS_REGION: 'fixture-region',
+    AWS_DEFAULT_REGION: 'fixture-region',
+    AWS_EC2_METADATA_DISABLED: 'fixture-true',
+    AWS_CONTAINER_CREDENTIALS_FULL_URI: 'https://fixture.invalid/creds',
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://fixture.invalid/token',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'fixture-request-token',
+  };
+
+  for (const name of [PUBLIC_RUN, ADMIN_RUN]) {
+    test(`${name} starts Playwright without them`, () => {
+      const result = runScript(step(name).run as string, {
+        ...leaked,
+        E2E_SAFE_SUMMARY_FILE: '/nonexistent/summary.json',
+        BASE_URL: 'https://fixture.invalid',
+      });
+      expect(result.status, result.log).toBe(0);
+      expect(result.envDump).toContain('BASE_URL=https://fixture.invalid');
+      for (const key of Object.keys(leaked)) {
+        expect(result.envDump).not.toContain(`${key}=`);
+      }
+      expect(result.envDump).not.toContain('fixture-');
+    });
+  }
+
+  test('AWS steps use only the job credentials file, never environment keys', () => {
+    for (const name of [
+      CREDENTIALS_STEP,
+      PRINCIPAL_STEP,
+      CONFIG_STEP,
+      VERIFY_DISABLED,
+    ]) {
+      expect(step(name).env?.AWS_SHARED_CREDENTIALS_FILE, name).toBe(
+        '${{ runner.temp }}/dev-e2e-aws/credentials'
+      );
+    }
+    // 他のステップ (ブラウザ実行を含む) には認証情報ファイルの場所を渡さない
+    for (const s of steps) {
+      if (
+        [
+          CREDENTIALS_STEP,
+          PRINCIPAL_STEP,
+          CONFIG_STEP,
+          VERIFY_DISABLED,
+        ].includes(s.name ?? '')
+      )
+        continue;
+      expect(
+        Object.keys(s.env ?? {}).filter((k) => k.startsWith('AWS_')),
+        s.name
+      ).toEqual([]);
+    }
+    for (const name of [PRINCIPAL_STEP, CONFIG_STEP, VERIFY_DISABLED]) {
+      expect(step(name).run, name).toContain('set -o pipefail');
+      expect(step(name).run, name).toContain(
+        'AWS_REGION|AWS_CONFIG_FILE|AWS_PROFILE|AWS_EC2_METADATA_DISABLED|AWS_SHARED_CREDENTIALS_FILE'
+      );
+      expect(step(name).run, name).toContain(
+        'AWS_*|ACTIONS_ID_TOKEN_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE'
+      );
+    }
+    // 認証情報を GITHUB_ENV へ書き出さない
+    expect(steps.map((s) => s.run ?? '').join('\n')).not.toContain(
+      'GITHUB_ENV'
+    );
+  });
+
+  test('AWS CLI steps scrub endpoint overrides, proxies, CA overrides, and stray credentials', () => {
+    const allowedEnv = {
+      AWS_REGION: 'ap-northeast-1',
+      AWS_CONFIG_FILE: '/dev/null',
+      AWS_PROFILE: 'dev-e2e',
+      AWS_EC2_METADATA_DISABLED: 'true',
+      AWS_SHARED_CREDENTIALS_FILE: '/fixture/credentials',
+    };
+    const pollutedEnv = {
+      AWS_ENDPOINT_URL: 'https://fixture-endpoint.invalid',
+      AWS_ENDPOINT_URL_STS: 'https://fixture-sts.invalid',
+      AWS_ENDPOINT_URL_SSM: 'https://fixture-ssm.invalid',
+      AWS_ENDPOINT_URL_COGNITO_IDP: 'https://fixture-cognito.invalid',
+      AWS_CA_BUNDLE: '/fixture/ca.pem',
+      AWS_DEFAULT_REGION: 'us-east-1',
+      AWS_DEFAULT_PROFILE: 'default',
+      AWS_ACCESS_KEY_ID: 'fixture-access-key',
+      AWS_SECRET_ACCESS_KEY: 'fixture-secret-key',
+      AWS_SESSION_TOKEN: 'fixture-session-token',
+      AWS_WEB_IDENTITY_TOKEN_FILE: '/fixture/token',
+      AWS_ROLE_ARN: 'fixture-role',
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: 'https://fixture.invalid/creds',
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: '/creds',
+      HTTP_PROXY: 'http://127.0.0.1:9999',
+      HTTPS_PROXY: 'http://127.0.0.1:9999',
+      ALL_PROXY: 'http://127.0.0.1:9999',
+      http_proxy: 'http://127.0.0.1:9999',
+      https_proxy: 'http://127.0.0.1:9999',
+      all_proxy: 'http://127.0.0.1:9999',
+      REQUESTS_CA_BUNDLE: '/fixture/requests-ca.pem',
+      CURL_CA_BUNDLE: '/fixture/curl-ca.pem',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://fixture.invalid/token',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'fixture-request-token',
+    };
+    const cases: [string, Record<string, string>, string][] = [
+      [
+        PRINCIPAL_STEP,
+        {
+          DEV_E2E_ROLE_NAME: ROLE_NAME,
+          GITHUB_RUN_ID: '1234567890',
+          GITHUB_RUN_ATTEMPT: '2',
+        },
+        `env > "$DUMP_FILE"\necho "arn:aws:sts::${FAKE_ACCOUNT}:assumed-role/${ROLE_NAME}/GitHubActions-E2E-DEV-1234567890-2"`,
+      ],
+      [
+        CONFIG_STEP,
+        { DEV_E2E_ADMIN_SIGN_IN: 'disabled' },
+        'env > "$DUMP_FILE"\necho fixture-config',
+      ],
+      [
+        VERIFY_DISABLED,
+        { DEV_E2E_ADMIN_USERNAME: 'fixture-user@example.invalid' },
+        'env > "$DUMP_FILE"\ncase "$1" in ssm) echo fixture-pool ;; *) echo False ;; esac',
+      ],
+    ];
+    for (const [name, stepEnv, aws] of cases) {
+      const result = runScript(
+        step(name).run as string,
+        { ...allowedEnv, ...pollutedEnv, ...stepEnv },
+        { aws }
+      );
+      expect(result.status, `${name}: ${result.log}`).toBe(0);
+      for (const [key, value] of Object.entries(allowedEnv)) {
+        expect(result.envDump, `${name}:${key}`).toContain(`${key}=${value}`);
+      }
+      for (const key of Object.keys(pollutedEnv)) {
+        expect(result.envDump, `${name}:${key}`).not.toContain(`${key}=`);
+      }
+    }
+  });
+});
+
+describe('enabled mode removes the credentials before any browser run', () => {
+  const values = `case "$*" in *) echo fixture-config ;; esac`;
+  test('enabled: the config step deletes the job credentials file', () => {
+    const result = runScript(
+      step(CONFIG_STEP).run as string,
+      { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+      { aws: values, credentials: true }
+    );
+    expect(result.status, result.log).toBe(0);
+    expect(result.credentialsLeft).toBe(false);
+  });
+  test('disabled: the file stays for the disabled check, which then deletes it', () => {
+    const config = runScript(
+      step(CONFIG_STEP).run as string,
+      { DEV_E2E_ADMIN_SIGN_IN: 'disabled' },
+      { aws: values, credentials: true }
+    );
+    expect(config.status, config.log).toBe(0);
+    expect(config.credentialsLeft).toBe(true);
+    for (const cognito of ['echo False', 'echo True', 'exit 254']) {
+      const verify = runScript(
+        step(VERIFY_DISABLED).run as string,
+        { DEV_E2E_ADMIN_USERNAME: 'fixture-user@example.invalid' },
+        {
+          aws: `case "$1" in ssm) echo fixture-pool ;; *) ${cognito} ;; esac`,
+          credentials: true,
+        }
+      );
+      expect(verify.credentialsLeft, cognito).toBe(false);
+    }
+  });
+});
+
+describe('SSM values must be single lines before masking or output (fictitious values)', () => {
+  const script = () => step(CONFIG_STEP).run as string;
+  const valid = `case "$*" in
+  *e2e/admin-password*) echo fixture-secret-password ;;
+  *e2e/admin-email*) echo fixture-user@example.invalid ;;
+  *basic-auth/password*) echo fixture-basic-secret ;;
+  *) echo fixture-config ;;
+esac`;
+  for (const name of [
+    'cdn/public-url',
+    'basic-auth/username',
+    'basic-auth/password',
+    'e2e/admin-email',
+    'e2e/admin-password',
+  ]) {
+    for (const [label, awsCommand] of [
+      [
+        'an embedded newline and key=value line',
+        String.raw`printf 'fixture-secret-a\ninjected=fixture-secret-b\n'`,
+      ],
+      ['a trailing newline', String.raw`printf 'fixture-secret-a\n\n'`],
+      [
+        'a carriage return',
+        String.raw`printf 'fixture-secret-a\rfixture-secret-b\n'`,
+      ],
+      ['a tab', String.raw`printf 'fixture-secret-a\tb\n'`],
+      ['an escape character', String.raw`printf 'fixture-secret-a\033[2Kb\n'`],
+      ['only a newline', String.raw`printf '\n\n'`],
+      [
+        'a NUL byte',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\x00injected\n")'`,
+      ],
+      [
+        'only a NUL byte',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"\x00\n")'`,
+      ],
+      [
+        'a C1 control byte',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\xc2\x85b\n")'`,
+      ],
+      [
+        'a Unicode line separator',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\xe2\x80\xa8b\n")'`,
+      ],
+      [
+        'invalid UTF-8 bytes',
+        String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-secret-a\xffb\n")'`,
+      ],
+      ['non-zero exit with stdout value', 'echo fixture-secret-a; exit 254'],
+    ]) {
+      test(`${name}: ${label} is rejected before shell storage without output or masks`, () => {
+        const result = runScript(
+          script(),
+          { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+          {
+            aws: `case "$*" in *"/serverless-blog/dev/${name} "*) ${awsCommand}; exit ;; esac\n${valid}`,
+          }
+        );
+        expect(result.status).not.toBe(0);
+        expect(result.output).toBe('');
+        expect(result.log).toContain(`SSM parameter ${name}`);
+        expect(result.log).not.toContain('fixture-secret');
+        expect(result.log).not.toContain('fixture-basic-secret');
+        expect(result.log).not.toContain('injected=');
+        expect(result.log).not.toContain('null byte');
+        for (const line of result.masks) {
+          expect(line).not.toContain('fixture-secret-a');
+        }
+      });
+    }
+  }
+
+  test('a % in a value is escaped for the mask command without duplicate unescaped or empty masks', () => {
+    const result = runScript(
+      script(),
+      { DEV_E2E_ADMIN_SIGN_IN: 'enabled' },
+      {
+        aws: `case "$*" in *basic-auth/password*) echo 'fixture%basic%25x'; exit 0 ;; *e2e/admin-password*) echo 'fixture%0Asecret%25x'; exit 0 ;; esac\n${valid}`,
+      }
+    );
+    expect(result.status, result.log).toBe(0);
+    expect(result.masks).toContain('::add-mask::fixture%25basic%2525x');
+    expect(result.masks).not.toContain('::add-mask::fixture%basic%25x');
+    expect(result.masks).toContain('::add-mask::fixture%250Asecret%2525x');
+    expect(result.masks).not.toContain('::add-mask::fixture%0Asecret%25x');
+    expect(result.output).toContain(
+      'e2e_admin_password=fixture%0Asecret%25x\n'
+    );
+    expect(result.output.split('\n').filter(Boolean)).toHaveLength(5);
+    expect(result.log).not.toContain('fixture%0Asecret');
+
+    const disabledResult = runScript(
+      script(),
+      { DEV_E2E_ADMIN_SIGN_IN: 'disabled' },
+      { aws: valid }
+    );
+    expect(disabledResult.status, disabledResult.log).toBe(0);
+    expect(disabledResult.masks).not.toContain('::add-mask::');
+  });
+});
+
+describe('the disabled check validates the pool id and hides raw errors (fictitious values)', () => {
+  const script = () => step(VERIFY_DISABLED).run as string;
+  const env = { DEV_E2E_ADMIN_USERNAME: 'fixture-user@example.invalid' };
+
+  test('a valid pool and Enabled=False passes and declares the skipped checks', () => {
+    const result = runScript(script(), env, {
+      aws: `case "$1" in ssm) echo fixture-pool_A1 ;; *) echo False ;; esac`,
+    });
+    expect(result.status, result.log).toBe(0);
+    expect(result.calls).toContain(
+      'cognito-idp admin-get-user --user-pool-id fixture-pool_A1 --username fixture-user@example.invalid --query Enabled --output text'
+    );
+    expect(result.summary).toContain('Enabled=false confirmed');
+    expect(result.summary).toContain('Admin login check: **NOT PERFORMED**');
+  });
+
+  for (const [label, ssm] of [
+    ['empty', 'echo'],
+    ['None', 'echo None'],
+    ['newline', String.raw`printf 'fixture-pool\nx\n'`],
+    ['trailing newline', String.raw`printf 'fixture-pool\n\n'`],
+    [
+      'nul byte',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"dummy\x00test\n")'`,
+    ],
+    [
+      'only a nul byte',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"\x00\n")'`,
+    ],
+    [
+      'C1 control',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-pool\xc2\x85\n")'`,
+    ],
+    [
+      'invalid utf-8',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"fixture-pool\xff\n")'`,
+    ],
+    ['unexpected characters', "echo 'fixture pool;x'"],
+    ['too long', `echo ${'a'.repeat(56)}`],
+    ['non-zero exit with stdout pool', 'echo fixture-pool; exit 254'],
+    [
+      'SSM error with detail',
+      'echo "fixture-detail arn:aws:sts::444455556666:x" >&2; exit 254',
+    ],
+  ]) {
+    test(`pool id ${label}: fails before calling Cognito, without raw stderr`, () => {
+      const result = runScript(script(), env, {
+        aws: `case "$1" in ssm) ${ssm} ;; *) echo False ;; esac`,
+        credentials: true,
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.calls).not.toContain('cognito-idp');
+      expect(result.log).not.toContain('fixture-detail');
+      expect(result.log).not.toContain('dummy');
+      expect(result.log).not.toContain('null byte');
+      expect(result.log).not.toContain('arn:aws');
+      expect(result.summary).not.toContain('NOT PERFORMED');
+      expect(result.credentialsLeft).toBe(false);
+    });
+  }
+
+  for (const [label, cognito] of [
+    ['enabled user', 'echo True'],
+    ['unknown state', 'echo None'],
+    [
+      'nul byte after False',
+      String.raw`/usr/bin/python3 -c 'import sys; sys.stdout.buffer.write(b"False\x00\n")'`,
+    ],
+    ['trailing newline after False', String.raw`printf 'False\n\n'`],
+    ['False with non-zero exit', 'echo False; exit 254'],
+    [
+      'Cognito error with detail',
+      'echo "(UserNotFoundException) fixture-detail" >&2; exit 254',
+    ],
+  ]) {
+    test(`${label}: fails without raw stderr or the NOT PERFORMED declaration`, () => {
+      const result = runScript(script(), env, {
+        aws: `case "$1" in ssm) echo fixture-pool ;; *) ${cognito} ;; esac`,
+        credentials: true,
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.log).not.toContain('fixture-detail');
+      expect(result.log).not.toContain('null byte');
+      expect(result.summary).not.toContain('NOT PERFORMED');
+      expect(result.credentialsLeft).toBe(false);
+    });
+  }
+});
+
+describe('deploy path triggers and CI/deploy detection match documented rollout behavior', () => {
+  test('standalone dev_e2e_auth.py changes trigger Deploy without changing deploy flags, PRD, or weekly release rules', () => {
+    const pushBlock = deployText.slice(
+      deployText.indexOf('  push:\n'),
+      deployText.indexOf('  workflow_dispatch:\n')
+    );
+    expect(pushBlock).toContain("- 'scripts/ci/dev_e2e_auth.py'");
+
+    const repo = mkdtempSync(join(tmpdir(), 'dev-e2e-detect-'));
+    try {
+      const git = (...args: string[]) => {
+        const res = spawnSync(
+          'git',
+          [
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.com',
+            '-c',
+            'commit.gpgsign=false',
+            ...args,
+          ],
+          { cwd: repo, encoding: 'utf8' }
+        );
+        expect(res.status, res.stderr).toBe(0);
+        return res.stdout.trim();
+      };
+      git('init', '-q');
+      writeFileSync(join(repo, 'README.md'), 'init\n');
+      git('add', '.');
+      git('commit', '-qm', 'base');
+      const base = git('rev-parse', 'HEAD');
+      mkdirSync(join(repo, 'scripts', 'ci'), { recursive: true });
+      writeFileSync(
+        join(repo, 'scripts', 'ci', 'dev_e2e_auth.py'),
+        'changed\n'
+      );
+      git('add', '.');
+      git('commit', '-qm', 'auth');
+      const head = git('rev-parse', 'HEAD');
+
+      const deployRun = spawnSync(
+        'bash',
+        [`${process.cwd()}/scripts/ci/detect-changes.sh`, 'deploy', base, head],
+        { cwd: repo, encoding: 'utf8' }
+      );
+      expect(deployRun.status, deployRun.stderr).toBe(0);
+      expect(deployRun.stdout.trim()).toBe(
+        'astro=false\nadmin=false\ninfrastructure=false\ndeploy-scripts=false'
+      );
+
+      const ciRun = spawnSync(
+        'bash',
+        [`${process.cwd()}/scripts/ci/detect-changes.sh`, 'ci', base, head],
+        { cwd: repo, encoding: 'utf8' }
+      );
+      expect(ciRun.status, ciRun.stderr).toBe(0);
+      expect(ciRun.stdout.trim()).toBe(
+        'astro=true\nadmin=true\ninfrastructure=false\ndeploy-scripts=false\ngo=true\nterraform=true'
+      );
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+
+    const weeklyCheck = spawnSync(
+      'python3',
+      [
+        '-c',
+        'import sys; sys.path.insert(0, "scripts/ci"); import weekly_release; assert weekly_release.administrative_path("scripts/ci/dev_e2e_auth.py") is False',
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(weeklyCheck.status, weeklyCheck.stderr).toBe(0);
+  });
+
+  test('docs/dev-e2e-iam.md accurately distinguishes PR/merge_group DEV Plan from post-push Apply/delivery', () => {
+    const doc = readFileSync('docs/dev-e2e-iam.md', 'utf8');
+    expect(doc).toContain('scripts/ci/dev_e2e_auth.py');
+    expect(doc).toContain('terraform-plan-dev');
+    expect(doc).toContain('merge_group');
+    expect(doc).toContain('detect-changes.sh deploy');
+    expect(doc).toContain('detect-changes.sh ci');
+  });
+});

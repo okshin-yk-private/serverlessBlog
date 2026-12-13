@@ -101,7 +101,13 @@ aws ssm get-parameter \
 
 ### 2. IAM Permissions
 
-Ensure your GitHub Actions OIDC Role has Parameter Store read permissions:
+The post-deploy DEV E2E job does **not** use the example below. It assumes the
+dedicated role `serverless-blog-dev-e2e`, which is allowed only `ssm:GetParameter`
+on the exact parameter ARNs it reads (no `GetParameters`, `GetParametersByPath`
+or wildcards). That is the enabled sign-in mode; the disabled mode swaps the two
+admin parameters for the user pool id and adds `cognito-idp:AdminGetUser`. See [dev-e2e-iam.md](dev-e2e-iam.md).
+
+For other roles that need Parameter Store read access, a broader example:
 
 ```json
 {
@@ -151,6 +157,11 @@ cdk deploy --context stage=dev --all
 CDK automatically retrieves credentials, no additional configuration needed.
 
 #### Option B: Use GitHub Secrets (Alternative)
+
+Not used by the Deploy workflow: the post-deploy DEV E2E job reads Basic Auth
+only from Parameter Store, which stays the single source. Do not copy these
+credentials into GitHub Secrets for that job. This option applies only to local
+or ad-hoc runs.
 
 If you prefer to manage E2E test credentials separately:
 
@@ -242,7 +253,7 @@ function handler(event) {
              ├─→ CDK Deployment (retrieves at build time)
              │   └─→ CloudFront Function (credentials embedded)
              │
-             └─→ Optional: GitHub Secrets (for E2E tests)
+             └─→ Post-deploy DEV E2E (dedicated role, ssm:GetParameter only)
                  └─→ Playwright (authentication headers)
 ```
 
@@ -300,7 +311,8 @@ update credentials already embedded in the CloudFront Functions.
 
 #### 3. (Optional) Update GitHub Secrets
 
-If using GitHub Secrets for E2E tests:
+The Deploy workflow reads Parameter Store directly, so nothing to update there.
+Only if you copied them for local or ad-hoc E2E runs:
 - Update `DEV_BASIC_AUTH_USERNAME`
 - Update `DEV_BASIC_AUTH_PASSWORD`
 
