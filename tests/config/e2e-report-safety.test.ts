@@ -558,7 +558,10 @@ describe('E2E_ADMIN_API_CHECK=required: the admin project must actually run and 
     const reporter = new SafeReporter();
     const tests = (reporter as unknown as { tests: { adminCheck: boolean }[] })
       .tests;
-    const mark = [{ type: 'e2e-admin-check', description: 'login-and-list' }];
+    // 要素はリテラル型のまま (ADMIN_LOGIN_LIST_ANNOTATION の as const と比較できる)
+    const mark = [
+      { type: 'e2e-admin-check', description: 'login-and-list' } as const,
+    ];
     const testCase = (annotations: unknown[]) =>
       ({
         parent: { project: () => ({ name: 'admin-chromium' }) },

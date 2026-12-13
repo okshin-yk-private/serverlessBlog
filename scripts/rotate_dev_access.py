@@ -322,17 +322,34 @@ def provider_time(value):
 
 
 def check_approval_history(approval):
-    """The approval record is a monotonic ledger: never deleted, never moved back."""
+    """The approval record is a monotonic ledger: never deleted, never moved back.
+
+    Only a true first create (no previous state) has no previous value. An update
+    or replacement must show a known, well-formed previous value whose output
+    agrees with it, and a newer known value; anything else cannot prove the new
+    approval is newer and fails closed (e.g. a previous input lost to null).
+    """
     if not approval:
         return
-    actions = approval.get("actions") or []
-    require("delete" not in actions or "create" in actions,
+    actions = approval.get("actions")
+    require(not isinstance(actions, list) or "delete" not in actions or "create" in actions,
             "The E2E sign-in approval record must not be deleted")
-    before, after = approval.get("before") or {}, approval.get("after") or {}
-    if actions in APPROVAL_WRITES and before.get("input") is not None:
-        previous, issued = approval_issued_at(before.get("input")), approval_issued_at(after.get("input"))
-        require(previous is not None and issued is not None and issued > previous,
-                "The E2E sign-in approval must move to a newer issue time, never back")
+    require(actions == ["no-op"] or actions in APPROVAL_WRITES,
+            "Unexpected change to the E2E sign-in approval record")
+    if actions == ["no-op"]:
+        return
+    before, after = approval.get("before"), approval.get("after")
+    issued = approval_issued_at(after.get("input")) if isinstance(after, dict) else None
+    require(issued is not None and not (approval.get("after_unknown") or {}).get("input"),
+            "The E2E sign-in approval must record a known, well-formed value")
+    if actions == ["create"]:
+        require(before is None, "A first create must not carry a previous E2E sign-in approval state")
+        return
+    previous = approval_issued_at(before.get("input")) if isinstance(before, dict) else None
+    require(previous is not None and ("output" not in before or before.get("output") == before.get("input")),
+            "The previous E2E sign-in approval is missing, malformed or inconsistent; "
+            "a newer issue time cannot be proven")
+    require(issued > previous, "The E2E sign-in approval must move to a newer issue time, never back")
 
 
 def approval_consumable(approval, user_before):

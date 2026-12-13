@@ -401,15 +401,15 @@ class E2ESignInApprovalTests(unittest.TestCase):
     def test_re_enable_without_a_new_approval_is_refused(self):
         message = "needs a new reviewed sign-in approval"
         for approval in (None,  # absent from the plan
-                         approval_change(),  # unchanged: already consumed by an earlier enable
-                         approval_change(["create"], before=None, after=None),
+                         approval_change()):  # unchanged: already consumed by an earlier enable
+            self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE}), message=message)
+        # Malformed, unknown or deleted records fail the ledger check before the enable check.
+        for approval in (approval_change(["create"], before=None, after=None),
                          approval_change(["create"], before=None, after=""),
                          approval_change(["create"], before=None, after="fixture-approval-2"),  # no issue time
                          approval_change(["create"], before=None, after="2026-02-30T00:00:00Z fixture-approval"),
-                         approval_change(["create"], before=None, after=APPROVAL, unknown={"input": True})):
-            self.reject(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE}), message=message)
-        # Malformed or deleted records fail the ledger check before the enable check.
-        for approval in (approval_change(["update"], before=APPROVAL, after=APPROVAL),
+                         approval_change(["create"], before=None, after=APPROVAL, unknown={"input": True}),
+                         approval_change(["update"], before=APPROVAL, after=APPROVAL),
                          approval_change(["update"], after=""),
                          approval_change(["update"], after="   "),
                          approval_change(["delete"], after=None)):
@@ -453,6 +453,76 @@ class E2ESignInApprovalTests(unittest.TestCase):
         with patch.object(rotation, "utc_now", return_value=rotation.approval_issued_at(APPROVAL)):
             self.accept(e2e_plan(approval=approval_change(["update"], after=APPROVAL),
                                  **{rotation.E2E_USER: REENABLE}))
+
+    def test_an_existing_record_without_a_provable_previous_value_is_refused(self):
+        """Updates and replacements need a known, valid, older previous value; only a true create has none."""
+        def raw(actions, before, after=APPROVAL, unknown=None):
+            return {"actions": list(actions), "before": before,
+                    "after": None if after is None else {"input": after}, "after_unknown": unknown or {}}
+
+        broken_before = (
+            {"id": "fixture-id", "input": None, "output": None},          # Terraform's shape after a null input
+            {"id": "fixture-id", "output": None},                         # input key missing
+            {"id": "fixture-id", "input": None, "output": APPROVAL_3},    # newer output, input lost
+            {"id": "fixture-id", "input": None, "output": APPROVAL},      # same value as the new input
+            {"id": "fixture-id", "input": "fixture-approval-1", "output": "fixture-approval-1"},  # malformed
+            {"id": "fixture-id", "input": APPROVAL_1, "output": APPROVAL_3},  # contradictory output
+            {"id": "fixture-id", "input": APPROVAL_1, "output": None},        # output lost
+            {"id": "fixture-id", "input": APPROVAL_1, "output": 7},           # wrong type
+            {"id": "fixture-id", "input": 20260101},                          # wrong type
+            None,                                                         # no previous state at all
+            "fixture-approval",                                           # not an object
+        )
+        for actions in (["update"], ["delete", "create"], ["create", "delete"]):
+            for before in broken_before:
+                for user in (REENABLE, STAY_ENABLED):
+                    self.reject(e2e_plan(approval=raw(actions, before), **{rotation.E2E_USER: user}),
+                                message="previous E2E sign-in approval")
+            # A known valid previous value with an unknown or missing new value is refused too.
+            valid = {"id": "fixture-id", "input": APPROVAL_1, "output": APPROVAL_1}
+            for after, unknown in ((None, None), (APPROVAL, {"input": True}), ("fixture-approval", None)):
+                for user in (REENABLE, STAY_ENABLED):
+                    self.reject(e2e_plan(approval=raw(actions, valid, after, unknown), **{rotation.E2E_USER: user}))
+            # Past generation and same-value reuse stay refused.
+            for after in (APPROVAL_1, "2025-12-31T00:00:00Z fixture-approval"):
+                self.reject(e2e_plan(approval=raw(actions, valid, after), **{rotation.E2E_USER: REENABLE}),
+                            message="newer issue time")
+        # A create that still carries previous state is not a first record.
+        self.reject(e2e_plan(approval=raw(["create"], {"id": "fixture-id", "input": APPROVAL_1, "output": APPROVAL_1}),
+                             **{rotation.E2E_USER: REENABLE}), message="previous E2E sign-in approval")
+        # Any other change shape fails closed.
+        for actions in (["read"], ["forget"], [], None, ["update", "update"]):
+            self.reject(e2e_plan(approval=raw(actions or [], {"id": "fixture-id", "input": APPROVAL_1},
+                                              APPROVAL) | {"actions": actions},
+                                 **{rotation.E2E_USER: REENABLE}))
+
+    def test_real_terraform_data_shapes(self):
+        """Shapes produced by `terraform show -json` for terraform_data (fictitious values)."""
+        create = {"actions": ["create"], "before": None, "before_sensitive": False,
+                  "after": {"input": APPROVAL, "triggers_replace": None}, "after_sensitive": {},
+                  "after_unknown": {"id": True, "output": True}}
+        old = {"id": "fixture-id", "input": APPROVAL_1, "output": APPROVAL_1, "triggers_replace": None}
+        update = {"actions": ["update"], "before": old, "before_sensitive": {},
+                  "after": {"id": "fixture-id", "input": APPROVAL, "triggers_replace": None},
+                  "after_sensitive": {}, "after_unknown": {"output": True}}
+        replace = {**update, "actions": ["delete", "create"], "replace_paths": [["triggers_replace"]],
+                   "after": {"input": APPROVAL, "triggers_replace": None},
+                   "after_unknown": {"id": True, "output": True}}
+        null_input = {**update, "before": {"id": "fixture-id", "input": None, "output": None, "triggers_replace": None}}
+        consumed = {"actions": ["no-op"], "before": dict(old, input=APPROVAL, output=APPROVAL),
+                    "after": dict(old, input=APPROVAL, output=APPROVAL), "after_unknown": {}}
+        for approval in (create, update, replace):
+            self.accept(e2e_plan(approval=approval, **{rotation.E2E_USER: REENABLE}))
+            self.accept(e2e_plan(approval=approval, **{rotation.E2E_USER: STAY_ENABLED}))
+        self.reject(e2e_plan(approval=null_input, **{rotation.E2E_USER: REENABLE}),
+                    message="previous E2E sign-in approval")
+        # Steady state and the emergency stop keep their behaviour with the real no-op shape.
+        self.accept(e2e_plan(approval=consumed, **{rotation.E2E_USER: STAY_ENABLED}))
+        self.reject(e2e_plan(approval=consumed, **{rotation.E2E_USER: REENABLE}),
+                    message="needs a new reviewed sign-in approval")
+        with patch.dict(os.environ, DISABLED):
+            self.accept(e2e_plan(approval=consumed,
+                                 **{rotation.E2E_USER: user_change(["update"], before={"enabled": True})}))
 
     def test_the_approval_record_is_never_deleted(self):
         # Returning to disabled keeps the record; deleting it is refused in every mode.
