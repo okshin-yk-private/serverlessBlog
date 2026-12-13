@@ -61,18 +61,32 @@ terraform_private() {
   fi
 }
 
+# Every DEV apply stage, including tier-upgrade and the targeted SMS recovery,
+# must not write an older E2E password generation or re-enable the E2E user.
+# Only the final plan of an explicit rotation may move it to a new generation.
+E2E_GUARD_MODE=normal
+guard_e2e_plan() {
+  local stage=$1 mode=$2
+  if [ "$TARGET_ENV" = dev ]; then
+    timed "$stage-e2e-check" python3 "$ROOT_DIR/scripts/rotate_dev_access.py" guard-plan --mode "$mode" <"$PLAN_DIR/plan.json"
+  fi
+}
+
 prepare_plan() {
   local stage=$1
   shift
   timed "$stage-plan" terraform_private plan "$LOCK_TIMEOUT" "$@" -out="$PLAN_DIR/plan"
   timed "$stage-show" render_plan "$PLAN_DIR/plan"
   timed "$stage-backup-check" python3 "$ROOT_DIR/scripts/ci/check_backup_plan.py" <"$PLAN_DIR/plan.json"
+  guard_e2e_plan "$stage" "$E2E_GUARD_MODE"
   PLAN_STATUS=$(timed "$stage-mfa-check" python3 "$HELPER" --environment "$TARGET_ENV" --check-plan <"$PLAN_DIR/plan.json")
 }
 
 prepare_final_plan() {
   if [ "${ROTATE_DEV_ACCESS:-false}" = true ]; then
+    E2E_GUARD_MODE=rotation
     prepare_plan final "${ROTATION_ARGS[@]}"
+    E2E_GUARD_MODE=normal
   else
     prepare_plan final
   fi
@@ -99,6 +113,7 @@ restore_sms_prerequisites() {
     -target=aws_iam_role.legacy_cognito_sms \
     -target=aws_iam_role_policy.legacy_cognito_sms -out="$PLAN_DIR/sms-recovery"
   timed sms-recovery-show render_plan "$PLAN_DIR/sms-recovery"
+  guard_e2e_plan sms-recovery targeted
   status=$(timed sms-recovery-check python3 "$HELPER" --environment dev --check-sms-recovery-plan <"$PLAN_DIR/plan.json")
   rm -f "$PLAN_DIR/plan.json"
   case "$status" in

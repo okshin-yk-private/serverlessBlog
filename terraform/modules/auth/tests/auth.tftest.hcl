@@ -739,3 +739,126 @@ run "e2e_user_disabled_in_place_without_touching_credentials" {
     error_message = "Disabling must not regenerate or change the password"
   }
 }
+
+# =============================================================================
+# E2E credential generations (fictitious local values only)
+# =============================================================================
+# Generation B stands for a password written outside the generator's current
+# value. Each step shares one state (state_key) and checks behaviour, not just
+# configuration, so a fixed SSM value or a missing ignore/trigger fails here.
+
+# Test 37: 作成時は SSM と Cognito が生成器と同じ世代になる (generation B)
+run "e2e_generation_created" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  override_resource {
+    target = aws_cognito_user_pool.main
+    values = { id = "ap-northeast-1_Fixture00" }
+  }
+
+  override_resource {
+    target = random_password.e2e_admin
+    values = { result = "fixture-generation-b" }
+  }
+
+  assert {
+    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value == random_password.e2e_admin[0].result)
+    error_message = "The SSM parameter must be created from the generator, not a fixed value"
+  }
+
+  assert {
+    condition     = nonsensitive(aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "The Cognito user must be created with the generator's value"
+  }
+}
+
+# Test 38: 生成器だけが別の世代 (A) になり、SSM は B のまま残った状態を作る。
+# 外部で SSM を B に更新した後に生成器へ旧世代が残る状況と同じ形になる。
+run "e2e_generation_diverged" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  plan_options {
+    replace = [random_password.e2e_admin[0]]
+    target  = [random_password.e2e_admin[0], aws_cognito_user.e2e_admin[0]]
+  }
+
+  assert {
+    condition     = nonsensitive(random_password.e2e_admin[0].result != "fixture-generation-b" && aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result)
+    error_message = "Fixture must move only the generator and Cognito to a different generation"
+  }
+}
+
+# Test 39: 通常の apply は SSM を生成器の世代へ書き戻さず、ユーザーは無効のまま
+run "e2e_normal_apply_keeps_external_generation" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  assert {
+    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value) == "fixture-generation-b"
+    error_message = "A normal apply must never write the generator's older value back to SSM"
+  }
+
+  assert {
+    condition     = nonsensitive(random_password.e2e_admin[0].result != aws_ssm_parameter.e2e_admin_password[0].value)
+    error_message = "The generator must still hold a different generation (fixture sanity)"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "A normal apply must keep the E2E user disabled"
+  }
+}
+
+# Test 40: 明示回転 (生成器の -replace) は SSM と Cognito を同じ新しい世代へ揃える
+run "e2e_explicit_rotation_syncs_both" {
+  command   = apply
+  state_key = "e2e_generations"
+
+  variables {
+    user_pool_name       = "test-blog-user-pool"
+    environment          = "dev"
+    create_e2e_test_user = true
+  }
+
+  plan_options {
+    replace = [random_password.e2e_admin[0]]
+  }
+
+  assert {
+    condition     = nonsensitive(aws_ssm_parameter.e2e_admin_password[0].value != "fixture-generation-b")
+    error_message = "Explicit rotation must move SSM off the previous generation"
+  }
+
+  assert {
+    condition = nonsensitive(
+      aws_ssm_parameter.e2e_admin_password[0].value == random_password.e2e_admin[0].result &&
+      aws_cognito_user.e2e_admin[0].password == random_password.e2e_admin[0].result
+    )
+    error_message = "Explicit rotation must write the same new generation to SSM and Cognito"
+  }
+
+  assert {
+    condition     = aws_cognito_user.e2e_admin[0].enabled == false
+    error_message = "Explicit rotation must not re-enable the E2E user"
+  }
+}

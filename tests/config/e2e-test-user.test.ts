@@ -59,7 +59,11 @@ describe('DEV E2E Cognito user stays disabled on a normal apply', () => {
   test('the module manages enabled explicitly and defaults to disabled', () => {
     const user = block(moduleTf, 'resource "aws_cognito_user" "e2e_admin" {');
     expect(user).toMatch(/^\s*enabled\s*=\s*var\.e2e_test_user_enabled\s*$/m);
-    expect(user).not.toContain('ignore_changes');
+    // enabled must never be hidden from the plan, wherever an ignore appears.
+    for (const ignore of moduleTf.match(/ignore_changes\s*=\s*\[[^\]]*\]/g) ??
+      []) {
+      expect(ignore).not.toContain('enabled');
+    }
     const variable = block(variablesTf, 'variable "e2e_test_user_enabled" {');
     expect(variable).toMatch(/^\s*type\s*=\s*bool\s*$/m);
     expect(variable).toMatch(/^\s*default\s*=\s*false\s*$/m);
@@ -87,6 +91,39 @@ describe('DEV E2E Cognito user stays disabled on a normal apply', () => {
     expect(moduleTf.match(/e2e_test_user_enabled/g)).toHaveLength(1);
   });
 
+  test('both credentials come from the generator; SSM changes only on rotation', () => {
+    const user = block(moduleTf, 'resource "aws_cognito_user" "e2e_admin" {');
+    expect(user).toMatch(
+      /^\s*password\s*=\s*random_password\.e2e_admin\[0\]\.result\s*$/m
+    );
+    expect(user).not.toMatch(/ignore_changes/);
+    const ssm = block(
+      moduleTf,
+      'resource "aws_ssm_parameter" "e2e_admin_password" {'
+    );
+    expect(ssm).toMatch(
+      /^\s*value\s*=\s*random_password\.e2e_admin\[0\]\.result\s*$/m
+    );
+    // ignore alone would break explicit rotation; the trigger alone would let a
+    // normal apply write the generator's older value back.
+    expect(ssm).toMatch(/^\s*ignore_changes\s*=\s*\[value\]\s*$/m);
+    expect(ssm).toMatch(
+      /^\s*replace_triggered_by\s*=\s*\[random_password\.e2e_admin\[count\.index\]\]\s*$/m
+    );
+    const tests = readFileSync(
+      'terraform/modules/auth/tests/auth.tftest.hcl',
+      'utf8'
+    );
+    for (const run of [
+      'e2e_generation_created',
+      'e2e_generation_diverged',
+      'e2e_normal_apply_keeps_external_generation',
+      'e2e_explicit_rotation_syncs_both',
+    ]) {
+      expect(tests).toContain(`run "${run}" {`);
+    }
+  });
+
   test('PRD does not create the E2E user', () => {
     expect(prdAuth).not.toContain('create_e2e_test_user');
     expect(prdAuth).not.toContain('e2e_test_user_enabled');
@@ -102,7 +139,9 @@ describe('DEV E2E Cognito user stays disabled on a normal apply', () => {
       expect(text, path).not.toMatch(
         /admin-enable-user|AdminEnableUser|admin_enable_user/
       );
-      expect(text, path).not.toMatch(/e2e_test_user_enabled/);
+      expect(text, path).not.toMatch(
+        /TF_VAR_e2e_test_user_enabled|-var[= ]['"]?e2e_test_user_enabled/
+      );
     }
   });
 });

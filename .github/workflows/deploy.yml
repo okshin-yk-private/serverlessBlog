@@ -82,6 +82,11 @@ env:
   # BUN_VERSION は削除済み: どのジョブからも参照されておらず、
   # ./.github/actions/setup-bun-deps 側のデフォルト値 (1.4.4) がそのまま使われる。
   AWS_REGION: 'ap-northeast-1'
+  # DEV の E2E 管理者 (terraform/environments/dev/main.tf の e2e_test_user_enabled と一致させる)。
+  # disabled の間は管理者の資格情報を取得・送信せず、Enabled=false だけを検証する。
+  DEV_E2E_ADMIN_SIGN_IN: 'disabled'
+  # terraform/modules/auth/variables.tf の e2e_test_user_email の既定値 (ユーザー名)
+  DEV_E2E_ADMIN_USERNAME: 'e2e-admin@example.com'
 
 jobs:
   # =======================================
@@ -1278,8 +1283,21 @@ jobs:
           # admin E2E がログインに使う Cognito テストユーザー (Issue #520)。
           # auth モジュールが create_e2e_test_user = true のときだけ作成するため、
           # 未整備の環境では空になり、該当テストは spec 側で skip される。
-          E2E_ADMIN_EMAIL=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-email" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
-          E2E_ADMIN_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+          # サインインを無効に保っている間は資格情報を取得しない (次のステップで
+          # Enabled=false を検証し、ログイン検査が未実施であることを明示する)。
+          E2E_ADMIN_EMAIL=""
+          E2E_ADMIN_PASSWORD=""
+          case "$DEV_E2E_ADMIN_SIGN_IN" in
+            enabled)
+              E2E_ADMIN_EMAIL=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-email" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+              E2E_ADMIN_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+              ;;
+            disabled) ;;
+            *)
+              echo "❌ DEV_E2E_ADMIN_SIGN_IN must be enabled or disabled"
+              exit 1
+              ;;
+          esac
 
           echo "::add-mask::$E2E_ADMIN_EMAIL"
           echo "::add-mask::$E2E_ADMIN_PASSWORD"
@@ -1304,6 +1322,25 @@ jobs:
             exit 1
           fi
           echo "✓ BASE_URL resolved"
+
+      # サインインを無効に保っている間は、意図した無効状態そのものを検証する。
+      # 確認できない (API 失敗・ユーザー不在・true・想定外の値) 場合は失敗させる。
+      # 資格情報は使わず、Enabled 以外の属性も出力しない。
+      - name: Verify DEV E2E admin stays disabled
+        if: env.DEV_E2E_ADMIN_SIGN_IN == 'disabled'
+        run: |
+          POOL_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cognito/user-pool-id" --query "Parameter.Value" --output text)
+          ENABLED=$(aws cognito-idp admin-get-user --user-pool-id "$POOL_ID" --username "$DEV_E2E_ADMIN_USERNAME" --query "Enabled" --output text)
+          if [ "$ENABLED" != "False" ]; then
+            echo "❌ DEV E2E admin is not confirmed disabled"
+            exit 1
+          fi
+          echo "✓ DEV E2E admin Enabled=false confirmed"
+          {
+            echo "### DEV E2E admin"
+            echo "- Enabled=false confirmed (sign-in intentionally disabled)"
+            echo "- Admin login check: **NOT PERFORMED** (credentials were not read or sent)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run Post-Deploy E2E Tests (Public)
         run: bun run test:e2e:aws -- --project=chromium --workers=1
@@ -1340,7 +1377,9 @@ jobs:
           BASE_URL: ${{ steps.config.outputs.base_url }}
           DEV_BASIC_AUTH_USERNAME: ${{ steps.config.outputs.basic_user }}
           DEV_BASIC_AUTH_PASSWORD: ${{ steps.config.outputs.basic_pass }}
-          # 未設定ならログインを要するテストは失敗ではなく skip される
+          # 未設定ならログインを要するテストは失敗ではなく skip される。
+          # DEV_E2E_ADMIN_SIGN_IN=disabled の間は常に空で、ログイン成功の検査は
+          # 未実施 (上の Verify ステップが Enabled=false を検証し、サマリーに明示する)。
           TEST_ADMIN_EMAIL: ${{ steps.config.outputs.e2e_admin_email }}
           TEST_ADMIN_PASSWORD: ${{ steps.config.outputs.e2e_admin_password }}
           VITE_ENABLE_MSW_MOCK: 'false'

@@ -18,14 +18,14 @@ class DeploymentOrderTest(unittest.TestCase):
             self.assertIn('-lock-timeout=10m', call)
 
     def run_deploy(self, environment='dev', unsafe=False, fail_bootstrap=False, unsafe_backup=False,
-                   mfa_update=True, sms='create', upgrade=False):
+                   mfa_update=True, sms='create', upgrade=False, e2e=''):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'scripts').mkdir()
             (root / 'bin').mkdir()
             (root / 'scripts/ci').mkdir()
             shutil.copy(Path(__file__).parent / 'ci/check_backup_plan.py', root / 'scripts/ci/check_backup_plan.py')
-            for name in ('deploy_passkey_infrastructure.sh', 'configure_passkey_mfa.py'):
+            for name in ('deploy_passkey_infrastructure.sh', 'configure_passkey_mfa.py', 'rotate_dev_access.py'):
                 shutil.copy(Path(__file__).parent / name, root / 'scripts' / name)
             wrapper = '''import json, os, sys
 from pathlib import Path
@@ -40,6 +40,8 @@ with open(os.environ['CALL_LOG'], 'a') as log:
 if kind == 'python3':
     if '--require-production-mfa' in args and os.environ['FAIL_MFA_BOOTSTRAP'] == 'true':
         sys.exit(1)
+    if args[0].endswith('rotate_dev_access.py') and os.environ['E2E']:
+        os.execv(os.environ['REAL_PYTHON'], [os.environ['REAL_PYTHON'], *args])
     if '--check-plan' in args or '--check-sms-recovery-plan' in args or args[0].endswith('check_backup_plan.py'):
         os.execv(os.environ['REAL_PYTHON'], [os.environ['REAL_PYTHON'], *args])
     if '--inspect-tier' in args: print(os.environ['UPGRADE'])
@@ -60,6 +62,20 @@ elif 'show' in args:
         if '-chdir=' in args[0] and args[0].endswith('/prd'): changes = []
         changes.append({'address': 'module.auth.aws_cognito_user_pool.main', 'change': {
             'actions': ['no-op'], 'before': {'mfa_configuration': 'ON'}, 'after': {'mfa_configuration': 'ON'}}})
+    if os.environ['E2E'] and not args[-1].endswith('sms-recovery'):
+        # Fictitious generations: SSM holds B; the generator still holds A.
+        auth = 'module.auth.'
+        user = {'username': 'test-user', 'user_pool_id': 'test-pool', 'enabled': False, 'password': 'fixture-a'}
+        ssm = {'name': 'fixture-name', 'value': 'fixture-b'}
+        after_ssm = dict(ssm, value='fixture-a') if os.environ['E2E'] == 'ssm-rewrite' else ssm
+        changes += [
+            {'address': auth + 'random_password.e2e_admin[0]', 'change': {'actions': ['no-op'], 'before': {'result': 'fixture-a'}, 'after': {'result': 'fixture-a'}}},
+            {'address': auth + 'aws_cognito_user.e2e_admin[0]', 'change': {'actions': ['no-op'], 'before': user, 'after': user}},
+            {'address': auth + 'aws_cognito_user_in_group.e2e_admin[0]', 'change': {'actions': ['no-op']}},
+            {'address': auth + 'aws_ssm_parameter.e2e_admin_password[0]', 'change': {
+                'actions': ['update' if after_ssm != ssm else 'no-op'], 'before': ssm, 'after': after_ssm}},
+            {'address': auth + 'aws_ssm_parameter.e2e_admin_email[0]', 'change': {'actions': ['no-op']}},
+        ]
     if os.environ['UNSAFE_BACKUP'] == 'true':
         changes.append({'address': 'module.content_backup.aws_s3_bucket.backup', 'type': 'aws_s3_bucket', 'change': {'actions': ['delete', 'create']}})
     print(json.dumps({'format_version': '1.2', 'resource_changes': changes}))
@@ -74,7 +90,7 @@ elif 'show' in args:
                      'REAL_PYTHON': sys.executable, 'CALL_LOG': str(log), 'UNSAFE_PLAN': str(unsafe).lower(),
                      'UNSAFE_BACKUP': str(unsafe_backup).lower(), 'MFA_UPDATE': str(mfa_update).lower(),
                      'SMS': sms, 'RESTORED': str(root / 'restored'), 'UPGRADE': str(upgrade).lower(),
-                     'FAIL_MFA_BOOTSTRAP': str(fail_bootstrap).lower()},
+                     'FAIL_MFA_BOOTSTRAP': str(fail_bootstrap).lower(), 'E2E': e2e},
                 capture_output=True, text=True)
             return result, [json.loads(line) for line in log.read_text().splitlines()]
 
@@ -143,6 +159,30 @@ elif 'show' in args:
         event = json.loads(result.stderr.splitlines()[-1])
         self.assertEqual((event['phase'], event['status']), ('final-backup-check', 'failed'))
         self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+
+    def test_every_dev_apply_stage_runs_the_e2e_credential_guard(self):
+        result, calls = self.run_deploy(upgrade=True, e2e='safe')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        guards = [call for call in calls if call[0] == 'python3' and 'guard-plan' in call]
+        self.assertEqual([call[-1] for call in guards], ['targeted', 'normal', 'normal'])
+        applies = [i for i, call in enumerate(calls) if call[0] == 'terraform' and 'apply' in call]
+        guard_indexes = [i for i, call in enumerate(calls) if call in guards]
+        self.assertEqual(len(applies), len(guard_indexes))
+        for guard, apply in zip(guard_indexes, applies):
+            self.assertLess(guard, apply)
+
+    def test_old_generation_rewrite_stops_every_stage_before_apply(self):
+        for upgrade in (False, True):
+            result, calls = self.run_deploy(upgrade=upgrade, mfa_update=False, sms='no-op', e2e='ssm-rewrite')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('must not write the E2E password parameter', result.stderr)
+            self.assertNotIn('fixture-', result.stdout + result.stderr)
+            self.assertFalse(any(call[0] == 'terraform' and 'apply' in call for call in calls))
+
+    def test_production_does_not_run_the_dev_e2e_guard(self):
+        result, calls = self.run_deploy(environment='prd', e2e='safe')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any('guard-plan' in call for call in calls))
 
     def test_production_bootstrap_failure_stops_before_terraform_and_passkeys(self):
         result, calls = self.run_deploy(environment='prd', fail_bootstrap=True)

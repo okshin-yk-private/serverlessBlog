@@ -83,7 +83,7 @@ resource "aws_ssm_parameter" "e2e_admin_email" {
 }
 
 resource "aws_ssm_parameter" "e2e_admin_password" {
-  #checkov:skip=CKV_AWS_337:Non-production only (a lifecycle precondition blocks prd). SecureString already encrypts at rest with the AWS-managed key; a CMK would only add a key-policy authorization layer, and every principal able to read this parameter already holds AWS account access that exceeds what the dev admin account grants. The value is a random_password regenerated whenever the user is recreated, never a human credential. Revisit if this user is ever created outside non-production.
+  #checkov:skip=CKV_AWS_337:Non-production only (a lifecycle precondition blocks prd). SecureString already encrypts at rest with the AWS-managed key; a CMK would only add a key-policy authorization layer, and every principal able to read this parameter already holds AWS account access that exceeds what the dev admin account grants. The value is a random_password that changes only on an explicit rotation (-replace of the generator), never a human credential. Revisit if this user is ever created outside non-production.
   count = var.create_e2e_test_user ? 1 : 0
 
   name        = "/serverless-blog/${var.environment}/e2e/admin-password"
@@ -92,4 +92,14 @@ resource "aws_ssm_parameter" "e2e_admin_password" {
   value       = random_password.e2e_admin[0].result
 
   tags = local.tags
+
+  lifecycle {
+    # 通常の apply では SSM の現在値を書き換えない。refresh で外部更新後の値を
+    # 読み込んでも、生成器に残る以前の世代へ戻す update を計画させないため。
+    ignore_changes = [value]
+    # 明示的な回転 (生成器の -replace) のときだけパラメータを作り直し、
+    # Cognito のパスワードと同じ新しい世代を書き込む。ignore_changes は作成時の
+    # 値には作用しない。
+    replace_triggered_by = [random_password.e2e_admin[count.index]]
+  }
 }

@@ -101,12 +101,49 @@ App Clientで有効な認証フロー（管理画面はAmplify経由でCognito�
 
 - `aws_cognito_user` の `enabled` は provider 既定値が `true` で、refresh 時に実環境の値を読み込みます。
   未指定のままだと、Terraform 外で無効化したユーザーを通常の apply が再有効化します。
-- 値の変更は既存ユーザーへの in-place 更新（`AdminEnableUser` / `AdminDisableUser`）だけで反映され、
-  ユーザーの置換、`admin` グループ所属、パスワード、SSM パラメータは変更しません。
-- 新規作成時は `AdminCreateUser` の直後に `AdminDisableUser` が呼ばれるため、作成から無効化までの
-  短い間はユーザーが有効です。無効化に失敗するとリソースは tainted になり、次回 apply で置換されます。
-- 再有効化する場合は `e2e_test_user_enabled = true` へ明示的に変更し、plan が
-  `aws_cognito_user.e2e_admin[0]` の `enabled` だけの update であることを確認してから apply します。
+- `enabled` だけが異なる plan は、既存ユーザーへの in-place 更新（`AdminEnableUser` / `AdminDisableUser`）
+  になります。ユーザーの置換、`admin` グループ所属、パスワード、SSM パラメータはこの差分では変わりません。
+  他の差分が同時にある plan については、次節の世代管理と plan ガードを参照してください。
+- 新規作成時は、`AdminCreateUser` の直後に `AdminDisableUser` が呼ばれます。このため作成から無効化までの
+  短い間はユーザーが有効です。無効化が失敗した場合の扱い（tainted 判定と次回 apply での置換）は未検証です。
+- DEV のデプロイは、サインインの再有効化を plan ガードで拒否します（後述）。再有効化するには
+  `e2e_test_user_enabled = true` への変更とあわせて、ガード・workflow の `DEV_E2E_ADMIN_SIGN_IN`・
+  対応するテストを同じ PR でレビューを受けて変更します。
+
+## E2E パスワードの世代管理
+
+パスワードは `random_password.e2e_admin`（生成器）の値です。Cognito のパスワードと
+SSM `/serverless-blog/<env>/e2e/admin-password` は、どちらもこの値から作られます。
+生成器の値が変わるのは、明示的な回転（`-replace=module.auth.random_password.e2e_admin[0]`）の
+ときだけです。ユーザーを作り直しても、生成器の値は再生成されません。
+
+- **通常の apply:** SSM には `ignore_changes = [value]` を設定しています。そのため、Terraform 外で
+  書き込まれた新しい世代を refresh で読み込んでも、生成器に残る以前の世代へ書き戻す update は
+  計画されません。Cognito のパスワードは provider が読み戻さないため、state の値と設定値が一致して
+  いる限り送信されません。
+- **明示回転:** SSM には `replace_triggered_by` を設定しています。生成器が置換されると SSM パラメータも
+  作り直され（削除後に作成）、Cognito のパスワードと同じ新しい世代が書き込まれます。
+  `ignore_changes` は作成時の値には作用しません。
+- **DEV の plan ガード:** `scripts/rotate_dev_access.py guard-plan` を、tier-upgrade、SMS 復旧
+  （targeted）、最終 plan のすべての適用段階で apply 前に実行します。次の plan は、値を出力せずに拒否します。
+  - 通常の段階で生成器・SSM パスワード・グループ所属・ユーザー名・Cognito パスワードを変える plan。
+  - E2E リソースの作成・削除・置換・欠落・再有効化を含む plan。
+  - 回転時に SSM と Cognito が同じ新しい世代へ移らない plan。
+- **回転の事前確認:** Basic 認証のパスワードを変える前に、`rotate_dev_access.py prepare` が次を確認します。
+  - state 上の E2E ユーザー、pool、ユーザー名パラメータが一致すること。
+  - state の Cognito パスワードが生成器と一致すること。
+  - `Enabled` が意図した状態（DEV では `false`）であること。
+
+  SSM が外部で書き込まれた世代のままでも、回転は旧値に戻さず新しい世代へ進みます。
+- **途中失敗:** 片方だけが新しい世代になった場合でも、ユーザーは無効のまま停止します。
+  旧値への復帰や再有効化はしません。通常のデプロイは、Cognito パスワードの差分をガードで拒否します。
+  復旧は、もう一度明示回転して両方をさらに新しい世代へ進めます。
+- **残る制約:**
+  - pipeline を通さない直接の `terraform apply` では、ガードは働きません。
+    - SSM パラメータを外部で削除した場合は、作成時に生成器の値が書かれます。
+    - Cognito ユーザーを外部で削除した場合も、再作成時に生成器の値が書かれます。
+    - state の `password` が欠落している場合は、生成器の値への update が計画されます。
+  - 回転では SSM パラメータを作り直すため、パラメータの履歴は引き継がれません。
 
 ## 既存リソースのインポート
 
