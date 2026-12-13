@@ -483,6 +483,139 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(len(self.puts), 1)
 
 
+FLOW_TERRAFORM = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+state_dir = Path(os.environ["FLOW_STATE"])
+chdir = sys.argv[1]
+assert chdir.startswith("-chdir="), sys.argv
+if not os.path.isdir(chdir.split("=", 1)[1]):
+    # Same failure as Terraform: the -chdir directory is resolved against the cwd.
+    print("Error: Invalid -chdir option: chdir directory does not exist", file=sys.stderr)
+    sys.exit(1)
+args = sys.argv[2:]
+with open(state_dir / "terraform-calls", "a") as log:
+    log.write(json.dumps(args[:1]) + "\n")
+applied = (state_dir / "applied").exists()
+if args[0] == "plan":
+    Path(args[-1].split("=", 1)[1]).touch()
+elif args[0] == "show" and len(args) == 3:
+    print((state_dir / "plan.json").read_text())
+elif args[0] == "show":
+    generator = "fixture-generation-n" if applied else "fixture-generation-a"
+    auth = [
+        {"address": "module.auth.random_password.e2e_admin[0]", "values": {"result": generator}},
+        {"address": "module.auth.aws_cognito_user.e2e_admin[0]",
+         "values": {"username": "test-user", "user_pool_id": "test-pool", "password": generator}},
+    ]
+    print(json.dumps({"values": {"root_module": {"child_modules": [{"resources": auth}]}}}))
+elif args[0] == "apply":
+    if os.environ.get("FLOW_FAIL_APPLY") == "true":
+        sys.exit(1)
+    (state_dir / "applied").touch()
+"""
+
+FLOW_AWS = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+state_dir = Path(os.environ["FLOW_STATE"])
+store = state_dir / "ssm.json"
+ssm = json.loads(store.read_text())
+args = sys.argv[1:]
+service, operation = args[0], args[1]
+if (service, operation) == ("sts", "get-caller-identity"):
+    print(json.dumps({"Account": os.environ["FLOW_ACCOUNT"]}))
+elif (service, operation) == ("ssm", "get-parameter"):
+    name = args[args.index("--name") + 1]
+    print(json.dumps({"Parameter": ssm[name]}))
+elif (service, operation) == ("ssm", "describe-parameters"):
+    name = args[args.index("--parameter-filters") + 1].rsplit("=", 1)[1]
+    found = [{"Name": name, "Type": "SecureString", "KeyId": "alias/fixture-key", "Tier": "Advanced"}] if name in ssm else []
+    print(json.dumps({"Parameters": found}))
+elif (service, operation) == ("ssm", "put-parameter"):
+    payload = json.loads(Path(args[args.index("--cli-input-json") + 1].removeprefix("file://")).read_text())
+    with open(state_dir / "puts", "a") as log:
+        log.write(json.dumps(payload) + "\n")
+    current = ssm[payload["Name"]]
+    ssm[payload["Name"]] = {"Value": payload["Value"], "Version": current["Version"] + 1}
+    store.write_text(json.dumps(ssm))
+    print(json.dumps({"Version": current["Version"] + 1}))
+else:
+    print(json.dumps({"unexpected": args}), file=sys.stderr)
+    sys.exit(2)
+"""
+
+
+class RotationFlowTests(unittest.TestCase):
+    """Real deploy script and rotate_dev_access.py with fictitious terraform/aws CLIs.
+
+    The Deploy workflow runs the script from terraform/environments/dev; operators
+    may run it from the repository root. Both must sync the existing SSM parameter
+    exactly once, and only after the final apply succeeded.
+    """
+
+    def run_flow(self, cwd="dev", fail_apply=False, rotation_script="scripts/rotate_dev_access.py"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            (root / "scripts/ci").mkdir(parents=True)
+            (root / "terraform/environments/dev").mkdir(parents=True)
+            bin_dir, runner, state = Path(directory) / "bin", Path(directory) / "runner", Path(directory) / "state"
+            for path in (bin_dir, runner, state):
+                path.mkdir()
+            for script in ("deploy_passkey_infrastructure.sh", "ci/check_backup_plan.py", "ci/summarize_plan.py"):
+                shutil.copyfile(Path("scripts") / script, root / "scripts" / script)
+            shutil.copyfile(rotation_script, root / "scripts/rotate_dev_access.py")
+            (root / "scripts/configure_passkey_mfa.py").write_text(
+                "import sys\n"
+                "if '--inspect-tier' in sys.argv or '--inspect-mfa' in sys.argv: print('false')\n"
+                "if '--check-plan' in sys.argv: sys.stdin.read(); print('ready')\n"
+            )
+            for name, body in (("terraform", FLOW_TERRAFORM), ("aws", FLOW_AWS)):
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o700)
+            plan = RotationTests.plan(None)
+            plan["format_version"] = "1.2"
+            (state / "plan.json").write_text(json.dumps(plan))
+            (state / "ssm.json").write_text(json.dumps({
+                rotation.E2E_SSM_NAME: {"Value": "fixture-generation-b", "Version": 4},
+                rotation.PREFIX + "/e2e/admin-email": {"Value": "test-user", "Version": 1},
+            }))
+            receipt = runner / "dev-access-rotation.json"
+            receipt.write_text(json.dumps({**E2E_PREFLIGHT, "username": "test-user"}))
+            receipt.chmod(0o600)
+            result = subprocess.run(
+                ["bash", str(root / "scripts/deploy_passkey_infrastructure.sh"), "dev"],
+                cwd=root / "terraform/environments/dev" if cwd == "dev" else root,
+                env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HOME": directory,
+                     "ROTATE_DEV_ACCESS": "true", "DEV_E2E_ADMIN_SIGN_IN": "disabled",
+                     "GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/develop",
+                     "RUNNER_TEMP": str(runner), "FLOW_STATE": str(state), "FLOW_ACCOUNT": rotation.DEV_ACCOUNT,
+                     "FLOW_FAIL_APPLY": str(fail_apply).lower()},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            puts = [json.loads(line) for line in (state / "puts").read_text().splitlines()] \
+                if (state / "puts").exists() else []
+            calls = [json.loads(line)[0] for line in (state / "terraform-calls").read_text().splitlines()]
+            self.assertNotIn("fixture-generation", result.stdout + result.stderr)
+            return result, puts, calls
+
+    def test_sync_writes_existing_parameter_once_from_any_working_directory(self):
+        for cwd in ("dev", "root"):
+            result, puts, calls = self.run_flow(cwd)
+            self.assertEqual(result.returncode, 0, f"{cwd}: {result.stderr}")
+            self.assertEqual(puts, [{"Name": rotation.E2E_SSM_NAME, "Value": "fixture-generation-n",
+                                     "Type": "SecureString", "Overwrite": True,
+                                     "KeyId": "alias/fixture-key", "Tier": "Advanced"}], cwd)
+            # sync-e2e reads state only after the apply.
+            self.assertLess(calls.index("apply"), len(calls) - 1 - calls[::-1].index("show"), cwd)
+
+    def test_failed_apply_never_writes_the_parameter(self):
+        for cwd in ("dev", "root"):
+            result, puts, calls = self.run_flow(cwd, fail_apply=True)
+            self.assertNotEqual(result.returncode, 0, cwd)
+            self.assertEqual(puts, [], cwd)
+            self.assertIn("apply", calls, cwd)
+
+
 class DeploymentOutputTests(unittest.TestCase):
     def run_helper(self, rotate=False, fail="", target="dev", upgrade=False):
         with tempfile.TemporaryDirectory() as directory:

@@ -38,7 +38,9 @@ E2E_SSM_PASSWORD = "module.auth.aws_ssm_parameter.e2e_admin_password[0]"
 E2E_SSM_EMAIL = "module.auth.aws_ssm_parameter.e2e_admin_email[0]"
 E2E_ADDRESSES = (E2E_PASSWORD, E2E_USER, E2E_MEMBERSHIP, E2E_SSM_PASSWORD, E2E_SSM_EMAIL)
 USER_POOL = "module.auth.aws_cognito_user_pool.main"
-TF_DIR = "terraform/environments/dev"
+# Anchored on this file: the Deploy workflow runs the deploy script (and so this
+# helper) from terraform/environments/dev, prepare/verify run from the repo root.
+TF_DIR = str(Path(__file__).resolve().parents[1] / "terraform" / "environments" / "dev")
 # Provider-computed Cognito user attributes that may be refreshed without a write.
 USER_COMPUTED = {"id", "creation_date", "last_modified_date", "mfa_setting_list",
                  "preferred_mfa_setting", "status", "sub"}
