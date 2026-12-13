@@ -119,6 +119,13 @@ jobs:
       - name: Detect changed paths
         id: changes
         run: |
+          # DEV の手動実行は develop だけ。別 ref で Apply や配信を済ませた後に、
+          # develop 限定の dev-e2e 環境で E2E が止まる状態を作らない (docs/dev-e2e-iam.md)。
+          # PRD (main 限定) は下の Determine target environment が従来どおり判定する。
+          if [ "$EVENT_NAME" == "workflow_dispatch" ] && [ "$INPUT_ENVIRONMENT" != "prd" ] && [ "$GITHUB_REF" != "refs/heads/develop" ]; then
+            echo "DEV workflow_dispatch requires refs/heads/develop" >&2
+            exit 1
+          fi
           if [ "$ROTATE_DEV_ACCESS" == "true" ]; then
             if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$GITHUB_REF" != "refs/heads/develop" ] || [ "$INPUT_ENVIRONMENT" != "dev" ] || { [ "$COMPONENTS" != "all" ] && [ "$COMPONENTS" != "infrastructure" ]; }; then
               echo "DEV rotation requires workflow_dispatch on develop, environment dev, and infrastructure/all"
@@ -1207,12 +1214,16 @@ jobs:
   post-deploy-e2e-dev:
     permissions:
       contents: read
-      id-token: write # AWS OIDC authentication
+      id-token: write # AWS OIDC authentication (dedicated DEV E2E role only)
     name: Post-Deploy E2E Tests (DEV)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs: [detect-changes, deploy-infrastructure-dev, deploy-admin-dev, deploy-astro-dev]
-    environment: dev
+    # DEV の管理者ロールを引き受ける dev とは別の環境 (OIDC の sub が
+    # environment:dev-e2e になる)。develop だけに制限し、専用の最小権限ロール
+    # だけを信頼させる。旧 dev の trust が environment:dev の完全一致に
+    # 狭められていることが前提 (docs/dev-e2e-iam.md)。
+    environment: dev-e2e
     # deploy-admin-dev / deploy-astro-dev はどちらも deploy-infrastructure-dev が
     # 'failure' でも 'skipped' 扱いになりうる (それぞれの if: が
     # `result == 'success' || result == 'skipped'` を許容するため)。そのため
@@ -1228,6 +1239,10 @@ jobs:
       (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
       (needs.deploy-admin-dev.result == 'success' || needs.deploy-admin-dev.result == 'skipped') &&
       (needs.deploy-astro-dev.result == 'success' || needs.deploy-astro-dev.result == 'skipped')
+    env:
+      # 専用ロールの名前 (パスなし)。アカウントは scripts/rotate_dev_access.py の
+      # DEV_ACCOUNT を唯一の値として読む。
+      DEV_E2E_ROLE_NAME: serverless-blog-dev-e2e
 
     steps:
       - name: Checkout code
@@ -1270,19 +1285,74 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/azure-cli.list || true
           bunx playwright install-deps chromium
 
+      # 専用ロールの ARN だけを受け付ける。空・別アカウント・別ロール (DEV の
+      # 管理者ロールを含む)・パス付きは引き受け前に失敗させ、旧 AWS_ROLE_ARN、
+      # repo 変数、静的キーには戻らない。値は出力しない。
+      - name: Verify dedicated DEV E2E role
+        env:
+          DEV_E2E_ROLE_ARN: ${{ secrets.AWS_DEV_E2E_ROLE_ARN }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/develop" ]; then
+            echo "❌ DEV E2E runs only on refs/heads/develop"
+            exit 1
+          fi
+          EXPECTED_ACCOUNT=$(sed -n 's/^DEV_ACCOUNT = "\([0-9]\{12\}\)"$/\1/p' scripts/rotate_dev_access.py)
+          if ! [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]] || [ -z "$DEV_E2E_ROLE_NAME" ]; then
+            echo "❌ Expected DEV account or E2E role name is not defined"
+            exit 1
+          fi
+          if [ "$DEV_E2E_ROLE_ARN" != "arn:aws:iam::${EXPECTED_ACCOUNT}:role/${DEV_E2E_ROLE_NAME}" ]; then
+            echo "❌ AWS_DEV_E2E_ROLE_ARN is missing or is not the dedicated DEV E2E role"
+            exit 1
+          fi
+          echo "✓ Dedicated DEV E2E role ARN accepted"
+
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_DEV_E2E_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: GitHubActions-E2E-DEV
+          # CloudTrail で実行と再試行を追える名前。ジョブは 20 分で打ち切られる。
+          role-session-name: GitHubActions-E2E-DEV-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 1800
+          mask-aws-account-id: true
 
+      # 認証後の主体が想定アカウントの専用ロールと今回のセッション名であることを
+      # 確かめる。主体・アカウントは出力しない。
+      - name: Verify AWS principal is the dedicated DEV E2E role
+        run: |
+          EXPECTED_ACCOUNT=$(sed -n 's/^DEV_ACCOUNT = "\([0-9]\{12\}\)"$/\1/p' scripts/rotate_dev_access.py)
+          EXPECTED="arn:aws:sts::${EXPECTED_ACCOUNT}:assumed-role/${DEV_E2E_ROLE_NAME}/GitHubActions-E2E-DEV-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if ! ACTUAL=$(aws sts get-caller-identity --query Arn --output text 2>/dev/null); then
+            echo "❌ Could not confirm the AWS principal"
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]] || [ -z "$DEV_E2E_ROLE_NAME" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "❌ AWS principal is not the dedicated DEV E2E role session"
+            exit 1
+          fi
+          echo "✓ AWS principal is the dedicated DEV E2E role session"
+
+      # 取得失敗・空値・None は失敗にする (以前は空文字に置き換えて先へ進んでいた)。
+      # AWS CLI のエラー (主体の ARN を含みうる) は出力しない。
       - name: Get DEV environment config from SSM
         id: config
         run: |
-          BASE_URL=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/public-url" --query "Parameter.Value" --output text 2>/dev/null || echo "")
-          BASIC_USER=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/username" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
-          BASIC_PASS=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+          read_parameter() {
+            local value
+            if ! value=$(aws ssm get-parameter --name "/serverless-blog/dev/$1" "${@:2}" --query "Parameter.Value" --output text 2>/dev/null); then
+              echo "❌ Could not read SSM parameter $1" >&2
+              return 1
+            fi
+            if [ -z "$value" ] || [ "$value" == "None" ]; then
+              echo "❌ SSM parameter $1 is empty" >&2
+              return 1
+            fi
+            printf '%s' "$value"
+          }
+          BASE_URL=$(read_parameter cdn/public-url) || exit 1
+          BASIC_USER=$(read_parameter basic-auth/username) || exit 1
+          BASIC_PASS=$(read_parameter basic-auth/password --with-decryption) || exit 1
 
           echo "::add-mask::$BASIC_USER"
           echo "::add-mask::$BASIC_PASS"
@@ -1300,8 +1370,8 @@ jobs:
           E2E_ADMIN_PASSWORD=""
           case "$DEV_E2E_ADMIN_SIGN_IN" in
             enabled)
-              E2E_ADMIN_EMAIL=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-email" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
-              E2E_ADMIN_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/e2e/admin-password" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+              E2E_ADMIN_EMAIL=$(read_parameter e2e/admin-email --with-decryption) || exit 1
+              E2E_ADMIN_PASSWORD=$(read_parameter e2e/admin-password --with-decryption) || exit 1
               ;;
             disabled) ;;
             *)
@@ -1350,6 +1420,9 @@ jobs:
       - name: Run Post-Deploy E2E Tests (Public)
         id: e2e_public
         run: |
+          # ブラウザ実行に AWS 認証情報と OIDC トークン取得用の値を渡さない
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE \
+            AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           rm -f "$E2E_SAFE_SUMMARY_FILE"
           bun run test:e2e:aws -- --project=chromium --workers=1
         env:
@@ -1405,6 +1478,9 @@ jobs:
         # サインインが有効なときだけ実行する (無効時は上の Verify が未実施を明示)
         if: env.DEV_E2E_ADMIN_SIGN_IN == 'enabled'
         run: |
+          # ブラウザ実行に AWS 認証情報と OIDC トークン取得用の値を渡さない
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE \
+            AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           rm -f "$E2E_SAFE_SUMMARY_FILE"
           bun run test:e2e:aws:admin -- --workers=1
         env:

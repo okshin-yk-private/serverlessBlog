@@ -81,6 +81,9 @@
 
 #### AWS認証（必須）
 - `AWS_ROLE_ARN`: AWS OIDC Role ARN（例: `arn:aws:iam::123456789012:role/GitHubActionsDeployRole`）
+- `AWS_DEV_E2E_ROLE_ARN`: `dev-e2e` 環境だけに置く。`deploy.yml` の Post-Deploy E2E Tests (DEV) 専用の
+  最小権限ロール `serverless-blog-dev-e2e` の ARN（パスなし）。この job は `AWS_ROLE_ARN` を使わず、
+  DEV アカウントの専用ロールと完全一致しなければ失敗する（[docs/dev-e2e-iam.md](../../docs/dev-e2e-iam.md)）
 
 #### フロントエンド環境変数（必須）
 - `API_ENDPOINT`: API Gateway エンドポイントURL（例: `https://api.example.com`）
@@ -334,7 +337,7 @@ aws cloudfront create-invalidation \
 
 ### OIDC認証エラー
 
-1. **AWS_ROLE_ARN確認**: 正しいRole ARNが設定されているか
+1. **AWS_ROLE_ARN確認**: 正しいRole ARNが設定されているか（DEV の E2E は `dev-e2e` 環境の `AWS_DEV_E2E_ROLE_ARN`）
 2. **IAMロール確認**: GitHubからのOIDC認証が許可されているか
 3. **信頼ポリシー確認**: IAMロールの信頼ポリシーにGitHub Actionsが含まれているか
 

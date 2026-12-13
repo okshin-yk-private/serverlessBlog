@@ -326,6 +326,30 @@ describe('workflow wiring', () => {
     deploy.indexOf('  detect-changes:'),
     deploy.indexOf('  restore-lambda-binaries:')
   );
+  // Runs the `Detect changed paths` script with only the given variables, so a
+  // GITHUB_REF from the surrounding CI run cannot leak into the fixture.
+  function runDetection(env: Record<string, string>) {
+    const directory = mkdtempSync(join(tmpdir(), 'blog-dispatch-'));
+    directories.push(directory);
+    const output = join(directory, 'output');
+    writeFileSync(output, '');
+    const script = detectionJob
+      .split('        id: changes\n        run: |\n')[1]
+      .split('        env:')[0];
+    const result = spawnSync('bash', ['-e', '-c', script], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        GITHUB_OUTPUT: output,
+        ...env,
+      },
+    });
+    return {
+      status: result.status,
+      stderr: result.stderr,
+      output: readFileSync(output, 'utf8'),
+    };
+  }
   test('deployment diffs from the last successful deploy with full history', () => {
     expect(detectionJob).toContain('fetch-depth: 0');
     expect(detectionJob).not.toContain('github.event.before');
@@ -369,25 +393,86 @@ describe('workflow wiring', () => {
     ['astro', 'infrastructure=false\nfrontend=false\nastro=true\n'],
   ]) {
     test(`manual dispatch preserves ${component} selection`, () => {
-      const directory = mkdtempSync(join(tmpdir(), 'blog-dispatch-'));
-      directories.push(directory);
-      const output = join(directory, 'output');
-      const script = detectionJob
-        .split('        id: changes\n        run: |\n')[1]
-        .split('        env:')[0];
-      const result = spawnSync('bash', ['-e', '-c', script], {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          GITHUB_OUTPUT: output,
-          EVENT_NAME: 'workflow_dispatch',
-          COMPONENTS: component,
-        },
+      const result = runDetection({
+        EVENT_NAME: 'workflow_dispatch',
+        INPUT_ENVIRONMENT: 'dev',
+        GITHUB_REF: 'refs/heads/develop',
+        COMPONENTS: component,
       });
       expect(result.status).toBe(0);
-      expect(readFileSync(output, 'utf8')).toBe(expected);
+      expect(result.output).toBe(expected);
     });
   }
+
+  // DEV E2E は develop 限定の dev-e2e 環境で動く。別 ref の手動 DEV 実行は
+  // Apply や配信に入る前 (detect-changes) に止める (docs/dev-e2e-iam.md)。
+  for (const ref of [
+    'refs/heads/feature/x',
+    'refs/heads/main',
+    'refs/heads/develop-x',
+    'refs/tags/v1.0.0',
+    'refs/pull/1/merge',
+    '',
+  ]) {
+    for (const component of ['all', 'infrastructure', 'frontend', 'astro']) {
+      test(`manual DEV dispatch of ${component} from '${ref}' is rejected before any deploy`, () => {
+        const result = runDetection({
+          EVENT_NAME: 'workflow_dispatch',
+          INPUT_ENVIRONMENT: 'dev',
+          GITHUB_REF: ref,
+          COMPONENTS: component,
+        });
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(
+          'DEV workflow_dispatch requires refs/heads/develop'
+        );
+        expect(result.output).toBe('');
+      });
+    }
+  }
+
+  test('an empty dispatch environment is treated as DEV, not as PRD', () => {
+    const result = runDetection({
+      EVENT_NAME: 'workflow_dispatch',
+      INPUT_ENVIRONMENT: '',
+      GITHUB_REF: 'refs/heads/feature/x',
+      COMPONENTS: 'all',
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.output).toBe('');
+  });
+
+  test('PRD dispatch keeps its own main-only check in the environment step', () => {
+    const result = runDetection({
+      EVENT_NAME: 'workflow_dispatch',
+      INPUT_ENVIRONMENT: 'prd',
+      GITHUB_REF: 'refs/heads/main',
+      COMPONENTS: 'all',
+    });
+    expect(result.status).toBe(0);
+    expect(result.output).toBe(
+      'infrastructure=true\nfrontend=true\nastro=true\n'
+    );
+    const envStep = detectionJob.split('        id: env\n')[1];
+    expect(envStep).toContain(
+      'if [ "$TARGET_ENV" == "prd" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then'
+    );
+  });
+
+  test('the DEV ref guard runs first and reads the dispatch input via env', () => {
+    const script = detectionJob
+      .split('        id: changes\n        run: |\n')[1]
+      .split('        env:')[0];
+    const guard = script.indexOf(
+      'if [ "$EVENT_NAME" == "workflow_dispatch" ] && [ "$INPUT_ENVIRONMENT" != "prd" ] && [ "$GITHUB_REF" != "refs/heads/develop" ]; then'
+    );
+    expect(guard).toBeGreaterThanOrEqual(0);
+    expect(guard).toBeLessThan(script.indexOf('ROTATE_DEV_ACCESS'));
+    expect(guard).toBeLessThan(script.indexOf('GITHUB_OUTPUT'));
+    expect(detectionJob).toContain(
+      'INPUT_ENVIRONMENT: ${{ inputs.environment }}'
+    );
+  });
 });
 
 describe('deploy summary accurately reports detection failures', () => {

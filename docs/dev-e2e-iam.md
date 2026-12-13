@@ -1,0 +1,135 @@
+# DEV 管理 E2E の専用ロール分離
+
+`deploy.yml` の `post-deploy-e2e-dev`（Post-Deploy E2E Tests (DEV)）だけを、DEV の管理者ロールから
+専用の最小権限ロールへ切り替える。対象は DEV のみで、PRD と他の6用途（DEV Plan、DEV Apply、
+Admin build / deploy、Astro build / deploy）の環境・secret・権限は変えない。
+
+> この文書の識別子はすべてプレースホルダ（`<DEV_ACCOUNT_ID>`、`<OWNER>/<REPO>`、`<REPOSITORY_ID>`、
+> `<OWNER_ID>`、`<DEV_USER_POOL_ID>`）。実アカウント ID、実 ARN、secret の値を文書・コミット・ログに書かない。
+
+## 1. 保証する範囲と保証しない範囲
+
+**ロール名を変えるだけでは分離にならない。** 旧 DEV 管理者ロールの trust が `environment:dev` を
+ワイルドカード（`StringLike`）で受けたままなら、`dev-e2e` の job もワイルドカードに一致しうる。
+分離の前提は **旧 trust の `sub` を `repo:<OWNER>/<REPO>:environment:dev` の完全一致（`StringEquals`）に
+狭めること**で、これを先に済ませる。
+
+| 保証する | 保証しない |
+| --- | --- |
+| 現行コードの E2E job（`environment: dev-e2e`）が受け取る OIDC トークンでは旧管理者ロールの `sub` に一致しない | 同じリポジトリの任意の workflow / job が `environment: dev` を指定して管理者になること（現行の無保護 `dev`） |
+| E2E job は専用 ARN 以外（旧 ARN、空、別アカウント、別ロール名、パス付き）を引き受ける前に失敗する | 過去の Deploy 定義の再実行や旧 branch からの実行（旧版は `environment: dev` と `AWS_ROLE_ARN` のまま） |
+| 認証後の主体が想定 DEV アカウントの専用ロールと今回の run / attempt のセッションであることを確認する（主体は出力しない） | develop 上の別 job が `environment: dev-e2e` を指定して専用ロールを得ること（job 名は表示名で、IAM で job を固定できない） |
+| ブラウザ実行（Playwright）に AWS 認証情報と OIDC トークン取得用の値を渡さない | job 内の他ステップが `id-token: write` で OIDC トークンを取得すること（環境変数の除去は隔離の根拠にならない） |
+
+「新環境が管理者経路にならないこと」と「未承認 workflow を排除すること」は別の要件。後者まで
+必要なら `dev` と `dev-e2e` に独立した承認（自己承認・管理者 bypass 禁止、実行元 SHA と定義の審査）を
+追加する必要があり、承認者の確保・既存自動化・merge queue の60分 timeout への影響について所有者の
+合意が要る。この段階では導入しない。
+
+## 2. ロール契約
+
+| 項目 | 旧 DEV 管理者ロール（変更は trust の縮小のみ） | 新 DEV E2E ロール |
+| --- | --- | --- |
+| 名前 | 既存のまま | `serverless-blog-dev-e2e`（**パスなし**。workflow は `arn:aws:iam::<DEV_ACCOUNT_ID>:role/serverless-blog-dev-e2e` との完全一致だけを受け付ける） |
+| GitHub secret | `dev` 環境の `AWS_ROLE_ARN`（変更しない） | `dev-e2e` 環境の `AWS_DEV_E2E_ROLE_ARN` だけ |
+| Principal | 既存の DEV GitHub OIDC provider | 同じ provider を共有（provider の新設・audience 追加はしない） |
+| Action | `sts:AssumeRoleWithWebIdentity` のみ | 同左 |
+| `token.actions.githubusercontent.com:aud` | `sts.amazonaws.com` | 同左 |
+| `token.actions.githubusercontent.com:sub` | `repo:<OWNER>/<REPO>:environment:dev`（完全一致） | `repo:<OWNER>/<REPO>:environment:dev-e2e`（完全一致） |
+| `token.actions.githubusercontent.com:ref` | 最小切替では条件を追加しない | `refs/heads/develop` |
+| `repository_id` / `repository_owner_id` | 追加する場合は事前確認した不変 ID | `<REPOSITORY_ID>` / `<OWNER_ID>` に固定 |
+| 条件演算子 | すべて `StringEquals`（AND） | 同左 |
+| 最大セッション時間 | 既存のまま | 3600 秒以上（workflow は 1800 秒を要求） |
+
+trust は従来の `StringLike` を **置換** する。新旧の併存、別 Allow、例外 `sub`、`...IfExists` は作らない。
+両ロールの管理元はアプリの Terraform（`terraform/`）ではなく、既存の DEV IAM 管理元（現状は手動管理）。
+このリポジトリの変更では IAM の実体を作らない・変えない。
+
+### 新ロールの権限（モード別、和集合を常設しない）
+
+`ssm:GetParameter` のみ。対象は `arn:aws:ssm:ap-northeast-1:<DEV_ACCOUNT_ID>:parameter/serverless-blog/dev/` に
+次の相対名を連結した完全 ARN。`deploy.yml` の `DEV_E2E_ADMIN_SIGN_IN` に合わせて付け替える。
+
+| 相対名 | 型 | enabled | disabled |
+| --- | --- | --- | --- |
+| `cdn/public-url` | String | 許可 | 許可 |
+| `basic-auth/username` | String | 許可 | 許可 |
+| `basic-auth/password` | SecureString（`alias/aws/ssm`） | 許可 | 許可 |
+| `e2e/admin-email` | SecureString（`alias/aws/ssm`） | 許可 | **付けない** |
+| `e2e/admin-password` | SecureString（`alias/aws/ssm`） | 許可 | **付けない** |
+| `cognito/user-pool-id` | String | **付けない** | 許可 |
+
+- disabled のときだけ `cognito-idp:AdminGetUser` を `arn:aws:cognito-idp:ap-northeast-1:<DEV_ACCOUNT_ID>:userpool/<DEV_USER_POOL_ID>` の1件に付ける。
+  ユーザー単位の IAM 制限はできない。enabled へ戻すときは管理者2点を戻し、pool 読取と `AdminGetUser` を外す。
+- KMS: SecureString は AWS 管理キー `aws/ssm` のため、`kms:*` や汎用の `kms:Decrypt`、顧客管理キーへの許可を付けない。
+  直接復号まで防ぐ追加制限が必要なら、`kms:ViaService = ssm.ap-northeast-1.amazonaws.com` と
+  `kms:EncryptionContext:PARAMETER_ARN` を上表の SecureString に限る条件を、条件違反の明示 Deny と併せて検証する
+  （実 key policy は未確認）。顧客管理キーへの移行は別件。
+- 付けない: `ssm:GetParameters`、`GetParametersByPath`、履歴・一覧・更新、STS `AssumeRole`、IAM、S3、DynamoDB、
+  state、デプロイ、Cognito のユーザー管理変更、Cloudflare。`sts:GetCallerIdentity` は Allow 不要。
+- 管理者のアプリ資格情報（`e2e/admin-*`）はアプリの admin グループに属する。IAM を縮小しても、その資格情報の悪用は
+  アプリへの書き込みにつながる。E2E 側は読み取り検査だけに限定している（`tests/e2e/global-teardown.ts`）。
+
+モード切替（enabled ⇄ disabled）は、先に運用側で認証停止・再開と IAM の付け替えを調整し、切替中は E2E を保留する。
+不整合のときは SSM 読取か `AdminGetUser` が失敗し、job が失敗する（成功扱いにはならない）。
+
+## 3. GitHub 側の設定（このリポジトリの変更では行わない）
+
+- `dev-e2e` 環境を **job の初回実行より前に** 作成する。環境の自動作成に任せない（自動作成された環境には保護がない）。
+- Deployment branches を **Selected branches: `develop` のみ**、タグは許可しない。
+- `AWS_DEV_E2E_ROLE_ARN` を `dev-e2e` の environment secret に置く。repo / organization secret には置かない。
+- `dev` 環境の `AWS_ROLE_ARN` は変更しない。`dev` を `develop` に制限すると PR と merge queue の DEV Plan が止まるため、
+  この段階では制限しない。
+
+## 4. workflow 側の検査（`.github/workflows/deploy.yml`）
+
+- `detect-changes` の冒頭で、DEV の `workflow_dispatch` を `refs/heads/develop` 以外から拒否する。別 ref で Apply や
+  配信を済ませた後で `dev-e2e` の E2E だけが止まる状態を作らない。PRD は従来どおり `main` 限定。
+- E2E job は `environment: dev-e2e`、job ID・名前・依存・ステップ順・成果物・summary は従来どおり。
+- `Verify dedicated DEV E2E role`: `GITHUB_REF` が `refs/heads/develop`、secret が
+  `arn:aws:iam::<DEV_ACCOUNT_ID>:role/serverless-blog-dev-e2e` と完全一致することを引き受け前に確認する。
+  `<DEV_ACCOUNT_ID>` はリポジトリ内の既存定数 `scripts/rotate_dev_access.py` の `DEV_ACCOUNT` から読む（新しい識別子を
+  workflow に書かない）。旧 `AWS_ROLE_ARN`、repo 変数、静的キーへのフォールバックはない。
+- 引き受けは `role-session-name: GitHubActions-E2E-DEV-<run_id>-<run_attempt>`、`role-duration-seconds: 1800`、
+  `mask-aws-account-id: true`。
+- `Verify AWS principal is the dedicated DEV E2E role`: `sts get-caller-identity` の ARN が
+  `arn:aws:sts::<DEV_ACCOUNT_ID>:assumed-role/serverless-blog-dev-e2e/<今回のセッション名>` と完全一致することを確認し、
+  主体・アカウント・CLI のエラーは出力しない。
+- SSM はパラメータごとの `get-parameter` のみ。取得失敗・空値・`None` は config ステップを失敗させ、出力を書かない。
+- Public / Admin の Playwright 実行前に `AWS_ACCESS_KEY_ID` などの AWS 認証情報と `ACTIONS_ID_TOKEN_REQUEST_*` を
+  そのシェルから外す。disabled の検査ステップは従来どおり AWS を使う。
+
+回帰検査: `tests/config/dev-e2e-iam.test.ts`、`tests/config/change-detection.test.ts`、
+`tests/config/dev-e2e-disabled.test.ts`、`tests/config/e2e-report-safety.test.ts`（`bun run test:unit:config`）。
+
+## 5. 残るリスク
+
+- **旧版の再実行**: 切替前の Deploy run を Re-run すると旧定義（`environment: dev`、`AWS_ROLE_ARN`）で動き、E2E も
+  管理者ロールで実行される。切替後は旧 run の再実行を禁止し、CloudTrail で E2E 由来の管理者セッションがないことを監視する。
+- **任意の dev job**: 改変された workflow や PR / merge queue で実行されるコードが `environment: dev` と `id-token: write` を
+  要求すれば管理者ロールに一致する。現行の `dev` 環境は無保護。補強は1節の独立承認か、旧 trust の `ref` を
+  `refs/heads/develop`、`refs/pull/*/merge`、`refs/heads/gh-readonly-queue/develop/*` に限る方法（実 ref を検証してから）。
+- **任意の develop job**: develop 上の別 job が `environment: dev-e2e` を指定すれば専用ロールを得る。専用ロールの権限を
+  上表に限ることで影響を抑える。
+- 管理者ロール（6用途）は新ロールや SSM を変更できるため、分離は「現行 E2E からの直接引受」に限る。
+- 依存インストール後のステップも同じ job の `id-token` を使える。ブラウザ実行から環境変数を外すのは多重防御で、隔離の根拠ではない。
+
+## 6. 移行手順
+
+| 順序 | 内容と進行条件 |
+| --- | --- |
+| 0 所有者確認 | 旧ロールの管理元・担当者と SSO 復旧担当を特定し、既存 trust を再現可能な形で保存する。切替中の DEV push / dispatch と旧 run の再実行を止める合意を取る。 |
+| 1 旧 trust の縮小 | 旧ロール1件の trust だけを `sub` 完全一致へ置換し、読み戻してワイルドカードの消滅を確認する。provider・付与ポリシー・他ロールは不変。この期間は E2E を走らせない（旧定義の E2E はまだ管理者）。既発行セッションは trust 更新では失効しないため、期限切れか失効措置を確認する。 |
+| 2 新設 | 承認された管理元で `serverless-blog-dev-e2e` とモード別ポリシー、`dev-e2e` 環境（develop 限定）と `AWS_DEV_E2E_ROLE_ARN` を作る。provider 新設・アプリ Terraform・SSM 更新はしない。承認後に正負の引受テストを行う。 |
+| 3 repo 切替 | この変更（workflow・テスト・文書）を develop に入れる。他の差分がなければ E2E 以外の infra / frontend / astro は skip になる。 |
+| 4 完了確認 | 同じ統合 SHA の push で E2E が新ロール、6用途が旧ロールで動くこと、CloudTrail でセッション名（run / attempt）・時間・対象を突合する。E2E から旧ロール、旧 `dev` から新ロール、非 develop / タグから新ロールが拒否されることを確認する。enabled は Public / Admin / 認証済み一覧の成功と SSM 5件、disabled は管理者2件の取得なし・`Enabled=false`・Admin 未実施。 |
+
+## 7. 復旧（管理者ロールに戻さない）
+
+1. 新規の Deploy 実行を止める。
+2. DEV SSO の権限（`iam:GetRole`、`iam:UpdateAssumeRolePolicy`）で、旧ロールの trust を **最後に確認できた
+   `environment:dev` 完全一致** の版へ戻す。追加した ID / ref 条件の誤りだけを取り除く。旧ワイルドカードへは戻さない。
+3. 新ロール側の誤りは、新ロールの trust か専用ポリシーを修正する（必要なら新ロールを停止する）。
+4. E2E を管理者ロールで動かすための単純な `git revert`（`environment: dev` と `AWS_ROLE_ARN` への復帰）は行わない。
+   安全な版を用意できないあいだ、E2E は失敗のまま修正する。
+5. 外部の管理元にも修正を反映し、自動再適用で戻らないことを確認する。
