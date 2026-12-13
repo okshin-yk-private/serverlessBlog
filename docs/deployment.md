@@ -104,6 +104,8 @@ terraform apply -target=module.cdn
 GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）を使用します。
 
 > **OIDC認証の仕組み**: GitHub Actionsワークフロー内で`aws-actions/configure-aws-credentials@v4`アクションを使用することで、長期的なアクセスキーを保存せずに、短期的なAWS認証情報を自動的に取得できます。ワークフロー実行時にGitHubが発行するOIDCトークンを使用して、AWSのSTSサービスからセッション認証情報を取得します。
+>
+> 例外として DEV の管理 E2E（`post-deploy-e2e-dev`）はこのアクションを使わず、`scripts/ci/dev_e2e_auth.py` が GitHub OIDC だけで専用ロールを引き受ける（[dev-e2e-iam.md](dev-e2e-iam.md)）。
 
 **設定済みの機能**:
 - ✅ `.github/workflows/deploy.yml`でOIDC認証を設定済み

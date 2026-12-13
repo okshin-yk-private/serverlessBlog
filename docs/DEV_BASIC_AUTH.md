@@ -104,7 +104,8 @@ aws ssm get-parameter \
 The post-deploy DEV E2E job does **not** use the example below. It assumes the
 dedicated role `serverless-blog-dev-e2e`, which is allowed only `ssm:GetParameter`
 on the exact parameter ARNs it reads (no `GetParameters`, `GetParametersByPath`
-or wildcards). See [dev-e2e-iam.md](dev-e2e-iam.md).
+or wildcards). That is the enabled sign-in mode; the disabled mode swaps the two
+admin parameters for the user pool id and adds `cognito-idp:AdminGetUser`. See [dev-e2e-iam.md](dev-e2e-iam.md).
 
 For other roles that need Parameter Store read access, a broader example:
 
