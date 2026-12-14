@@ -1,4 +1,4 @@
-// DEV の Plan、Apply、管理 E2E の分離契約 (docs/deployment.md)。
+// DEV の Plan、Apply、サイト、管理 E2E の分離契約 (docs/deployment.md)。
 // AWS へは接続しない。アカウント・ARN・資格情報はすべて架空値で、実値は出力しない。
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -325,7 +326,7 @@ describe('only the DEV E2E job moves to dev-e2e and its dedicated role', () => {
       const text = readFileSync(file, 'utf8');
       expect(text, file).not.toContain('AWS_DEV_E2E_ROLE_ARN');
       expect(text, file).not.toMatch(
-        /dev-apply|AWS_DEV_APPLY_ROLE_ARN|dev_oidc_auth|pull_request_target:|id-token:\s*write|environment:\s*\$\{\{/i
+        /dev-(?:apply|site)|AWS_DEV_(?:APPLY|SITE)_ROLE_ARN|dev_oidc_auth|pull_request_target:|id-token:\s*write|environment:\s*\$\{\{/i
       );
       expect(text, file).not.toMatch(/environment:\s*dev-e2e/);
     }
@@ -1119,13 +1120,13 @@ function gate(expression: string, values: Record<string, string>) {
   return result === '1';
 }
 
-const consumers = [
-  'deploy-infrastructure-dev',
-  'build-frontend-admin',
-  'deploy-admin-dev',
-  'build-astro',
-  'deploy-astro-dev',
-];
+const sitePurposes: Record<string, string> = {
+  'build-frontend-admin': 'admin-build',
+  'deploy-admin-dev': 'admin-pub',
+  'build-astro': 'astro-build',
+  'deploy-astro-dev': 'astro-pub',
+};
+const consumers = ['deploy-infrastructure-dev', ...Object.keys(sitePurposes)];
 const devContext = {
   'github.event_name': 'push',
   'github.ref': 'refs/heads/develop',
@@ -1133,6 +1134,7 @@ const devContext = {
   'needs.detect-changes.result': 'success',
   'needs.detect-changes.outputs.target-env': 'dev',
   'needs.detect-changes.outputs.github-env': 'dev-apply',
+  'needs.detect-changes.outputs.site-github-env': 'dev-site',
   'needs.detect-changes.outputs.deploy-infrastructure': 'true',
   'needs.detect-changes.outputs.deploy-astro': 'true',
   'needs.detect-changes.outputs.deploy-frontend': 'true',
@@ -1148,6 +1150,7 @@ const prodContext = {
   'inputs.environment': 'prd',
   'needs.detect-changes.outputs.target-env': 'prd',
   'needs.detect-changes.outputs.github-env': 'prod',
+  'needs.detect-changes.outputs.site-github-env': 'prod',
   'needs.deploy-infrastructure-dev.result': 'skipped',
   'needs.deploy-infrastructure-prd.result': 'success',
 };
@@ -1276,7 +1279,9 @@ describe('DEV Plan and routine deployment separation', () => {
     expect(
       Object.keys((deploy as Workflow & { on: object }).on).sort()
     ).toEqual(['push', 'workflow_dispatch']);
-    expect(deployText.match(/AWS_DEV_APPLY_ROLE_ARN/g)).toHaveLength(5);
+    expect(deployText.match(/AWS_DEV_APPLY_ROLE_ARN/g)).toHaveLength(1);
+    expect(deployText.match(/AWS_DEV_SITE_ROLE_ARN/g)).toHaveLength(4);
+    expect(deployText.match(/DEV_SITE_PURPOSE/g)).toHaveLength(4);
     for (const [file, id, job] of allJobs()) {
       const plan = file === 'ci-secure.yml' && id === 'terraform-plan-dev';
       const shared = id.startsWith('build-');
@@ -1284,31 +1289,44 @@ describe('DEV Plan and routine deployment separation', () => {
       if (!plan && !consumers.includes(id)) {
         const remaining =
           file === 'deploy.yml' && id === 'detect-changes'
-            ? text.replace('github-env=dev-apply', '')
+            ? text
+                .replace('github-env=dev-apply', '')
+                .replace('site-github-env=dev-site', '')
             : text;
         expect(remaining, id).not.toMatch(
-          /dev-apply|AWS_DEV_APPLY_ROLE_ARN|dev_oidc_auth/i
+          /dev-(?:apply|site)|AWS_DEV_(?:APPLY|SITE)_ROLE_ARN|dev_oidc_auth/i
         );
         expect(JSON.stringify(job.environment) ?? '').not.toContain('${{');
         continue;
       }
+      const site = id in sitePurposes;
+      const siteEnv = '${{ needs.detect-changes.outputs.site-github-env }}';
       expect(job.environment, id).toBe(
-        plan
-          ? 'dev'
-          : shared
-            ? '${{ needs.detect-changes.outputs.github-env }}'
-            : 'dev-apply'
+        plan ? 'dev' : shared ? siteEnv : site ? 'dev-site' : 'dev-apply'
       );
       const list = job.steps!;
       const helpers = list.filter((s) => s.run?.includes('dev_oidc_auth.py'));
       expect(helpers, id).toHaveLength(1);
       const auth = helpers[0];
       expect(auth.run).toBe('python3 -IS scripts/ci/dev_oidc_auth.py');
-      expect(auth.env?.DEV_ROLE_ARN).toBe(
-        plan
-          ? '${{ secrets.AWS_ROLE_ARN }}'
-          : '${{ secrets.AWS_DEV_APPLY_ROLE_ARN }}'
-      );
+      if (site) {
+        expect(auth.env).toEqual({
+          DEV_ROLE_ARN: '${{ secrets.AWS_DEV_SITE_ROLE_ARN }}',
+          DEV_SITE_PURPOSE: sitePurposes[id],
+          TARGET_ENV: '${{ needs.detect-changes.outputs.target-env }}',
+          DEPLOY_ENV: siteEnv,
+        });
+        expect(text).not.toContain('AWS_DEV_APPLY_ROLE_ARN');
+      } else {
+        expect(auth.env?.DEV_ROLE_ARN).toBe(
+          plan
+            ? '${{ secrets.AWS_ROLE_ARN }}'
+            : '${{ secrets.AWS_DEV_APPLY_ROLE_ARN }}'
+        );
+        expect(text).not.toMatch(
+          /dev-site|AWS_DEV_SITE_ROLE_ARN|DEV_SITE_PURPOSE/
+        );
+      }
       expect(text.match(/\bsecrets(?:\.[A-Z]|\[)/g), id).toHaveLength(
         shared ? 2 : 1
       );
@@ -1391,6 +1409,12 @@ describe('DEV Plan and routine deployment separation', () => {
           { 'needs.detect-changes.result': 'failure' },
           { 'needs.detect-changes.outputs.github-env': '' },
           { 'needs.detect-changes.outputs.github-env': 'prod' },
+          { 'needs.detect-changes.outputs.github-env': 'dev-site' },
+          ...(id in sitePurposes
+            ? ['', 'dev', 'dev-apply', 'prod', 'dev-e2e'].map((value) => ({
+                'needs.detect-changes.outputs.site-github-env': value,
+              }))
+            : []),
           { 'needs.detect-changes.outputs.target-env': 'prd' },
           { 'github.ref': 'refs/tags/develop' },
           {
@@ -1398,9 +1422,12 @@ describe('DEV Plan and routine deployment separation', () => {
             'inputs.environment': 'prd',
           },
           { 'github.event_name': 'workflow_dispatch', rotate: 'true' },
-          ...['workflow_run', 'merge_group', 'pull_request_target'].map(
-            (event) => ({ 'github.event_name': event })
-          ),
+          ...[
+            'workflow_run',
+            'merge_group',
+            'pull_request',
+            'pull_request_target',
+          ].map((event) => ({ 'github.event_name': event })),
           ...(id === 'deploy-infrastructure-dev'
             ? [{ 'needs.restore-lambda-binaries.result': 'failure' }]
             : [{ 'needs.deploy-infrastructure-dev.result': 'skipped' }]),
@@ -1414,6 +1441,133 @@ describe('DEV Plan and routine deployment separation', () => {
             'needs.deploy-infrastructure-dev.result': 'skipped',
           })
         ).toBe(id !== 'deploy-infrastructure-dev');
+      }
+    );
+  }
+});
+
+describe('DEV site credential lifetime', () => {
+  for (const [id, dir, artifact] of [
+    ['deploy-admin-dev', 'admin-dist', 'frontend-admin-build'],
+    ['deploy-astro-dev', 'dist', 'astro-build'],
+  ]) {
+    test(id + ' checks the local artifact before requesting AWS access', () => {
+      const steps = deploy.jobs[id].steps!;
+      const download = steps.findIndex((s) =>
+        s.uses?.startsWith('actions/download-artifact@')
+      );
+      const check = steps.findIndex(
+        (s) => s.name === 'Check downloaded site files before authentication'
+      );
+      const auth = steps.findIndex((s) => s.id === 'dev-auth');
+      expect(download).toBeGreaterThanOrEqual(0);
+      expect(steps[download].with).toEqual({ name: artifact, path: dir + '/' });
+      expect(download).toBeLessThan(check);
+      expect(check).toBeLessThan(auth);
+      for (const s of steps.slice(0, auth)) {
+        expect(s.if).toBeUndefined();
+        if (s.uses) {
+          expect(s.env).toEqual({
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN: '',
+            ACTIONS_ID_TOKEN_REQUEST_URL: '',
+          });
+        }
+      }
+      const cleanup = steps.findIndex(
+        (s) => s.name === 'Remove DEV job credentials'
+      );
+      const invalidate = steps.findIndex((s) =>
+        s.run?.includes('aws cloudfront create-invalidation')
+      );
+      const publish = steps.findIndex((s) =>
+        /aws s3 sync|node --import tsx/.test(s.run ?? '')
+      );
+      expect(publish).toBeGreaterThan(auth);
+      expect(invalidate).toBeGreaterThan(publish);
+      expect(cleanup).toBeGreaterThan(invalidate);
+      const cwd = mkdtempSync(join(tmpdir(), 'site-artifact-'));
+      const index = join(cwd, dir, 'index.html');
+      const inspect = () =>
+        spawnSync('bash', ['-e', '-c', steps[check].run!], {
+          cwd,
+          env: { PATH: '/usr/bin:/bin' },
+        }).status;
+      try {
+        mkdirSync(join(cwd, dir));
+        expect(inspect()).not.toBe(0);
+        writeFileSync(index, 'fixture');
+        expect(inspect()).toBe(0);
+        chmodSync(index, 0o755);
+        expect(inspect()).not.toBe(0);
+        chmodSync(index, 0o644);
+        symlinkSync(index, join(cwd, dir, 'link'));
+        expect(inspect()).not.toBe(0);
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test('only PRD retains the API fallback on SSM failure', () => {
+    const script = deploy.jobs['build-astro'].steps!.find(
+      (s) => s.id === 'api'
+    )!.run!;
+    for (const TARGET_ENV of ['dev', 'prd']) {
+      for (const response of [
+        'https://fixture.test/api',
+        'denied',
+        '',
+        'http://fixture.test/api',
+        'https://fixture.test/api\nnext=value',
+      ]) {
+        const result = spawnSync(
+          'bash',
+          [
+            '-e',
+            '-c',
+            `
+          aws() { [[ "$response" != denied ]] || return 1; printf "%s" "$response"; }
+          ${script}
+        `,
+          ],
+          { env: { TARGET_ENV, response, GITHUB_OUTPUT: '/dev/null' } }
+        );
+        expect(result.status === 0).toBe(
+          TARGET_ENV === 'prd' || response === 'https://fixture.test/api'
+        );
+      }
+    }
+  });
+
+  for (const id of ['build-frontend-admin', 'build-astro']) {
+    test(
+      id + ' runs DEV build and verification without AWS or OIDC inputs',
+      () => {
+        const steps = deploy.jobs[id].steps!;
+        const auth = steps.findIndex((s) => s.id === 'dev-auth');
+        const cleanup = steps.findIndex(
+          (s) => s.name === 'Remove DEV job credentials'
+        );
+        const build = steps.findIndex((s) => s.run?.includes('bun run build'));
+        const verify = steps.findIndex((s) =>
+          s.run?.match(/bun run (verify:bundle|validate:build)/)
+        );
+        const upload = steps.findIndex((s) =>
+          s.uses?.startsWith('actions/upload-artifact@')
+        );
+        expect(build).toBeGreaterThan(auth);
+        expect(verify).toBeGreaterThan(Math.max(build, cleanup));
+        expect(upload).toBeGreaterThan(verify);
+        if (id === 'build-frontend-admin') expect(cleanup).toBeLessThan(build);
+        else
+          expect(steps[build].run).toMatch(
+            /rm -f -- .*dev-job-aws[/]credentials[\s\S]*unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE[\s\S]*bun run build/
+          );
+        for (const index of [build, verify]) {
+          expect(steps[index].run).toMatch(
+            /unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL[\s\S]*bun run/
+          );
+        }
       }
     );
   }

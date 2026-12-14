@@ -352,7 +352,7 @@ describe('workflow wiring', () => {
   function runDetection(env: Record<string, string>, mapping = false) {
     const directory = mkdtempSync(join(tmpdir(), 'blog-dispatch-'));
     directories.push(directory);
-    const output = join(directory, 'output');
+    const output = join(directory, mapping ? 'environment output' : 'output');
     writeFileSync(output, '');
     const script = mapping
       ? (
@@ -495,11 +495,14 @@ describe('workflow wiring', () => {
       expect(result.output).toBe('');
     }
   });
-  test('target-env remains internal, only the selected GitHub environment changes', () => {
+  test('infra and site environments are mapped separately from target-env', () => {
+    expect(detectionJob).toContain(
+      'site-github-env: ${{ steps.env.outputs.site-github-env }}'
+    );
     for (const EVENT_NAME of ['push', 'workflow_dispatch']) {
-      for (const [ref, target, environment] of [
-        ['develop', 'dev', 'dev-apply'],
-        ['main', 'prd', 'prod'],
+      for (const [ref, target, environment, site] of [
+        ['develop', 'dev', 'dev-apply', 'dev-site'],
+        ['main', 'prd', 'prod', 'prod'],
       ]) {
         const env = {
           EVENT_NAME,
@@ -508,7 +511,7 @@ describe('workflow wiring', () => {
         };
         expect(runDetection(env, true)).toMatchObject({
           status: 0,
-          output: 'target-env=' + target + '\ngithub-env=' + environment + '\n',
+          output: `target-env=${target}\ngithub-env=${environment}\nsite-github-env=${site}\n`,
         });
         for (const override of [
           { GITHUB_REF: 'refs/tags/' + ref },

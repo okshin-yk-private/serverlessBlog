@@ -25,6 +25,12 @@ QUEUE = "refs/heads/gh-readonly-queue/develop/pr-4-abcdef"
 URL = "https://pipelines.actions.githubusercontent.com/path/idtoken?api-version=2.0"
 INFRA = "deploy-infrastructure-dev"
 PLAN = "terraform-plan-dev"
+SITE = {
+    "build-frontend-admin": ("admin-build", "frontend"),
+    "deploy-admin-dev": ("admin-pub", "frontend"),
+    "build-astro": ("astro-build", "astro"),
+    "deploy-astro-dev": ("astro-pub", "astro"),
+}
 
 
 class Contract(unittest.TestCase):
@@ -41,8 +47,12 @@ class Contract(unittest.TestCase):
     def configure(self, job=INFRA, event="push", component="all", ref=BRANCH):
         plan = job == PLAN
         workflow = "ci-secure" if plan else "deploy"
-        role = "fixture-plan" if plan else "serverless-blog-dev-apply"
-        scope = "dev" if plan else "dev-apply"
+        if job in SITE:
+            role, scope, purpose = "serverless-blog-dev-site", "dev-site", SITE[job][0]
+        elif plan:
+            role, scope, purpose = "fixture-plan", "dev", "plan"
+        else:
+            role, scope, purpose = "serverless-blog-dev-apply", "dev-apply", "infra"
         refname = f"{REPO}/.github/workflows/{workflow}.yml@{ref}"
         self.env = {
             "PATH": "/fixture", "GITHUB_JOB": job, "GITHUB_REF": ref,
@@ -54,6 +64,8 @@ class Contract(unittest.TestCase):
             "RUNNER_TEMP": str(self.root), "ACTIONS_ID_TOKEN_REQUEST_URL": URL,
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-bearer",
         }
+        if job in SITE:
+            self.env["DEV_SITE_PURPOSE"] = purpose
         self.payload = {
             "inputs": {"environment": "dev", "components": component, "rotate_dev_access": "false"},
             "pull_request": {"head": {"repo": {"full_name": REPO}}, "base": {"ref": "develop"}},
@@ -66,7 +78,7 @@ class Contract(unittest.TestCase):
             "run_id": "123", "run_attempt": "2", "sha": "a"*40, "nbf": NOW-10, "exp": NOW+300,
             "sub": f"repo:{REPO}:environment:{scope}",
         }
-        self.session = f"dev-{auth['JOBS'][job][0]}-123-2"
+        self.session = f"dev-{purpose}-123-2"
         self.principal = f"arn:aws:sts::{ACCOUNT}:assumed-role/{role}/{self.session}"
         self.user = "AROAFIXTURE:" + self.session
         self.identity = {"Account": ACCOUNT, "Arn": self.principal, "UserId": self.user}
@@ -148,9 +160,8 @@ class Contract(unittest.TestCase):
             self.env["DEV_ROLE_ARN"] = PREFIX + auth["APPLY_ROLE"]
             self.check(False, 0)
         sessions = set()
-        for job, (_, allowed) in auth["JOBS"].items():
-            if not allowed:
-                continue
+        self.assertEqual(set(auth["JOBS"]), {PLAN, INFRA, *SITE})
+        for job, (_, allowed) in {INFRA: ("infra", "infrastructure"), **SITE}.items():
             self.configure(job)
             sessions.add(self.session)
             self.check(True, 3)
@@ -165,6 +176,64 @@ class Contract(unittest.TestCase):
             self.identity["Arn"] += "-old"
             self.check(False, 3)
         self.assertEqual(len(sessions), 5)
+
+    def test_site_is_not_a_plan_or_apply_session(self):
+        self.configure(PLAN, "pull_request", ref="refs/pull/4/merge")
+        self.env["DEV_ROLE_ARN"] = PREFIX + "serverless-blog-dev-site"
+        self.check(False, 0)
+        for job in [INFRA, *SITE]:
+            other = "dev-site" if job == INFRA else "dev-apply"
+            for scope in ["dev", "prod", "dev-e2e", other, "", other+"\n"]:
+                self.configure(job)
+                self.env["DEPLOY_ENV"] = scope
+                self.check(False, 0)
+            for role in ["", "serverless-blog-"+other, "serverless-blog-dev-e2e",
+                         "path/serverless-blog-dev-site", "serverless-blog-dev-site\n"]:
+                self.configure(job)
+                self.env["DEV_ROLE_ARN"] = PREFIX + role if role else ""
+                self.check(False, 0)
+            for purpose in ["", "infra", "plan", *(pair[0] for pair in SITE.values())]:
+                self.configure(job)
+                if purpose != self.env.get("DEV_SITE_PURPOSE"):
+                    self.env["DEV_SITE_PURPOSE"] = purpose
+                    self.check(False, 0)
+            self.configure(job)
+            self.claims["environment"] = other
+            self.check(False, 1)
+            self.configure(job)
+            self.claims["sub"] = f"repo:{REPO}:environment:{other}"
+            self.check(False, 1)
+            self.configure(job)
+            self.xml = self.xml.replace(self.principal, self.principal.replace(
+                "serverless-blog-"+self.env["DEPLOY_ENV"], "serverless-blog-"+other))
+            self.check(False, 2)
+
+    def test_site_no_fallback_or_cross_job_reuse(self):
+        for job in SITE:
+            self.configure(job)
+            del self.env["DEV_SITE_PURPOSE"]
+            self.check(False, 0)
+            for other in [INFRA, *SITE]:
+                if other != job:
+                    self.configure(job)
+                    self.env["GITHUB_JOB"] = other
+                    self.check(False, 0)
+            for key in ["AWS_DEV_APPLY_ROLE_ARN", "AWS_ROLE_ARN", "AWS_PROFILE",
+                        "AWS_SHARED_CREDENTIALS_FILE", "AWS_ACCESS_KEY_ID"]:
+                self.configure(job)
+                self.env[key] = "other"
+                self.check(False, 0)
+            for event in ["pull_request", "merge_group", "pull_request_target", "workflow_run"]:
+                self.configure(job, event)
+                self.check(False, 0)
+            for key, value in [("environment", "prd"), ("rotate_dev_access", "true")]:
+                self.configure(job, "workflow_dispatch")
+                self.payload["inputs"][key] = value
+                self.check(False, 0)
+            for index in (1, 2, 3):
+                self.configure(job)
+                self.fail = index
+                self.check(False, index)
 
     def test_event_boundaries(self):
         for job, event, ref in [(PLAN, "push", BRANCH), (PLAN, "merge_group", BRANCH),

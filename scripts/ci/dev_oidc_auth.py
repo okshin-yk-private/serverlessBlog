@@ -25,14 +25,17 @@ NS = "{https://sts.amazonaws.com/doc/2011-06-15/}"
 REPO_PIN = "2ca15da0f80acbf1fb66c55fe9413c3a05d95d0f7fe94df958a599a02fbaa3f2"
 PLAN_PIN = "56fe90045aa3bbfe23321bca2a7c5694c24530e9649ef07571c3a539cdfa0b83"
 APPLY_ROLE = "serverless-blog-dev-apply"
+SITE_ROLE = "serverless-blog-dev-site"
 PLAN = "terraform-plan-dev"
+# The job fixes the purpose, manual component and OIDC environment. No caller
+# input selects which role a job can use.
 JOBS = {
-    PLAN: ("plan", None),
-    "deploy-infrastructure-dev": ("infra", "infrastructure"),
-    "build-frontend-admin": ("admin-build", "frontend"),
-    "deploy-admin-dev": ("admin-pub", "frontend"),
-    "build-astro": ("astro-build", "astro"),
-    "deploy-astro-dev": ("astro-pub", "astro"),
+    PLAN: ("plan", None, "dev"),
+    "deploy-infrastructure-dev": ("infra", "infrastructure", "dev-apply"),
+    "build-frontend-admin": ("admin-build", "frontend", "dev-site"),
+    "deploy-admin-dev": ("admin-pub", "frontend", "dev-site"),
+    "build-astro": ("astro-build", "astro", "dev-site"),
+    "deploy-astro-dev": ("astro-pub", "astro", "dev-site"),
 }
 
 
@@ -52,13 +55,14 @@ def unique(items):
 
 def context(env):
     job = env["GITHUB_JOB"]
-    purpose, component = JOBS[job]
+    purpose, component, environment = JOBS[job]
+    require(env.get("DEV_SITE_PURPOSE") == (purpose if environment == "dev-site" else None))
     repo, repo_id = env["GITHUB_REPOSITORY"], env["GITHUB_REPOSITORY_ID"]
     require(digest(f"{repo}:{repo_id}") == REPO_PIN)
     event, ref = env["GITHUB_EVENT_NAME"], env["GITHUB_REF"]
     payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
     if job == PLAN:
-        environment, workflow = "dev", "ci-secure.yml"
+        workflow = "ci-secure.yml"
         if event == "pull_request":
             pr = payload["pull_request"]
             require(pr["head"]["repo"]["full_name"] == repo and pr["base"]["ref"] == "develop")
@@ -69,7 +73,7 @@ def context(env):
             require(group["base_ref"] == "refs/heads/develop" and group["head_ref"] == ref)
             require(re.fullmatch(r"refs/heads/gh-readonly-queue/develop/pr-[1-9][0-9]*-[a-f0-9]+", ref))
     else:
-        environment, workflow = "dev-apply", "deploy.yml"
+        workflow = "deploy.yml"
         require(ref == "refs/heads/develop" and event in ("push", "workflow_dispatch"))
         require(env["TARGET_ENV"] == "dev" and env["DEPLOY_ENV"] == environment)
         if event == "workflow_dispatch":
@@ -97,7 +101,12 @@ def role(env):
     require(arn.startswith(prefix))
     name = arn[len(prefix):]
     require(re.fullmatch(r"[a-zA-Z0-9+=,.@_-]{1,64}", name))
-    require(digest(name) == PLAN_PIN if env["GITHUB_JOB"] == PLAN else name == APPLY_ROLE)
+    job = env["GITHUB_JOB"]
+    if job == PLAN:
+        require(digest(name) == PLAN_PIN)
+    else:
+        environment = JOBS[job][2]
+        require(name == {"dev-apply": APPLY_ROLE, "dev-site": SITE_ROLE}[environment])
     return account, name, arn
 
 

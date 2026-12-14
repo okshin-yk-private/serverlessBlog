@@ -1,9 +1,9 @@
 # DEV 管理 E2E の専用ロール分離
 
 管理 E2E の初回分離では `post-deploy-e2e-dev` だけを専用ロールへ移した。
-その後の [DEV Plan と Apply の分離](deployment.md#dev-の切替手順) では、残る6用途のうち
-DEV Plan だけが `dev` の既存ロールを使い、定常 Apply、Admin・Astro の各 build / deploy は
-`dev-apply` の `AWS_DEV_APPLY_ROLE_ARN` を使う。E2E と PRD の専用ジョブに変更はない。
+その後の [DEV の認証経路の分離](deployment.md#dev-の切替手順) では、残る6用途のうち
+DEV Plan だけが `dev` の既存ロールを使い、インフラは `dev-apply` の `AWS_DEV_APPLY_ROLE_ARN`、
+Admin・Astro の各 build / deploy は `dev-site` の `AWS_DEV_SITE_ROLE_ARN` を使う。E2E と PRD の専用ジョブに変更はない。
 
 > この文書の識別子はすべてプレースホルダ（`<DEV_ACCOUNT_ID>`、`<OWNER>/<REPO>`、`<REPOSITORY_ID>`、
 > `<OWNER_ID>`、`<DEV_USER_POOL_ID>`）。実アカウント ID、実 ARN、secret の値を文書・コミット・ログに書かない。
@@ -17,13 +17,13 @@ DEV Plan だけが `dev` の既存ロールを使い、定常 Apply、Admin・As
 
 | 保証する | 保証しない |
 | --- | --- |
-| 現行コードの E2E job（`environment: dev-e2e`）が受け取る OIDC トークンではPlan / Apply ロールの `sub` に一致しない | 別 workflow が該当環境を指定し Plan / Apply ロールを取得すること |
+| 現行コードの E2E job（`environment: dev-e2e`）が受け取る OIDC トークンでは Plan / Apply / サイトロールの `sub` に一致しない | 別 workflow が該当環境を指定し Plan / Apply / サイトロールを取得すること |
 | E2E job は専用 ARN 以外（旧 ARN、空、別アカウント、別ロール名、パス付き）を引き受ける前に失敗する | 過去の Deploy 定義の再実行や旧 branch からの実行（旧版は `environment: dev` と `AWS_ROLE_ARN` のまま） |
 | 認証後の主体が想定 DEV アカウントの専用ロールと今回の run / attempt のセッションであることを確認する（主体は出力しない） | develop 上の別 job が `environment: dev-e2e` を指定して専用ロールを得ること（job 名は表示名で、IAM で job を固定できない） |
 | ブラウザ実行（Playwright）に AWS 認証情報と OIDC トークン取得用の値を渡さない | job 内の他ステップが `id-token: write` で OIDC トークンを取得すること（環境変数の除去は隔離の根拠にならない） |
 
 「新環境が管理者経路にならないこと」と「未承認 workflow を排除すること」は別の要件。後者まで
-必要なら `dev`、`dev-apply` と `dev-e2e` に独立した承認（自己承認・管理者 bypass 禁止、実行元 SHA と定義の審査）を
+必要なら `dev`、`dev-apply`、`dev-site` と `dev-e2e` に独立した承認（自己承認・管理者 bypass 禁止、実行元 SHA と定義の審査）を
 追加する必要があり、承認者の確保・既存自動化・merge queue の60分 timeout への影響について所有者の
 合意が要る。この段階では導入しない。
 
@@ -142,8 +142,8 @@ trust は従来の `StringLike` を **置換** する。新旧の併存、別 Al
 ## 5. 残るリスク
 
 - **旧版の再実行**　旧定義では E2E や配信も `dev` の旧ロールを要求し得る。旧 run は部分再実行もしない。管理者権限の残存と既発行セッションを確認する。
-- **任意の dev job**　PR / queue で実行されるコードが Plan の権限で機密情報を取得する可能性がある。元 PR の審査と独立した承認が必要。
-- **任意の develop job**　別 job が `dev-e2e` または `dev-apply` を指定して対応ロールを要求できる。専用ロールの権限と workflow 変更の両方を制限する。
+- **任意の dev job**　PR / queue で実行されるコードが Plan の権限で機密情報を取得する可能性がある。元 PR と workflow の変更を独立して審査する。
+- **任意の develop job**　別 job が `dev-e2e`、`dev-apply` または `dev-site` を指定して対応ロールを要求できる。専用ロールの権限と workflow 変更の両方を制限する。
 - 依存インストール後のステップも同じ job の `id-token` を使える。ブラウザ実行から環境変数を外すのは多重防御で、隔離の根拠ではない。
   disabled では Public 実行中も一時認証情報のファイルが残る（検査が Public の後のため）。外部 action・依存・ブラウザの間で
   強い隔離が必要ならジョブを分ける必要があり、資格情報の受け渡しと管理の手間が増える。
