@@ -26,21 +26,14 @@ on:
   merge_group:
     types: [checks_requested]
 
-# Deduplicate concurrent CI runs for the SAME pull request.
-# A force-push, a rapid string of commits, or Dependabot rebasing a PR can
-# launch several CI runs against nearly the same commit in quick succession.
-# Each run executes Terraform Plan against the shared DEV/PRD state backend
-# and races on the S3/DynamoDB state lock, surfacing as a flaky
-# "Terraform Plan" failure even though the plan itself is clean.
-#
-# Scoping the group to the PR number (not a fixed string) keeps plans for
-# DIFFERENT PRs running in parallel — they rely on `-lock-timeout` for the
-# shared lock — while cancelling only the now-stale earlier runs of THIS same
-# PR. This avoids the false cross-PR "cancelled" failures a fixed shared group
-# previously caused.
+# Keep the per-PR/ref pending slot. Isolate develop PRs so retargeting one
+# to main cannot cancel an active DEV plan. Only main keeps auto-cancellation.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'develop' && '-develop' || '' }}
+  cancel-in-progress: >-
+    ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main') ||
+        (github.event_name == 'merge_group' &&
+         (github.event.merge_group.base_ref == 'refs/heads/main' || github.event.merge_group.base_ref == 'main')) }}
 
 # Workflow default is read-only; jobs that write request it themselves (#694,
 # zizmor excessive-permissions): setup-labels (labeler) and the plan jobs
@@ -857,16 +850,14 @@ jobs:
     timeout-minutes: 20
     needs: [setup-labels, terraform-validate-dev, terraform-build-lambdas]
     environment: dev
-    # NOTE: Duplicate CI runs for the *same* PR (from a force-push or a rapid
-    # string of commits) are de-duplicated by the workflow-level `concurrency`
-    # group keyed on the PR number (see top of file). Plans for *different* PRs
-    # still run in parallel and wait politely for the shared DynamoDB state
-    # lock via `terraform plan -lock-timeout` (see the Plan step). We
-    # intentionally do NOT use a fixed shared group, which would cancel
-    # cross-PR plans as false "cancelled" failures.
+    # Shared with deploy.yml's entire DEV infrastructure job, including OIDC.
+    # Keep multiple pending PR/merge group plans without cancelling the holder.
+    concurrency:
+      group: dev-terraform-state
+      queue: max
     if: |
-      always() &&
-      (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      always() && !cancelled() && needs.setup-labels.result == 'success' &&
+      (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
       needs.setup-labels.outputs.has-terraform == 'true' &&
       needs.terraform-validate-dev.result == 'success' &&
       needs.terraform-build-lambdas.result == 'success' &&
@@ -892,11 +883,10 @@ jobs:
           terraform-wrapper: 'false'
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: GitHubActions-TerraformPlan-DEV
+        id: dev-auth
+        env:
+          DEV_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: python3 -IS scripts/ci/dev_oidc_auth.py
 
       - name: Get DEV credentials from SSM (step-scoped)
         run: |
@@ -925,27 +915,65 @@ jobs:
         id: plan
         working-directory: terraform/environments/dev
         run: |
-          # -lock-timeout lets concurrent PR plans wait for the shared DynamoDB
-          # state lock instead of failing immediately with "Error acquiring the state lock".
+          # Other callers can still hold the native S3 lock outside this queue.
           # Saved plans and JSON contain sensitive values. Keep them runner-local;
           # publish only the allowlisted action counts, never plan values/addresses.
           if [ -n "${RUNNER_TEMP:-}" ] && [ -f "${RUNNER_TEMP}/tf-plan-secrets.env" ]; then
             . "${RUNNER_TEMP}/tf-plan-secrets.env"
           fi
+          # Stream both channels into a fixed classifier. Never retain or
+          # echo diagnostics. Bash must preserve Terraform's detailed exit code.
+          umask 077
           exitcode=0
-          terraform plan -out=tfplan.binary -lock-timeout=5m -detailed-exitcode -no-color > tfplan_output.txt 2>&1 || exitcode=$?
+          category=$(
+            terraform plan -out=tfplan.binary -lock-timeout=5m -detailed-exitcode -no-color 2>&1 |
+              LC_ALL=C awk '
+                /AccessDenied|UnauthorizedOperation|not authorized to perform|PermissionDenied/ { permission = 1 }
+                /Error acquiring the state lock|Error releasing the state lock|Error locking state/ { lock = 1 }
+                /Invalid value for input variable|No value for required variable|Invalid function argument/ { input = 1 }
+                /no such host|connection refused|i\/o timeout|TLS handshake timeout/ { network = 1 }
+                END {
+                  if (lock) print "lock"
+                  else if (permission) print "permission"
+                  else if (input) print "input"
+                  else if (network) print "network"
+                  else print "other"
+                }' 2>/dev/null
+            statuses=("${PIPESTATUS[@]}")
+            if (( statuses[1] != 0 && (statuses[0] == 0 || statuses[0] == 2) )); then
+              exit 1
+            fi
+            exit "${statuses[0]}"
+          ) || exitcode=$?
+          case "$category" in
+            permission|lock|input|network|other) ;;
+            *) category=other; case "$exitcode" in 0|2) exitcode=1 ;; esac ;;
+          esac
           if [ "$exitcode" != 0 ] && [ "$exitcode" != 2 ]; then
-            echo "Terraform plan failed (exit $exitcode). Raw diagnostics are not published."
-            exit 1
+            echo "Terraform plan failed. Diagnostic category: $category"
+            exit "$exitcode"
           fi
-          terraform show -json tfplan.binary > tfplan.json 2>> tfplan_output.txt
-          if ! python3 ../../../scripts/ci/check_backup_plan.py < tfplan.json >> tfplan_output.txt 2>&1; then
+          terraform show -json tfplan.binary > tfplan.json 2>/dev/null
+          if ! python3 ../../../scripts/ci/check_backup_plan.py < tfplan.json >/dev/null 2>&1; then
             echo "Backup protection rejected the plan. No summary will be published."
             exit 1
+          fi
+          # Advisory only. Keep the Plan and summary available for maintenance
+          # reviews. Deploy independently checks its own saved binary.
+          if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py < tfplan.json >/dev/null 2>&1; then
+            echo "::warning::DEV routine deployment not confirmed. Review before merging."
           fi
           python3 ../../../scripts/ci/summarize_plan.py < tfplan.json > tfplan-summary.md
           cat tfplan-summary.md
           echo "exitcode=$exitcode" >> "$GITHUB_OUTPUT"
+
+      - name: Remove DEV job credentials
+        if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
       - name: Upload Plan Summary
         if: steps.plan.outcome == 'success'

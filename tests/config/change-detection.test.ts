@@ -241,6 +241,27 @@ describe('complete push and PR component detection', () => {
     });
   }
 
+  test.each([
+    'scripts/ci/dev_oidc_auth.py',
+    'scripts/ci/check_dev_routine_plan.py',
+  ])('%s alone selects PR/queue validation without auto-apply', (path) => {
+    const repo = fixture();
+    repo.write(path);
+    repo.commit();
+    expect(flags(repo.detect('ci'))).toMatchObject({
+      go: 'true',
+      terraform: 'true',
+      admin: 'true',
+      astro: 'true',
+    });
+    expect(flags(repo.detect())).toEqual({
+      infrastructure: 'false',
+      admin: 'false',
+      astro: 'false',
+      'deploy-scripts': 'false',
+    });
+  });
+
   test('deploy mode output is unchanged: no go/terraform keys', () => {
     const repo = fixture();
     repo.write('go-functions/main.go');
@@ -328,22 +349,32 @@ describe('workflow wiring', () => {
   );
   // Runs the `Detect changed paths` script with only the given variables, so a
   // GITHUB_REF from the surrounding CI run cannot leak into the fixture.
-  function runDetection(env: Record<string, string>) {
+  function runDetection(env: Record<string, string>, mapping = false) {
     const directory = mkdtempSync(join(tmpdir(), 'blog-dispatch-'));
     directories.push(directory);
-    const output = join(directory, 'output');
+    const output = join(directory, mapping ? 'environment output' : 'output');
     writeFileSync(output, '');
-    const script = detectionJob
-      .split('        id: changes\n        run: |\n')[1]
-      .split('        env:')[0];
-    const result = spawnSync('bash', ['-e', '-c', script], {
-      encoding: 'utf8',
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        GITHUB_OUTPUT: output,
-        ...env,
-      },
-    });
+    const script = mapping
+      ? (
+          Bun.YAML.parse(deploy) as {
+            jobs: Record<string, { steps: { id: string; run: string }[] }>;
+          }
+        ).jobs['detect-changes'].steps.find((s) => s.id === 'env')!.run
+      : detectionJob
+          .split('        id: changes\n        run: |\n')[1]
+          .split('        env:')[0];
+    const result = spawnSync(
+      'bash',
+      ['-e', '-c', 'gh() { exit 89; }\n' + script],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          GITHUB_OUTPUT: output,
+          ...env,
+        },
+      }
+    );
     return {
       status: result.status,
       stderr: result.stderr,
@@ -382,6 +413,8 @@ describe('workflow wiring', () => {
       'scripts/ci/detect-changes.sh',
       'scripts/ci/deploy-base.sh',
       'scripts/ci/dev_e2e_auth.py',
+      'scripts/ci/dev_oidc_auth.py',
+      'scripts/ci/check_dev_routine_plan.py',
     ]) {
       expect(deploy.split('  workflow_dispatch:')[0]).toContain(`- '${path}'`);
     }
@@ -431,6 +464,70 @@ describe('workflow wiring', () => {
       });
     }
   }
+
+  test('reject unknown inputs, events and unsupported rotation before any output', () => {
+    const manual = {
+      EVENT_NAME: 'workflow_dispatch',
+      INPUT_ENVIRONMENT: 'dev',
+      GITHUB_REF: 'refs/heads/develop',
+      COMPONENTS: 'all',
+    };
+    for (const override of [
+      ...['', 'unknown', 'frontend\n', 'ALL'].map((COMPONENTS) => ({
+        COMPONENTS,
+      })),
+      ...['', 'dev\n', 'prod'].map((INPUT_ENVIRONMENT) => ({
+        INPUT_ENVIRONMENT,
+      })),
+      ...['true', 'true\n', '1'].map((ROTATE_DEV_ACCESS) => ({
+        ROTATE_DEV_ACCESS,
+      })),
+      ...[
+        'pull_request_target',
+        'workflow_run',
+        'merge_group',
+        'pull_request',
+      ].map((EVENT_NAME) => ({ EVENT_NAME })),
+      { EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/develop' },
+    ]) {
+      const result = runDetection({ ...manual, ...override });
+      expect(result.status).toBe(1);
+      expect(result.output).toBe('');
+    }
+  });
+  test('infra and site environments are mapped separately from target-env', () => {
+    expect(detectionJob).toContain(
+      'site-github-env: ${{ steps.env.outputs.site-github-env }}'
+    );
+    for (const EVENT_NAME of ['push', 'workflow_dispatch']) {
+      for (const [ref, target, environment, site] of [
+        ['develop', 'dev', 'dev-apply', 'dev-site'],
+        ['main', 'prd', 'prod', 'prod'],
+      ]) {
+        const env = {
+          EVENT_NAME,
+          GITHUB_REF: 'refs/heads/' + ref,
+          INPUT_ENVIRONMENT: target,
+        };
+        expect(runDetection(env, true)).toMatchObject({
+          status: 0,
+          output: `target-env=${target}\ngithub-env=${environment}\nsite-github-env=${site}\n`,
+        });
+        for (const override of [
+          { GITHUB_REF: 'refs/tags/' + ref },
+          { EVENT_NAME: 'workflow_run' },
+          ...(EVENT_NAME === 'workflow_dispatch'
+            ? [{ INPUT_ENVIRONMENT: target === 'dev' ? 'prd' : 'dev' }]
+            : []),
+        ]) {
+          expect(runDetection({ ...env, ...override }, true)).toMatchObject({
+            status: 1,
+            output: '',
+          });
+        }
+      }
+    }
+  });
 
   test('an empty dispatch environment is treated as DEV, not as PRD', () => {
     const result = runDetection({

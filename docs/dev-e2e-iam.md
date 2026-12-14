@@ -1,8 +1,9 @@
 # DEV 管理 E2E の専用ロール分離
 
-`deploy.yml` の `post-deploy-e2e-dev`（Post-Deploy E2E Tests (DEV)）だけを、DEV の管理者ロールから
-専用の最小権限ロールへ切り替える。対象は DEV のみで、PRD と他の6用途（DEV Plan、DEV Apply、
-Admin build / deploy、Astro build / deploy）の環境・secret・権限は変えない。
+管理 E2E の初回分離では `post-deploy-e2e-dev` だけを専用ロールへ移した。
+その後の [DEV の認証経路の分離](deployment.md#dev-の切替手順) では、残る6用途のうち
+DEV Plan だけが `dev` の既存ロールを使い、インフラは `dev-apply` の `AWS_DEV_APPLY_ROLE_ARN`、
+Admin・Astro の各 build / deploy は `dev-site` の `AWS_DEV_SITE_ROLE_ARN` を使う。E2E と PRD の専用ジョブに変更はない。
 
 > この文書の識別子はすべてプレースホルダ（`<DEV_ACCOUNT_ID>`、`<OWNER>/<REPO>`、`<REPOSITORY_ID>`、
 > `<OWNER_ID>`、`<DEV_USER_POOL_ID>`）。実アカウント ID、実 ARN、secret の値を文書・コミット・ログに書かない。
@@ -16,19 +17,19 @@ Admin build / deploy、Astro build / deploy）の環境・secret・権限は変�
 
 | 保証する | 保証しない |
 | --- | --- |
-| 現行コードの E2E job（`environment: dev-e2e`）が受け取る OIDC トークンでは旧管理者ロールの `sub` に一致しない | 同じリポジトリの任意の workflow / job が `environment: dev` を指定して管理者になること（現行の無保護 `dev`） |
+| 現行コードの E2E job（`environment: dev-e2e`）が受け取る OIDC トークンでは Plan / Apply / サイトロールの `sub` に一致しない | 別 workflow が該当環境を指定し Plan / Apply / サイトロールを取得すること |
 | E2E job は専用 ARN 以外（旧 ARN、空、別アカウント、別ロール名、パス付き）を引き受ける前に失敗する | 過去の Deploy 定義の再実行や旧 branch からの実行（旧版は `environment: dev` と `AWS_ROLE_ARN` のまま） |
 | 認証後の主体が想定 DEV アカウントの専用ロールと今回の run / attempt のセッションであることを確認する（主体は出力しない） | develop 上の別 job が `environment: dev-e2e` を指定して専用ロールを得ること（job 名は表示名で、IAM で job を固定できない） |
 | ブラウザ実行（Playwright）に AWS 認証情報と OIDC トークン取得用の値を渡さない | job 内の他ステップが `id-token: write` で OIDC トークンを取得すること（環境変数の除去は隔離の根拠にならない） |
 
 「新環境が管理者経路にならないこと」と「未承認 workflow を排除すること」は別の要件。後者まで
-必要なら `dev` と `dev-e2e` に独立した承認（自己承認・管理者 bypass 禁止、実行元 SHA と定義の審査）を
+必要なら `dev`、`dev-apply`、`dev-site` と `dev-e2e` に独立した承認（自己承認・管理者 bypass 禁止、実行元 SHA と定義の審査）を
 追加する必要があり、承認者の確保・既存自動化・merge queue の60分 timeout への影響について所有者の
 合意が要る。この段階では導入しない。
 
 ## 2. ロール契約
 
-| 項目 | 旧 DEV 管理者ロール（変更は trust の縮小のみ） | 新 DEV E2E ロール |
+| 項目 | 旧 DEV ロール（現在は Plan 専用に縮小する） | 新 DEV E2E ロール |
 | --- | --- | --- |
 | 名前 | 既存のまま | `serverless-blog-dev-e2e`（**パスなし**。workflow は `arn:aws:iam::<DEV_ACCOUNT_ID>:role/serverless-blog-dev-e2e` との完全一致だけを受け付ける） |
 | GitHub secret | `dev` 環境の `AWS_ROLE_ARN`（変更しない） | `dev-e2e` 環境の `AWS_DEV_E2E_ROLE_ARN` だけ |
@@ -40,7 +41,7 @@ Admin build / deploy、Astro build / deploy）の環境・secret・権限は変�
 | `token.actions.githubusercontent.com:environment` | 追加する場合は `dev` | `dev-e2e`（`sub` と重ねて明示する） |
 | `repository_id` / `repository_owner_id` | 追加する場合は事前確認した不変 ID | `<REPOSITORY_ID>` / `<OWNER_ID>` に固定 |
 | 条件演算子 | すべて `StringEquals`（AND） | 同左 |
-| 最大セッション時間 | 既存のまま | 3600 秒以上（workflow は 1800 秒を要求） |
+| 最大セッション時間 | 3600 秒以上 | 3600 秒以上（workflow は 1800 秒を要求） |
 
 trust は従来の `StringLike` を **置換** する。新旧の併存、別 Allow、例外 `sub`、`...IfExists` は作らない。
 両ロールの管理元はアプリの Terraform（`terraform/`）ではなく、既存の DEV IAM 管理元（現状は手動管理）。
@@ -140,19 +141,16 @@ trust は従来の `StringLike` を **置換** する。新旧の併存、別 Al
 
 ## 5. 残るリスク
 
-- **旧版の再実行**: 切替前の Deploy run を Re-run すると旧定義（`environment: dev`、`AWS_ROLE_ARN`）で動き、E2E も
-  管理者ロールで実行される。切替後は旧 run の再実行を禁止し、CloudTrail で E2E 由来の管理者セッションがないことを監視する。
-- **任意の dev job**: 改変された workflow や PR / merge queue で実行されるコードが `environment: dev` と `id-token: write` を
-  要求すれば管理者ロールに一致する。現行の `dev` 環境は無保護。補強は1節の独立承認か、旧 trust の `ref` を
-  `refs/heads/develop`、`refs/pull/*/merge`、`refs/heads/gh-readonly-queue/develop/*` に限る方法（実 ref を検証してから）。
-- **任意の develop job**: develop 上の別 job が `environment: dev-e2e` を指定すれば専用ロールを得る。専用ロールの権限を
-  上表に限ることで影響を抑える。
-- 管理者ロール（6用途）は新ロールや SSM を変更できるため、分離は「現行 E2E からの直接引受」に限る。
+- **旧版の再実行**　旧定義では E2E や配信も `dev` の旧ロールを要求し得る。旧 run は部分再実行もしない。管理者権限の残存と既発行セッションを確認する。
+- **任意の dev job**　PR / queue で実行されるコードが Plan の権限で機密情報を取得する可能性がある。元 PR と workflow の変更を独立して審査する。
+- **任意の develop job**　別 job が `dev-e2e`、`dev-apply` または `dev-site` を指定して対応ロールを要求できる。専用ロールの権限と workflow 変更の両方を制限する。
 - 依存インストール後のステップも同じ job の `id-token` を使える。ブラウザ実行から環境変数を外すのは多重防御で、隔離の根拠ではない。
   disabled では Public 実行中も一時認証情報のファイルが残る（検査が Public の後のため）。外部 action・依存・ブラウザの間で
   強い隔離が必要ならジョブを分ける必要があり、資格情報の受け渡しと管理の手間が増える。
 
-## 6. 移行手順
+## 6. E2E 初回分離時の移行手順（履歴）
+
+以下は当時の差分と適用順。現在の Plan / Apply 切替には [新しい手順](deployment.md#dev-の切替手順) を使う。
 
 | 順序 | 内容と進行条件 |
 | --- | --- |
@@ -166,7 +164,7 @@ trust は従来の `StringLike` を **置換** する。新旧の併存、別 Al
 
 1. 新規の Deploy 実行を止める。
 2. DEV SSO の権限（`iam:GetRole`、`iam:UpdateAssumeRolePolicy`）で、旧ロールの trust を **最後に確認できた
-   `environment:dev` 完全一致** の版へ戻す。追加した ID / ref 条件の誤りだけを取り除く。旧ワイルドカードへは戻さない。
+   `environment:dev` 完全一致** の版へ戻す。Plan 専用の権限と現行の制限を保ち、条件の誤りだけを修正する。旧ワイルドカードへは戻さない。
 3. 新ロール側の誤りは、新ロールの trust か専用ポリシーを修正する（必要なら新ロールを停止する）。
 4. E2E を管理者ロールで動かすための単純な `git revert`（`environment: dev` と `AWS_ROLE_ARN` への復帰）は行わない。
    安全な版を用意できないあいだ、E2E は失敗のまま修正する。

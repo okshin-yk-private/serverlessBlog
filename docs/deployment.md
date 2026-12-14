@@ -99,164 +99,114 @@ terraform apply -target=module.cdn
 
 ## CI/CDパイプライン設定
 
-### GitHub OIDC認証の設定
+### GitHub OIDC と環境の対応
 
-GitHub ActionsからAWSへ安全に認証するため、OIDC（OpenID Connect）を使用します。
+以下はリポジトリが要求する設定で、IAM と GitHub の設定は別途管理する。リージョンは workflow の `AWS_REGION` で固定する。
+同じ DEV アカウントでも OIDC の subject、引受ロール、環境を分ける。Environment secret は認証ステップだけで参照する。
 
-> **OIDC認証の仕組み**: GitHub Actionsワークフロー内で`aws-actions/configure-aws-credentials@v4`アクションを使用することで、長期的なアクセスキーを保存せずに、短期的なAWS認証情報を自動的に取得できます。ワークフロー実行時にGitHubが発行するOIDCトークンを使用して、AWSのSTSサービスからセッション認証情報を取得します。
->
-> 例外として DEV の管理 E2E（`post-deploy-e2e-dev`）はこのアクションを使わず、`scripts/ci/dev_e2e_auth.py` が GitHub OIDC だけで専用ロールを引き受ける（[dev-e2e-iam.md](dev-e2e-iam.md)）。
+| GitHub Environment | Environment secret | 用途 |
+| --- | --- | --- |
+| `dev` | `AWS_ROLE_ARN` | 既存のパスなしロールを DEV Plan 専用に縮小。同一 repo の develop 宛 PR と develop の merge group |
+| `dev-apply` | `AWS_DEV_APPLY_ROLE_ARN` | パスなし `serverless-blog-dev-apply`。インフラ1ジョブ。保存計画の検査を経た既存17関数のコード更新まで |
+| `dev-site` | `AWS_DEV_SITE_ROLE_ARN` | パスなし `serverless-blog-dev-site`。Admin・Astro の各ビルドと公開の4ジョブ |
+| `dev-e2e` | `AWS_DEV_E2E_ROLE_ARN` | [管理 E2E 専用](dev-e2e-iam.md) |
+| `prod` | `AWS_ROLE_ARN` | 従来の PRD 用。配信は main 限定で既存の承認を維持 |
 
-**設定済みの機能**:
-- ✅ `.github/workflows/deploy.yml`でOIDC認証を設定済み
-- ✅ `permissions: id-token: write`でOIDCトークン取得権限を付与
-- ✅ AWS STSで現在のアカウントIDを自動取得
-- ✅ セキュアな短期セッション認証（role-session-name付き）
+`target-env` は `dev` / `prd`。インフラの `github-env` は `dev-apply` / `prod`、サイトの `site-github-env` は `dev-site` / `prod` に対応させる。
+DEV 配信は develop の push と同ブランチの手動指定だけ。サイトのみの変更ではインフラをスキップできる。
+手動の DEV は `environment=dev`、`components` は `all`、`infrastructure`、`frontend`、`astro` のいずれかで、回転は無効にする。
+共用ビルドの DEV は依存導入後に専用認証を実行し、DEV のみ成功したことを SSM 参照前に検査する。
+PRD は従来の認証 action、SSM、依存導入の順序を維持する。
 
-#### 1. AWS IAMでOIDCプロバイダーを作成
+DEV の Plan、Apply とサイトは `scripts/ci/dev_oidc_auth.py` が GitHub OIDC のみで認証する。
+`scripts/rotate_dev_access.py` の DEV 定数を使い、リポジトリと旧ロール名の一致を SHA-256 で検査する。
+照合方法は定数のコメントを参照。ハッシュは秘匿手段ではない。名称や所有者の変更時は独立した経路で値を再確認する。
+JWT の event、workflow、ref、SHA、run / attempt、期限等を照合し、署名検証は STS に委ねる。
+STS で1時間のセッションを要求し、応答の subject・audience・期限・主体と専用プロファイルでの GetCallerIdentity を確認する。
+サイトは job ごとに `admin-build`、`admin-pub`、`astro-build`、`astro-pub` のいずれかを固定し、手動時は対象 component も照合する。
+`dev-<用途>-<run>-<attempt>` は監査用。失敗時は中止し、別の認証方式を試さない。
+プロファイルは runner の一時領域に限定し、AWS 利用後に削除する。強制終了で後処理できない場合も発行済みセッションは残り得る。
 
-1. AWSコンソールでIAMサービスを開く
-2. 「IDプロバイダー」→「プロバイダーを追加」をクリック
-3. 以下の設定でOIDCプロバイダーを作成：
-   - **プロバイダーのタイプ**: OpenID Connect
-   - **プロバイダーのURL**: `https://token.actions.githubusercontent.com`
-   - **対象者**: `sts.amazonaws.com`
+### DEV サイトの権限と資格情報
 
-#### 2. IAMロールの作成
+- IAM ではサイトに必要な SSM の設定読取、Cognito の構成照会、Admin の `admin/` 同期（削除あり）、公開サイトのリリース・アセットの読取と条件付き作成、公開用 KVS 操作、対象配信の無効化に絞る。Lambda 更新、Terraform state とロック、DNS 資格、バックアップ直接操作は許可しない。Apply 側からはサイト公開用の書込を外し、Terraform の refresh 用読取とは分けて確認する。
+- 公開は同じ実行の成果物を取得し、空の入口ファイル、リンク、実行権限付きファイルなどを認証前に拒否する。これだけで内容や出所は保証できない。Admin の同期は部分反映され得る。リージョン誤りなどで一覧の prefix 制限に抵触したら対象とリージョンを確認し、無条件の一覧許可を追加しない。
+- DEV の Astro は API URL の取得失敗や形式不一致で停止する。API と公開先の HTTP 401 時に限り該当処理が Basic 資格を読む。これらの送信先を決める SSM 設定とコードを保護する。ビルド自体は AWS 用ファイル削除後に実行する。公開時の外部 manifest 検証には AWS プロファイルを渡さないが、その後の無効化にはまだファイルを使う。
 
-##### dev環境用IAMロール
+### DEV の切替手順
 
-1. AWSコンソールでIAMサービスを開く
-2. 「ロール」→「ロールを作成」をクリック
-3. 信頼されたエンティティタイプ：「ウェブアイデンティティ」を選択
-4. IDプロバイダー：`token.actions.githubusercontent.com` を選択
-5. Audience：`sts.amazonaws.com` を選択
-6. 「次へ」をクリック
-7. 以下のポリシーをアタッチ：
-   - `AdministratorAccess`（開発環境の場合）
-   - または、最小権限ポリシー（後述）
-8. ロール名：`GitHubActions-Deploy-Dev-Role`
-9. 信頼関係を編集して、GitHubリポジトリを指定：
+**切替条件**　以下は別途承認された管理作業として、対象変更のマージ前に実施する。通常ロック操作の事前承認は IAM・GitHub 設定、マージや実配信の許可を兼ねない。DEV の GitHub Environment に本人の都度承認は追加しない。
 
-DEV の job は `environment: dev` を指定するため、OIDC トークンの `sub` は ref ではなく
-`repo:YOUR_ORG/YOUR_REPO:environment:dev` になる。ワイルドカード（`StringLike`）にせず完全一致で指定する。
-`dev` 以外の環境（後述の `dev-e2e` を含む）がこのロールに一致してはならない。
+1. 独立した管理経路、承認者と停止手順を確保する。PR・queue、develop 変更、手動配信、再実行を凍結し、待機・実行中の処理を解消する。停止を保証できなければ切替を延期する。
+2. **旧管理者権限を先に閉じる。** 旧 trust と権限を Plan に限定し、別 Allow、権限昇格経路と既発行セッションの失効・期限切れを確認する。Plan は state・機密設定の読取とロック操作が必要で、情報漏えい・ロック競合のリスクがある。PR への書込権限と queue の元 PR、provider、スクリプト、依存と生成物も審査する。queue のイベント単独では元 PR の信頼性を証明できない。
+3. 管理元で Apply とサイトの専用ロールおよび `dev-apply`、`dev-site` を事前作成し、両環境の保護を確認する。ブランチ型の `develop` 完全一致だけ、タグ不可、管理者 bypass 無効。PR と queue を受ける `dev` に同じブランチ制約を付けない。同名の repo / organization secret がなく、各新環境には対応する上表の secret だけがあることを確認する。式から secret の配置元は判別できない。
+4. 各ロールの trust は既存 GitHub OIDC provider、`sts:AssumeRoleWithWebIdentity`、audience `sts.amazonaws.com`、`sub` は `repo:<OWNER>/<REPO>:environment:<環境名>` の完全一致に限定する。Apply とサイトはそれぞれ environment も固定し、ref は `refs/heads/develop`。利用可能な repository / owner ID 条件と実際の claim も照合する。別環境・タグ・別主体の拒否と通常の許可範囲を先に模擬検査し、実引受は別承認後に確認する。
+5. 累積差分、実行 SHA、同一 run の成果物と cache の出所を確認して対象 PR のみ再開する。PR と queue の DEV Plan、統合後 push の選択結果と E2E を個別に確認する。認証 helper 単独の変更は CI で Terraform と Go を選択し、Deploy も起動するが、それだけではインフラ・サイトの配信を選択しない。直近成功 push 以降の他の変更があれば配信され得る。
+6. 5経路の確認は実変更を伴う。別承認を得て最新 develop の新しい手動 DEV `all` を回転なしで実行し、各セッション、Apply、Admin 同期、Astro の公開・検証と無効化、E2E、summary を突合する。古い run の部分再実行は異なる attempt や旧定義を混在させるので使わない。
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": {
-        "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
-      },
-      "Action": "sts:AssumeRoleWithWebIdentity",
-      "Condition": {
-        "StringEquals": {
-          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:YOUR_ORG/YOUR_REPO:environment:dev"
-        }
-      }
-    }
-  ]
-}
-```
+**信頼境界**　AWS trust の独立した条件キーに `event_name` や `workflow_ref` を指定して制限する前提は置かない。
+現行 workflow と helper は両方を検査するが、将来の別 workflow は helper を経由せず OIDC を要求できる。
+たとえば `pull_request_target` は base ref を使う。ブランチ制約だけでは防げないため workflow、依存、キャッシュの変更に独立した審査を強制する。
+IAM の trust と権限を分離して初めて、サイト環境のトークンによるインフラロールの引受を拒否できる。別 job がインフラ環境を選べる点は残る。
+サイト4ジョブはビルドにも公開権限があり、用途名は AWS 側で権限を制限しない。job 内の `id-token: write` はステップ間で隔離されない。
+不要なプロセスから認証入力を外しても、同じ runner 上のファイルへのアクセス、追加トークンの発行や既発行セッションの利用までは防げない。
 
-##### DEV 管理 E2E 用 IAM ロール
+**失敗時の確認と復旧**
 
-`post-deploy-e2e-dev` だけは管理者ロールを使わず、専用の最小権限ロール `serverless-blog-dev-e2e`
-（パスなし、`ssm:GetParameter` を対象パラメータに限定）を `dev-e2e` 環境から引き受ける。trust の `sub` は
-`repo:YOUR_ORG/YOUR_REPO:environment:dev-e2e`、`ref` は `refs/heads/develop`。権限・切替・復旧は
-[dev-e2e-iam.md](dev-e2e-iam.md) を参照。上の DEV ロールの `sub` を完全一致に狭めることが分離の前提。
+1. 後続の投入を止め、対象 SHA・run・attempt ごとに認証、インフラ、Admin、Astro、E2E の成否と実際の反映範囲を個別確認する。失敗、キャンセルや summary だけから未反映と判断しない。旧ロールへの切戻し、権限追加や旧版の再実行はしない。
+2. インフラの反映済み関数とロック、Admin の追加・削除とキャッシュ、Astro の公開中 revision と外部 manifest、無効化を確認する。公開後の検証失敗時には既に KVS が切り替わっている可能性がある。サイト間・インフラ間で一括ロールバックされない。
+3. 欠落した変更と復旧先を特定し、原因と保護設定を修正後、個別承認を得て最新 develop から必要な範囲だけ新規実行する。旧版へ戻す場合は審査済みの修正を経て再配信する。再度各経路、外部公開結果、E2E と summary の一致を確認してから通常運用を再開する。
 
-##### prd環境用IAMロール
+### DEV の Terraform 実行待ちとロック
 
-同様の手順でprd環境用のIAMロールを作成します。信頼関係の`sub`条件を`main`ブランチに変更：
+事前承認の範囲は、下記の直列化を満たす同一リポジトリの develop 宛 PR・merge group と develop push の初回自動実行による既存 S3 ロックの通常取得・正常解放だけ。
+手動実行・再実行は投入前に対象 SHA、入力、直前の反映状況、競合とロックの有無を確認し、本人の個別確認を得る。異常時の解除も別途本人確認が必要で、自動解除しない。これらは運用手順で、workflow の入力検査や attempt 照合が本人確認を強制するわけではない。
 
-```json
-"token.actions.githubusercontent.com:sub": "repo:YOUR_ORG/YOUR_REPO:ref:refs/heads/main"
-```
+同じリポジトリの次の2ジョブは `dev-terraform-state` を共有する。対象ジョブの開始前に待機し、認証前から後処理を含むジョブ終了まで一度に1件だけ実行する。
 
-#### 2. GitHub Variables の設定
+- CI の `terraform-plan-dev` は develop 宛の同一リポジトリ PR と merge queue のうち、変更検出で Terraform が選択され前提ジョブが成功したもの。Go だけの変更では従来どおり CI の Plan は選択されない。
+- Deploy の `deploy-infrastructure-dev` は develop の対象 push と、develop 上で DEV の `all` または `infrastructure` を指定した有効な手動実行。独自の plan、保存計画の検査、apply の間も同じ枠を保持する。PRD、サイト配信、E2E はこの枠を取得しないが、インフラの待機で後続処理が遅れることはある。
 
-1. GitHubリポジトリの「Settings」→「Secrets and variables」→「Actions」を開く
-2. 「Variables」タブで以下の変数を追加：
-   - **Name**: `AWS_REGION`
-   - **Value**: `ap-northeast-1`（または使用するリージョン）
+両方のジョブに [GitHub Actions の concurrency](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency) の `queue: max` を指定する。実行中のジョブを新しい投入で中断せず、最大100件が待機できる。満杯なら追加分がキャンセルされる。実行順の保証はなく、merge queue の制限時間を超えることもある。必要な Plan の欠落、中断、失敗は成功扱いにしない。集計自体が動かない場合もあるため、最新 PR と merge group それぞれの SHA で必須チェックを確認する。
 
-> **Note**: AWS Account IDはワークフロー内でOIDC認証後に自動的に取得されるため、Secretsに保存する必要はありません。
+**上位 workflow の待機枠は別に1件。** CI は PR 番号または ref ごとにまとめ、develop 宛 PR は main への宛先変更による中断を避けるため別名にする。実行中の自動キャンセルは main 宛だけ。Deploy は従来どおり ref ごとに実行中の配信を中断しない。内側のジョブ待機中も上位枠を占有し、同じ上位グループに後から届く実行が待機中の1件を置き換え得る。
 
-#### 3. GitHub Environmentsの設定
+手動実行は最新の develop を使い、投入前に PR、merge queue、配信の実行・待機状況を確認する。手動と push は上位枠を共有し、入力検査より先に待機枠に影響し得る。後続の対象 push があれば直近成功 push からの累積差分を検査するが、手動の成功はその基準を更新しない。後続 push がない場合や配信対象が異なる場合は、未反映差分を確認して対処する。
 
-> **DRY原則**: 各環境に同じ名前（`AWS_ROLE_ARN`）のSecretを設定することで、ワークフロー定義を簡潔に保ちます。
+**S3 のネイティブロックは各操作で取得する。** CI Plan の待ち時間は5分、Deploy の plan と apply は各10分。ジョブの制限時間はそれぞれ20分と30分。保存計画を作った後に一度解放し、適用時に再取得する。別のグループを使う旧版やローカル実行、直接の API 操作までジョブの直列化は及ばない。手動キャンセルや runner 障害でロックが残る、または一部だけ反映される可能性がある。異常時は新規投入を止め、保持者・実行履歴・反映範囲を独立した管理経路で確認する。ロックの無効化、強制解除、自動再試行は行わない。
 
-##### dev環境
+### DEV の定常適用範囲
 
-1. GitHubリポジトリの「Settings」→「Environments」を開く
-2. 「New environment」をクリック
-3. Name: `dev`
-4. 「Configure environment」をクリック
-5. 「Environment secrets」で以下のシークレットを追加：
-   - **Name**: `AWS_ROLE_ARN`
-   - **Value**: dev環境のIAMロールARN（例: `arn:aws:iam::123456789012:role/GitHubActions-Deploy-Dev-Role`）
+- PR と merge queue の DEV Plan は `scripts/ci/check_dev_routine_plan.py` を早期検査として使う。範囲外や判定不能なら警告を出し、従来の保全検査と要約を維持する。Plan が成功しても定常配信できるとは限らない。警告を確認した場合は統合前に保守担当と調整する。
+- DEV の Apply はまずティア・MFA を検査し、`configure_passkey_mfa.py --environment dev --check-only` で既存のパスキー、サインイン方式、アプリクライアントも確認する。段階適用スクリプトによる保全・E2E・MFA の検査と適用後の再確認を残す。実際に適用する保存 plan を直前にもう一度 JSON に変換し、同じ検査を必須とする。判定不能なら全件を停止する。CI の plan は再利用しない。
+- 許容するのは変更なし、列挙したデータソースの読取と、東京リージョンの既存 DEV Lambda 17件（アプリ16件とバックアップ用 `module.content_backup.aws_lambda_function.export`）の純粋なコード更新だけ。単独でも、共通 Go 入力の更新で17件が同時に変わる場合でも、同じ保存計画の全件を検査する。
+- アドレス、AWS provider、DEV アカウント、関数識別子、実行ロール、ZIP のパス、`source_code_hash` と適用直前のファイルの SHA-256 を照合する。差分はハッシュと限定した provider 計算属性の未確定値だけを許す。実行ロール、環境変数、タグ、設定、他リソース、外部 DNS、移動・取込・置換、ドリフトの変更が混在する場合は適用前に全件停止する。`-target` で一部を適用して完了扱いにしない。
+- バックアップ関数は別モジュールの ZIP を使う。関数の更新権限があれば、変更したコードの実行時に既存ロールを通じて下書きを含む記事・カテゴリを DynamoDB から読み取り、大阪の S3 に書き込める。[バックアップの権限とリスク](content-backup.md#dev-の定常配信)を踏まえ、変更内容とビルド成果物の出所を審査する。DEV の定常配信には GitHub 上での本人承認を必須としない。
+- 通常のインフラ配信は edge 変更を含まないため、既存リリースの KVS ルート再生成は行わない。サイトの新規公開は従来どおり `scripts/deploy/atomicDeploy.ts` がファイルを検証し、ルートとポインタを条件付きで更新する。edge 移行では独立した手順で旧リリースを検証し、必要なルートを切替**前**に準備する。
+- 判定は現行の Bash 呼出しと Terraform JSON・provider の出力形状に依存する。変更時は同じバージョンの匿名化した形で再検証する。判定後の外部変更、権限不足や複数関数の途中失敗は防げない。失敗時は対象ごとのコードハッシュと状態を照合する。自動再試行で成功扱いにしない。
 
-##### dev-e2e環境（DEV 管理 E2E 専用）
+### 定常権限外の変更と復旧
 
-1. Name: `dev-e2e`（job の初回実行より前に作成し、自動作成に任せない）
-2. Deployment branches: **Selected branches** で `develop` のみ（タグは許可しない）
-3. 「Environment secrets」で以下のシークレットだけを追加：
-   - **Name**: `AWS_DEV_E2E_ROLE_ARN`
-   - **Value**: 専用ロール `serverless-blog-dev-e2e` の ARN（パスなし）
-4. `AWS_ROLE_ARN` はこの環境に置かない。workflow は `AWS_DEV_E2E_ROLE_ARN` が DEV アカウントの専用ロールと
-   完全一致しない場合に失敗し、他の ARN へフォールバックしない（[dev-e2e-iam.md](dev-e2e-iam.md)）。
-
-##### prd環境
-
-1. Name: `prd`
-2. 「Environment protection rules」を有効化：
-   - ☑ **Required reviewers**: レビュアーを追加（承認者）
-   - ☑ **Wait timer**: 必要に応じて待機時間を設定（例: 5分）
-3. 「Environment secrets」で以下のシークレットを追加：
-   - **Name**: `AWS_ROLE_ARN`（dev環境と同じ名前）
-   - **Value**: prd環境のIAMロールARN（例: `arn:aws:iam::987654321098:role/GitHubActions-Deploy-Prd-Role`）
-
-**ポイント**:
-- 両環境で同じSecret名（`AWS_ROLE_ARN`）を使用（例外: DEV の管理 E2E は `dev-e2e` 環境の `AWS_DEV_E2E_ROLE_ARN`）
-- ワークフロー内でEnvironment名が動的に決定される（develop → dev, main → prd）
-- 各Environmentから適切なARNが自動的に読み込まれる
+- DEV の定常配信は回転、SMS ロール復旧、一般の IAM 書込みを扱わない。回転入力は検出時に停止し、従来の準備・検証・後処理には到達しない。ティア変更や MFA 初期設定も保守作業で先に解消する。
+- 例外は配信を止め、対象と差分、必要権限、復旧担当を確認し、個別承認された独立の保守経路で実施する。回転は SSM・Cognito・API キーの世代と旧認証拒否の確認まで、SMS は下記の復元と MFA の読戻しまでを一組にする。定常ロールに一時的な管理者権限を与えない。
+- 途中失敗ではロック、KVS、S3、SSM と Cognito の整合を確認する。異常な引受は新規引受と既存セッションを両方封じ込める。原因を限定修正し最新 SHA で新規実行する。旧 secret や旧管理者への復帰、単純 revert、過去の run の再実行は避ける。
 
 ## デプロイワークフロー
 
-### ワークフローの特徴（DRY原則）
-
-`.github/workflows/deploy.yml`は、DRY（Don't Repeat Yourself）原則に基づいて設計されています：
-
-**主な特徴**:
-- ✅ **Terraform管理インフラ**: dev/prd環境を`terraform/environments/`で管理
 - ✅ **Go Lambdaビルド**: バイナリの完全一致キャッシュがない場合、`make -C go-functions build` で先頭の `posts/create` をビルドして AWS SDK などの共通依存をコンパイルし、残りを最大2関数ずつ並列ビルドする。CI と Deploy では Lambda 専用の `lambda-go-linux-arm64-*` キーで Go モジュールとビルドキャッシュを保存する。キーにはランナーの OS・アーキテクチャと `go.mod`・`go.sum`・`Makefile` のハッシュを含め、依存監査のキャッシュと分離する。
-- ✅ **動的な環境判定**: ブランチ名から環境を自動決定（develop → dev, main → prd）
-- ✅ **共通のSecret名**: 各環境で`AWS_ROLE_ARN`という同じ名前を使用
-
-**動作フロー**:
-```
-develop ブランチ push → Environment: dev → secrets.AWS_ROLE_ARN (dev環境のARN)
-                      → (E2E のみ) Environment: dev-e2e → secrets.AWS_DEV_E2E_ROLE_ARN (専用ロール)
-main ブランチ push → Environment: prd → secrets.AWS_ROLE_ARN (prd環境のARN) + 手動承認
-```
 
 ### 自動デプロイフロー
 
 1. `develop` 向け PR とマージキューで `.github/workflows/ci-secure.yml` が検証を実行する。
 2. マージ後、対象パスに変更のある `develop` への push で `deploy.yml` が DEV に、`main` への push で承認を経て PRD にデプロイする。
 3. 同じブランチの直近の成功した push デプロイを基準に対象を判定する。インフラが対象なら Lambda の復元またはビルド後に Terraform を実行する。
-4. インフラ反映が成功、または対象外の場合に、対象の Admin と Astro を並行してビルド・配信する。公開サイトの配置と検証は [atomic deployment](atomic-public-deployment.md) を参照。
+4. DEV はインフラ反映が成功、または対象外でスキップした場合に、対象の Admin と Astro を並行してビルド・配信する。PRD の共用ビルドは従来どおり両インフラジョブの success / skipped を許容し、インフラ選択時でも skipped なら進み得る。配信結果は必ず個別に確認する。公開サイトの配置と検証は [atomic deployment](atomic-public-deployment.md) を参照。
 
 ### Terraform の工程別計測
 
 `Terraform Apply` ステップの `terraform-deploy-phase` ログには工程名（`phase`）、経過ミリ秒（`durationMs`）、成否（`status`）を出力する。DEV の SMS 復旧は `sms-recovery-*`、必要時の Cognito ティア変更は `tier-upgrade-*`、本適用は `final-*` で区別する。MFA の設定・再確認も個別に記録する。
 
-`*-show` は保存した plan ごとに1回の `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。
+`*-show` は段階適用スクリプトが保存した plan ごとに1回行う `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。DEV の定常配信では追加の show と定常範囲の検査も apply 時間に含む。検査で失敗した場合も final-apply が失敗と記録されるため、記録だけでは変更開始を判定できない。
 
 DEV で tier と MFA の変更が不要かつ全体 plan で SMS 用 IAM 2件がともに `no-op` の場合、`sms-recovery-*` と `configure-mfa` は実行しない。適用後の `verify-mfa` は常に実行する。復旧が必要な場合は [DEV の SMS ロール復元](security/admin-passkey-rollout.md#dev-の-sms-ロール復元) を参照。
 

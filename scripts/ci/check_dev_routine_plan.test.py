@@ -1,0 +1,537 @@
+"""Exercise the DEV workflow shell and real guards with only local, invented inputs."""
+
+import base64
+import copy
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+ACCOUNT = "1" * 12
+CANARY = "PRIVATE-FIXTURE"
+ZIP = b"fixture archive bytes"
+EXPORT_ZIP = b"separate backup fixture"
+SHA = base64.b64encode(hashlib.sha256(ZIP).digest()).decode()
+EXPORT_SHA = base64.b64encode(hashlib.sha256(EXPORT_ZIP).digest()).decode()
+OLD = base64.b64encode(hashlib.sha256(b"old").digest()).decode()
+RULES = runpy.run_path(str(ROOT / "scripts/ci/check_dev_routine_plan.py"))
+FUNCTIONS = RULES["FUNCTIONS"]
+EXPORT_PATH = "modules/content-backup/.terraform/tmp/posts-export_backup.zip"
+EXPORT_ADDRESS = "module.content_backup.aws_lambda_function.export"
+
+
+def resource(address, value, actions=None):
+    module, _, resource_name = address.rpartition(".")
+    module, _, kind = module.rpartition(".")
+    data = module.endswith(".data")
+    return {
+        "address": address, "type": kind, "name": resource_name,
+        "module_address": module.removesuffix(".data"), "mode": "data" if data else "managed",
+        "provider_name": RULES["PROVIDERS"][kind.split("_")[0]],
+        "change": {"actions": actions or ["no-op"], "before": value,
+                   "after": copy.deepcopy(value), "after_unknown": {}},
+    }
+
+
+def function(key="create_post"):
+    if key == "export":
+        address = EXPORT_ADDRESS
+        name = "serverless-blog-content-backup-dev"
+        role = name + "-role"
+        archive = EXPORT_PATH
+    else:
+        address = "module.lambda.aws_lambda_function." + key
+        name, binary, suffix = FUNCTIONS[key]
+        role = f"blog-lambda-{suffix}-role"
+        archive = f"modules/lambda/.terraform/tmp/{binary}.zip"
+    value = {
+        "function_name": name, "id": name,
+        "arn": f"arn:aws:lambda:ap-northeast-1:{ACCOUNT}:function:{name}",
+        "region": "ap-northeast-1", "handler": "bootstrap", "package_type": "Zip",
+        "architectures": ["arm64"], "runtime": "provided.al2023", "publish": False,
+        "filename": f"../../{archive}",
+        "source_code_hash": OLD, "code_sha256": OLD, "last_modified": "previous",
+        "environment": [{"variables": {"TEST": CANARY}}], "tags": {"Environment": "dev"},
+        "timeout": 30, "role": f"arn:aws:iam::{ACCOUNT}:role/{role}", "version": "$LATEST",
+    }
+    if key == "export":
+        value.update({
+            "timeout": 120, "memory_size": 128, "tracing_config": [{"mode": "PassThrough"}],
+            "tags": {"Environment": "dev", "Module": "content-backup"},
+            "environment": [{"variables": {
+                "TABLE_NAME": "serverless-blog-posts", "CATEGORIES_TABLE_NAME": "serverless-blog-categories",
+                "BACKUP_BUCKET_NAME": f"{name}-{ACCOUNT}", "BACKUP_BUCKET_REGION": "ap-northeast-3",
+            }}],
+        })
+    item = resource(address, value, ["update"])
+    change = item["change"]
+    change["after"]["source_code_hash"] = EXPORT_SHA if key == "export" else SHA
+    change["after"].pop("last_modified")
+    change["after_unknown"] = {"last_modified": True, "environment": [{"variables": {}}], "tags": {}}
+    return item
+
+
+def plan():
+    param = {"name": "fixture", "type": "SecureString", "value": CANARY}
+    return {"format_version": "1.2", "complete": True, "errored": False, "resource_changes": [
+        resource("aws_iam_role.legacy_cognito_sms", {"id": "a"}),
+        resource("aws_iam_role_policy.legacy_cognito_sms", {"id": "b"}),
+        resource("module.auth.aws_cognito_user_pool.main", {"mfa_configuration": "ON"}),
+        resource("module.auth.random_password.e2e_admin[0]", {"result": CANARY}),
+        resource("module.auth.aws_cognito_user.e2e_admin[0]", {
+            "sub": "fixture", "username": "user", "user_pool_id": "test",
+            "enabled": True, "password": CANARY}),
+        resource("module.auth.aws_cognito_user_in_group.e2e_admin[0]", {"id": "fixture"}),
+        resource("module.auth.aws_ssm_parameter.e2e_admin_email[0]", param),
+        resource("module.auth.aws_ssm_parameter.e2e_admin_password[0]", param),
+    ]}
+
+
+def workspace(root):
+    for folder in ("bin", "scripts/ci", "terraform/environments/dev", "terraform/modules/lambda/.terraform/tmp"):
+        (root / folder).mkdir(parents=True)
+    for _, binary, _ in FUNCTIONS.values():
+        (root / f"terraform/modules/lambda/.terraform/tmp/{binary}.zip").write_bytes(ZIP)
+    archive = root / "terraform" / EXPORT_PATH
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(EXPORT_ZIP)
+    for script in ("deploy_passkey_infrastructure.sh", "ci/check_backup_plan.py",
+                   "ci/summarize_plan.py", "ci/check_dev_routine_plan.py"):
+        shutil.copyfile(ROOT / "scripts" / script, root / "scripts" / script)
+    # Run the original CLIs, including argument parsing and all guards. Only
+    # substitute fixture constants in memory, never persist a rewritten source.
+    (root / "original").symlink_to(ROOT / "scripts", target_is_directory=True)
+    (root / "scripts/rotate_dev_access.py").write_text(
+        f'DEV_ACCOUNT = "{ACCOUNT}"\n' + textwrap.dedent("""
+            from pathlib import Path
+            import runpy
+
+            script = Path(__file__).parents[1] / "original/rotate_dev_access.py"
+            main = runpy.run_path(str(script))["main"]
+            main.__globals__["DEV_ACCOUNT"] = DEV_ACCOUNT
+            main()
+        """))
+    (root / "scripts/configure_passkey_mfa.py").write_text(textwrap.dedent("""
+        import argparse
+        from pathlib import Path
+        import runpy
+        import sys
+
+        # The CLI has no main() function. Set fixture RP IDs immediately
+        # before the real parser runs, retaining the environment choices.
+        parse_args = argparse.ArgumentParser.parse_args
+        def parse_fixture_args(parser, *args, **kwargs):
+            sys.modules["__main__"].RP_IDS.update(dev="dev.test", prd="prd.test")
+            return parse_args(parser, *args, **kwargs)
+
+        argparse.ArgumentParser.parse_args = parse_fixture_args
+        script = Path(__file__).parents[1] / "original/configure_passkey_mfa.py"
+        runpy.run_path(str(script), run_name="__main__")
+    """))
+
+    (root / "bin/python3").symlink_to(sys.executable)
+    commands = {
+        "terraform": r'''
+          case "$1" in
+            plan)
+              touch tfplan.binary
+              printf "%s" "$DIAGNOSTIC"
+              printf "%s" "$DIAGNOSTIC" >&2
+              exit "${PLAN_EXIT:-2}" ;;
+            show) cat "$FIXTURE"; exit ;;
+          esac
+          case "$2" in
+            plan) echo plan >>"$LOG"; echo fixture >"${4#-out=}" ;;
+            show)
+              test -f "$4" || exit 1
+              echo show >>"$LOG"
+              if [ "$SCENARIO" = show-error ] && [ "$(grep -c show "$LOG")" = 2 ]; then exit 1; fi
+              cat "$FIXTURE" ;;
+            apply) echo apply >>"$LOG"; test -f "$5" && [ "$SCENARIO" != deny ] ;;
+            *) exit 1 ;;
+          esac
+        ''',
+        "aws": r'''
+          case "$2" in
+            get-parameter) echo '{"Parameter":{"Value":"fixture"}}' ;;
+            describe-user-pool)
+              if [ "$SCENARIO" = tier ]; then echo '{"UserPool":{"UserPoolTier":"LITE"}}'
+              elif [ "$SCENARIO" = sign-in ]; then echo '{"UserPool":{"UserPoolTier":"PLUS"}}'
+              else echo '{"UserPool":{"UserPoolTier":"PLUS","Policies":{"SignInPolicy":{"AllowedFirstAuthFactors":["PASSWORD","WEB_AUTHN"]}}}}'; fi ;;
+            get-user-pool-mfa-config)
+              echo getmfa >>"$LOG"
+              if [ "$SCENARIO" = mfa ] || { [ "$SCENARIO" = race ] && [ "$(grep -c getmfa "$LOG")" -ge 3 ]; }; then
+                echo '{"MfaConfiguration":"ON","SoftwareTokenMfaConfiguration":{"Enabled":true}}'
+              else
+                echo '{"MfaConfiguration":"ON","SoftwareTokenMfaConfiguration":{"Enabled":true},"WebAuthnConfiguration":{"RelyingPartyId":"dev.test","UserVerification":"required","FactorConfiguration":"MULTI_FACTOR_WITH_USER_VERIFICATION"}}'
+              fi ;;
+            describe-user-pool-client)
+              echo client >>"$LOG"
+              if [ "$SCENARIO" = client ]; then echo '{"UserPoolClient":{}}'
+              else echo '{"UserPoolClient":{"ExplicitAuthFlows":["ALLOW_USER_AUTH"]}}'; fi ;;
+            *) echo unexpected-write >>"$LOG"; exit 1 ;;
+          esac
+        ''',
+        "bun": 'echo routes >>"$LOG"',
+    }
+    for name, body in commands.items():
+        command = root / "bin" / name
+        command.write_text("#!/bin/bash\nset -eu\n" + textwrap.dedent(body))
+        command.chmod(0o700)
+
+
+def run_shell(root, workflow, fixture, scenario="normal"):
+    script = workflow.split("  deploy-infrastructure-dev:\n", 1)[1].split(
+        "      - name: Terraform Apply\n", 1)[1].split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+    log = root / "calls"
+    log.write_text("")
+    (root / "fixture").write_text(json.dumps(fixture))
+    env = {"PATH": f"{root}/bin:/usr/bin:/bin", "GITHUB_WORKSPACE": str(root),
+           "TMPDIR": str(root), "DEV_E2E_ADMIN_SIGN_IN": "enabled",
+           "LOG": str(log), "FIXTURE": str(root / "fixture"), "SCENARIO": scenario}
+    result = subprocess.run(["bash", "-eo", "pipefail", "-c", textwrap.dedent(script)],
+                            cwd=root / "terraform/environments/dev", env=env,
+                            capture_output=True, text=True, timeout=20)
+    return result, log.read_text().splitlines()
+
+
+def examples():
+    # An address alone must still fail, with or without a valid app update.
+    export = resource(EXPORT_ADDRESS, {"id": "export"}, ["update"])
+    for case in ("backup-code", "all-code", "backup-role", "backup-config", "backup-unknown",
+                 "backup-zip", "backup-replace", "backup-policy", "backup-other", "backup-swap"):
+        doc = plan()
+        changes = doc["resource_changes"]
+        if case == "all-code":
+            changes.extend(function(key) for key in FUNCTIONS)
+        elif case != "backup-code":
+            changes.append(function())
+        item = function("export")
+        changes.append(item)
+        change = item["change"]
+        if case == "backup-role":
+            change["after"]["role"] = "other"
+        elif case == "backup-config":
+            change["after"]["environment"][0]["variables"]["BACKUP_BUCKET_NAME"] = CANARY
+        elif case == "backup-unknown":
+            change["after_unknown"]["role"] = True
+        elif case == "backup-zip":
+            change["after"]["source_code_hash"] = SHA
+        elif case == "backup-replace":
+            change["actions"] = ["delete", "create"]
+        elif case == "backup-policy":
+            changes.append(resource("module.content_backup.aws_iam_role_policy.export", {}, ["update"]))
+        elif case == "backup-other":
+            changes.append(resource("module.content_backup.aws_scheduler_schedule.export", {}, ["update"]))
+        elif case == "backup-swap":
+            for side in ("before", "after"):
+                change[side]["role"] = changes[-2]["change"][side]["role"]
+        yield case, doc
+    for scenario in ("client", "sign-in", "tier", "mfa", "race", "show-error"):
+        yield scenario, plan()
+    yield "missing-plan-fields", {}
+    for action in ("create", "delete", "update"):
+        doc = plan()
+        doc["resource_changes"].extend([function(), resource("aws_iam_role.extra", {}, [action])])
+        yield f"mixed-iam-{action}", doc
+    for case in ("normal", "unchanged", "export", "mixed", "configuration", "replace",
+                 "pool", "cloudflare", "iam", "sms", "backup", "e2e", "incomplete"):
+        doc = plan()
+        changes = doc["resource_changes"]
+        if case in ("normal", "mixed", "configuration", "replace"):
+            changes.append(function())
+        if case in ("export", "mixed"):
+            changes.append(export)
+        elif case == "configuration":
+            changes[-1]["change"]["after"]["timeout"] = 31
+        elif case == "replace":
+            changes[-1]["change"]["actions"] = ["delete", "create"]
+        elif case == "pool":
+            changes[2]["change"].update(actions=["update"], after={"mfa_configuration": "ON", "name": "new"})
+        elif case == "cloudflare":
+            changes.append(resource("module.dns_cloudflare[0].cloudflare_dns_record.main", {}, ["update"]))
+        elif case == "iam":
+            changes.append(resource("aws_iam_role.extra", {}, ["update"]))
+        elif case == "sms":
+            changes[0]["change"]["actions"] = ["create"]
+        elif case == "backup":
+            changes.append(resource("module.content_backup.aws_s3_bucket.backup", {}, ["delete"]))
+        elif case == "e2e":
+            changes[4]["change"]["after"]["password"] = "different"
+        elif case == "incomplete":
+            doc["complete"] = False
+        yield case, doc
+
+
+class Routine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="routine test ")
+        cls.addClassCleanup(temp.cleanup)
+        cls.root = Path(temp.name).resolve()
+        workspace(cls.root)
+        cls.checker = runpy.run_path(str(cls.root / "scripts/ci/check_dev_routine_plan.py"))
+
+    def test_real_guards_and_shell(self):
+        workflow = (ROOT / ".github/workflows/deploy.yml").read_text()
+        for case, doc in examples():
+            with self.subTest(case=case):
+                result, calls = run_shell(self.root, workflow, doc, case)
+                self.assertNotIn(CANARY, result.stdout + result.stderr)
+                self.assertNotIn("routes", calls)
+                self.assertNotIn("unexpected-write", calls)
+                if case in ("normal", "unchanged", "backup-code", "all-code"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual([x for x in calls if x != "getmfa"],
+                                     ["client", "plan", "show", "show", "apply", "client"])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("apply", calls)
+                    if case in ("client", "sign-in", "tier", "mfa"):
+                        self.assertNotIn("plan", calls)
+
+    def test_ci_advisory_keeps_plan_summary(self):
+        ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
+        shell = ci.split("  terraform-plan-dev:\n")[1].split("      - name: Terraform Plan\n")[1]
+        script = textwrap.dedent(shell.split("        run: |\n")[1].split("\n      - name:")[0])
+        cwd = self.root / "terraform/environments/dev"
+        env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
+               "GITHUB_OUTPUT": str(self.root / "outputs"), "SCENARIO": "ci", "DIAGNOSTIC": CANARY,
+               "FIXTURE": str(self.root / "fixture"), "LOG": str(self.root / "calls")}
+        for case, doc in examples():
+            if case not in ("normal", "mixed", "backup", "backup-code", "all-code", "backup-role"):
+                continue
+            (self.root / "fixture").write_text(json.dumps(doc))
+            summary = cwd / "tfplan-summary.md"
+            summary.unlink(missing_ok=True)
+            result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotIn(CANARY, result.stdout + result.stderr)
+            self.assertEqual(result.returncode == 0, case != "backup")
+            self.assertEqual(summary.exists(), case != "backup")
+            self.assertEqual("::warning::" in result.stdout, case in ("mixed", "backup-role"))
+
+    def test_ci_diagnostics_and_cleanup(self):
+        ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
+        job = ci.split("  terraform-plan-dev:\n")[1].split("  terraform-plan-prd:\n")[0]
+        script = textwrap.dedent(job.split("      - name: Terraform Plan\n")[1]
+                                 .split("        run: |\n")[1].split("\n      - name:")[0])
+        cleanup = job.split("      - name: Remove raw plan files\n")[1].split("        run: ")[1].splitlines()[0]
+        cwd = self.root / "terraform/environments/dev"
+        summary = cwd / "tfplan-summary.md"
+        outputs = self.root / "outputs"
+        fixture = self.root / "fixture"
+        fixture.write_text(json.dumps(plan()))
+        (cwd / "tfplan.json").unlink(missing_ok=True)
+        for code, message, category in [
+            (1, "AccessDeniedException", "permission"),
+            (3, "Error acquiring the state lock: AccessDenied", "lock"),
+            (4, "Error releasing the state lock", "lock"),
+            (7, "Invalid value for input variable", "input"),
+            (8, "TLS handshake timeout", "network"),
+            (42, "unknown", "other"),
+            (0, "UnauthorizedOperation", None),
+            (2, "connection refused", None),
+        ]:
+            with self.subTest(code=code):
+                summary.unlink(missing_ok=True)
+                outputs.unlink(missing_ok=True)
+                hostile = f"{message}\n::warning::{CANARY}\r\x1b[31m\nvalue={CANARY}\n" + CANARY * 5000
+                env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
+                       "GITHUB_OUTPUT": str(outputs), "FIXTURE": str(fixture), "SCENARIO": "ci",
+                       "DIAGNOSTIC": hostile, "PLAN_EXIT": str(code)}
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
+                                        env=env, capture_output=True, text=True, timeout=15)
+                self.assertFalse((cwd / "tfplan_output.txt").exists())
+                self.assertEqual(result.returncode, code if category else 0)
+                self.assertEqual(result.stderr, "")
+                if category:
+                    self.assertEqual(result.stdout, f"Terraform plan failed. Diagnostic category: {category}\n")
+                    self.assertFalse(summary.exists() or outputs.exists() or (cwd / "tfplan.json").exists())
+                else:
+                    self.assertEqual(result.stdout, summary.read_text())
+                    self.assertNotIn(CANARY, result.stdout)
+                    self.assertEqual(outputs.read_text(), f"exitcode={code}\n")
+                subprocess.run(["bash", "-e", "-c", cleanup], cwd=cwd, env=env,
+                               check=True, capture_output=True, timeout=5)
+                for name in ("tfplan.binary", "tfplan.json", "tfplan_output.txt"):
+                    self.assertFalse((cwd / name).exists())
+
+    def test_ci_broken_classifier_cannot_publish_or_turn_failure_into_success(self):
+        ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
+        job = ci.split("  terraform-plan-dev:\n")[1].split("  terraform-plan-prd:\n")[0]
+        script = textwrap.dedent(job.split("      - name: Terraform Plan\n")[1]
+                                 .split("        run: |\n")[1].split("\n      - name:")[0])
+        cwd = self.root / "terraform/environments/dev"
+        summary = cwd / "tfplan-summary.md"
+        summary.unlink(missing_ok=True)
+        for code in (0, 1, 2, 23):
+            for status in (0, 1):
+                env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "PLAN_EXIT": str(code),
+                       "DIAGNOSTIC": CANARY, "CLASSIFIER": str(status)}
+                broken = "awk() { cat; echo ::warning::INVALID; return \"$CLASSIFIER\"; }\n"
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", broken + script],
+                                        cwd=cwd, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1 if code in (0, 2) else code)
+                self.assertEqual(result.stdout, "Terraform plan failed. Diagnostic category: other\n")
+                self.assertFalse(result.stderr or summary.exists())
+
+    def test_all_function_names_and_hashes(self):
+        doc = plan()
+        self.assertEqual(len(FUNCTIONS), 16)
+        source = (ROOT / "terraform/modules/lambda/main.tf").read_text()
+        roles = (ROOT / "terraform/modules/lambda/iam.tf").read_text()
+        for key, (name, binary, suffix) in FUNCTIONS.items():
+            self.assertRegex(source, rf'{key} = \{{\s+name\s+= "{name}"\s+description = .*\s+binary_name = "{binary}"')
+            role = "lambda_" + suffix.replace("-", "_")
+            block = source.split(f'resource "aws_lambda_function" "{key}" {{')[1].split("\n}")[0]
+            self.assertRegex(block, rf'role\s+= aws_iam_role\.{role}\.arn')
+            self.assertRegex(roles, rf'resource "aws_iam_role" "{role}" \{{\s+name\s+= "blog-lambda-{suffix}-role"')
+            item = function(key)
+            change = item["change"]
+            change["after_unknown"].update({k: True for k in RULES["COMPUTED"]})
+            for field in RULES["COMPUTED"]:
+                change["after"].pop(field, None)
+            doc["resource_changes"].append(item)
+        doc["resource_changes"].append(resource("module.lambda.data.aws_caller_identity.sitebuild", {}, ["read"]))
+        self.checker["check"](doc)
+        doc["applyable"] = False
+        with self.assertRaises(ValueError):
+            self.checker["check"](doc)
+
+    def test_backup_contract_and_mixed_updates(self):
+        dev = (ROOT / "terraform/environments/dev/main.tf").read_text()
+        self.assertRegex(dev, r'module "content_backup" \{\s+source = "../../modules/content-backup"')
+        source = (ROOT / "terraform/modules/content-backup/main.tf").read_text()
+        for line in (
+            'function_name = "${var.project_name}-content-backup-${var.environment}"',
+            'binary_name = "posts-export_backup"',
+            'name = "${local.function_name}-role"',
+            'output_path = "${path.module}/.terraform/tmp/${local.binary_name}.zip"',
+            'resource "aws_lambda_function" "export" {',
+            'role = aws_iam_role.export.arn',
+            'filename = data.archive_file.export.output_path',
+            'source_code_hash = data.archive_file.export.output_base64sha256',
+        ):
+            self.assertIn(line, " ".join(source.split()))
+        functions = [function(key) for key in FUNCTIONS] + [function("export")]
+        self.assertEqual(len({item["address"] for item in functions}), 17)
+        for order in (functions, functions[::-1]):
+            self.checker["check"]({**plan(), "resource_changes": order})
+            for extra in (resource("module.content_backup.aws_iam_role.export", {}, ["update"]),
+                          resource("module.content_backup.aws_s3_bucket.backup", {}, ["update"]),
+                          resource("module.cdn.aws_lambda_function.edge", {}, ["update"])):
+                for mixed in (order + [extra], [extra] + order):
+                    with self.assertRaises((ValueError, KeyError)):
+                        self.checker["check"]({**plan(), "resource_changes": mixed})
+
+    def test_backup_substitution_and_unknowns(self):
+        export = function("export")
+        for patch in (
+            {"name": "create_post"}, {"module_address": "module.lambda"},
+            {"address": "module.lambda.aws_lambda_function.export"},
+            {"provider_name": "other/aws"}, {"index": 0}, {"previous_address": "old"},
+        ):
+            self.reject({**export, **patch})
+        for key in (*FUNCTIONS, "export"):
+            item = function(key)
+            for side in ("before", "after"):
+                item["change"][side]["role"] += "-other"
+            self.reject(item)
+        for field, value in (
+            ("function_name", "other"), ("id", "other"), ("arn", "other"),
+            ("region", "ap-northeast-3"), ("timeout", 30), ("memory_size", 512),
+            ("tags", {"Environment": "dev", "Module": "lambda"}),
+            ("filename", function()["change"]["before"]["filename"]),
+            ("environment", []), ("s3_bucket", "other"), ("publish", True),
+        ):
+            item = function("export")
+            for side in ("before", "after"):
+                item["change"][side][field] = value
+            self.reject(item)
+        for key in export["change"]["before"]["environment"][0]["variables"]:
+            item = function("export")
+            for side in ("before", "after"):
+                item["change"][side]["environment"][0]["variables"][key] = CANARY
+            self.reject(item)
+        for field in ("role", "filename", "source_code_hash", "environment", "tracing_config", "tags"):
+            item = function("export")
+            item["change"]["after_unknown"][field] = True
+            item["change"]["after"].pop(field)
+            self.reject(item)
+        archive = self.root / "terraform" / EXPORT_PATH
+        try:
+            archive.write_bytes(ZIP)
+            self.reject(export)
+            archive.unlink()
+            self.reject(export)
+            target = self.root / "other.zip"
+            target.write_bytes(EXPORT_ZIP)
+            archive.symlink_to(target)
+            self.reject(export)
+        finally:
+            archive.unlink(missing_ok=True)
+            archive.write_bytes(EXPORT_ZIP)
+
+    def test_non_routine(self):
+        for change in [
+            {"provider_name": "other/aws"}, {"name": "export"}, {"type": "aws_iam_role"},
+            {"module_address": "module.other"}, {"index": 0}, {"address": "other"},
+            {"mode": "data"}, {"previous_address": "old"}, {"deposed": "old"},
+        ]:
+            self.reject({**function(), **change})
+        for patch in [
+            {"actions": [a]} for a in ("delete", "create", "forget", "read", "no-op")
+        ] + [{"importing": {}}, {"replace_paths": [["id"]]}, {"after_unknown": {"role": True}},
+             {"after_unknown": {"environment": [{"variables": {"TEST": True}}]}},
+             {"after_unknown": {"source_code_hash": True}}, {"after_unknown": None}]:
+            item = function()
+            item["change"].update(patch)
+            self.reject(item)
+        for field, value in [
+            ("role", "other"), ("handler", "other"), ("architectures", ["x86_64"]),
+            ("timeout", 31), ("memory_size", 512), ("publish", True), ("image_uri", "uri"),
+            ("environment", []), ("source_code_hash", OLD), ("source_code_hash", "bad"),
+            ("source_code_hash", base64.b64encode(hashlib.sha256(b"other ZIP").digest()).decode()),
+            ("source_code_size", 12), ("version", "2"), ("filename", "other.zip"),
+        ]:
+            item = function()
+            item["change"]["after"][field] = value
+            self.reject(item)
+        for field, value in [
+            ("source_code_hash", "bad"), ("id", "wrong"), ("arn", "wrong"), ("function_name", "other"), ("publish", True),
+            ("region", "us-east-1"), ("filename", "other.zip"), ("tags", {"Environment": "prd"}),
+        ]:
+            item = function()
+            for side in ("before", "after"):
+                item["change"][side][field] = value
+            self.reject(item)
+
+    def reject(self, item):
+        with self.assertRaises((ValueError, KeyError, TypeError)):
+            self.checker["check"]({**plan(), "resource_changes": [item]})
+
+    def test_invalid_and_ambiguous(self):
+        for patch in [{"resource_changes": []}, {"resource_changes": [function(), function()]},
+                      {"action_invocations": [{}]}, {"deferred_changes": [{}]}, {"complete": False},
+                      {"resource_drift": [{}]}, {"errored": True}, {"format_version": "other"},
+                      {"output_changes": {"x": {"actions": ["update"]}}}]:
+            with self.assertRaises((ValueError, KeyError, TypeError)):
+                self.checker["check"]({**plan(), **patch})
+        for body in (CANARY, '{"x": 1, "x": 2}', json.dumps({"invalid": CANARY})):
+            result = subprocess.run([sys.executable, "-IS", str(self.root / "scripts/ci/check_dev_routine_plan.py")],
+                                    input=body, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn(CANARY, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

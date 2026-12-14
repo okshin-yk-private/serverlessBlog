@@ -77,10 +77,15 @@
 
 ### GitHub Secrets
 
-各環境（`dev` / `prod`）の Environment Secrets に以下を設定してください。
-
 #### AWS認証（必須）
-- `AWS_ROLE_ARN`: AWS OIDC Role ARN（例: `arn:aws:iam::123456789012:role/GitHubActionsDeployRole`）
+
+[切替手順と制約](../../docs/deployment.md#dev-の切替手順)を確認する。GitHub Environment ごとに以下の secret だけを置く。repo / organization に同名の secret を作らない。
+
+- `dev` の `AWS_ROLE_ARN` は develop 宛の同一 repo PR / merge queue の DEV Plan 専用。
+- `dev-apply` の `AWS_DEV_APPLY_ROLE_ARN` は develop の DEV インフラ専用。
+- `dev-site` の `AWS_DEV_SITE_ROLE_ARN` は develop の Admin と Astro のビルド・公開専用。内部の環境名は `dev` のまま。
+  マージ前に両環境を develop ブランチ限定、管理者 bypass 不可に設定する。GitHub の本人承認は追加しない。手動実行・再実行・異常解除は[個別確認](../../docs/deployment.md#dev-の-terraform-実行待ちとロック)が必要。
+- `prod` の `AWS_ROLE_ARN` は従来の PRD 用。承認を維持する。
 - `AWS_DEV_E2E_ROLE_ARN`: `dev-e2e` 環境だけに置く。`deploy.yml` の Post-Deploy E2E Tests (DEV) 専用の
   最小権限ロール `serverless-blog-dev-e2e` の ARN（パスなし）。この job は `AWS_ROLE_ARN` を使わず、
   DEV アカウントの専用ロールと完全一致しなければ失敗する（[docs/dev-e2e-iam.md](../../docs/dev-e2e-iam.md)）
@@ -324,7 +329,7 @@ aws cloudfront create-invalidation \
 **原因と解決策**:
 1. **バケット名確認**: `PUBLIC_BUCKET_NAME`, `ADMIN_BUCKET_NAME` が正しいか確認
 2. **CDKデプロイ確認**: `deploy-infrastructure` が成功し、S3バケットが作成されているか確認
-3. **IAM権限確認**: AWS_ROLE_ARNのIAM RoleにS3バケットへのアクセス権限があるか確認
+3. **IAM権限確認**: DEV サイトは `AWS_DEV_SITE_ROLE_ARN`、PRD は `prod` の `AWS_ROLE_ARN` について、対象バケットと操作を確認する。DEV Plan に配信権限を付けない
 
 #### CloudFront Invalidationエラー
 
@@ -337,7 +342,7 @@ aws cloudfront create-invalidation \
 
 ### OIDC認証エラー
 
-1. **AWS_ROLE_ARN確認**: 正しいRole ARNが設定されているか（DEV の E2E は `dev-e2e` 環境の `AWS_DEV_E2E_ROLE_ARN`）
+1. **経路照合**　上記4環境と該当 secret の組、対象 ref、イベント、run / attempt を確認する。旧 run の再実行や別ロールへの切替はしない
 2. **IAMロール確認**: GitHubからのOIDC認証が許可されているか
 3. **信頼ポリシー確認**: IAMロールの信頼ポリシーにGitHub Actionsが含まれているか
 

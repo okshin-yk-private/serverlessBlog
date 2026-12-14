@@ -34,6 +34,8 @@ on:
       - 'scripts/ci/verify-public-contract.sh'
       - 'scripts/ci/verify_public_contract.py'
       - 'scripts/ci/dev_e2e_auth.py'
+      - 'scripts/ci/dev_oidc_auth.py'
+      - 'scripts/ci/check_dev_routine_plan.py'
       - '.github/workflows/deploy.yml'
       - '.github/actions/cache-astro-images/**'
       - 'tests/e2e/**'
@@ -60,15 +62,12 @@ on:
           - frontend
           - astro
       rotate_dev_access:
-        description: 'Rotate DEV Basic, E2E admin password and API origin key (develop + infrastructure/all only)'
+        description: 'DEV rotation requires a separately authorized maintenance procedure (blocked here)'
         type: boolean
         default: false
 
-# develop/main への連続 push で terraform apply が同じ S3/DynamoDB state に対して
-# 同時に走らないよう、実行中の apply を cancel-in-progress で打ち切らず、キューイング
-# して順番に適用させる（plan と違い apply の取り消しはデータ不整合のリスクの方が大きい）。
-# CI（merge queue を含む）の Terraform Plan とは同じ state lock を共有するため、
-# deploy_passkey_infrastructure.sh の plan/apply は -lock-timeout で解放を待つ（#738）。
+# 同じ ref の実行中の配信を中断しない。待機枠は1件で、手動も push と競合する。
+# DEV の CI Plan とは下のインフラジョブで直列化し、S3 のロック待ちも維持する。
 concurrency:
   group: deploy-${{ github.ref }}
   cancel-in-progress: false
@@ -109,6 +108,7 @@ jobs:
       deploy-astro: ${{ steps.changes.outputs.astro }}
       target-env: ${{ steps.env.outputs.target-env }}
       github-env: ${{ steps.env.outputs.github-env }}
+      site-github-env: ${{ steps.env.outputs.site-github-env }}
     steps:
       - name: Checkout code
         # Pin to specific commit SHA for security (Requirement 9.8)
@@ -127,11 +127,24 @@ jobs:
             echo "DEV workflow_dispatch requires refs/heads/develop" >&2
             exit 1
           fi
+          case "$EVENT_NAME" in
+            workflow_dispatch)
+              case "$INPUT_ENVIRONMENT" in dev|prd) ;; *) exit 1 ;; esac
+              case "$COMPONENTS" in all|infrastructure|astro|frontend) ;; *) exit 1 ;; esac
+              case "$ROTATE_DEV_ACCESS" in true|false|'') ;; *) exit 1 ;; esac ;;
+            push)
+              case "$GITHUB_REF" in refs/heads/develop|refs/heads/main) ;; *) exit 1 ;; esac ;;
+            *) exit 1 ;;
+          esac
           if [ "$ROTATE_DEV_ACCESS" == "true" ]; then
             if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$GITHUB_REF" != "refs/heads/develop" ] || [ "$INPUT_ENVIRONMENT" != "dev" ] || { [ "$COMPONENTS" != "all" ] && [ "$COMPONENTS" != "infrastructure" ]; }; then
               echo "DEV rotation requires workflow_dispatch on develop, environment dev, and infrastructure/all"
               exit 1
             fi
+            # Keep the explicit rotation contract, but never start partial writes
+            # with the routine role. See docs/deployment.md for maintenance.
+            echo "DEV rotation requires separate authorization" >&2
+            exit 1
           fi
           if [ "$EVENT_NAME" == "workflow_dispatch" ]; then
             # Manual dispatch - check components input
@@ -199,15 +212,19 @@ jobs:
             TARGET_ENV="dev"
           fi
           case "$TARGET_ENV" in
-            dev|prd) ;;
+            dev) [[ "$GITHUB_REF" == refs/heads/develop ]] || exit 1 ;;
+            prd) [[ "$GITHUB_REF" == refs/heads/main ]] || exit 1 ;;
             *) echo "Unsupported deployment environment" >&2; exit 1 ;;
           esac
+          [[ "$EVENT_NAME" == push || "$EVENT_NAME" == workflow_dispatch ]] || exit 1
           echo "target-env=${TARGET_ENV}" >> "$GITHUB_OUTPUT"
           # GitHub Environment name mapping (prd -> prod for approval gates)
           if [ "$TARGET_ENV" == "prd" ]; then
-            echo "github-env=prod" >> $GITHUB_OUTPUT
+            echo "github-env=prod" >> "$GITHUB_OUTPUT"
+            echo "site-github-env=prod" >> "$GITHUB_OUTPUT"
           else
-            echo "github-env=${TARGET_ENV}" >> $GITHUB_OUTPUT
+            echo "github-env=dev-apply" >> "$GITHUB_OUTPUT"
+            echo "site-github-env=dev-site" >> "$GITHUB_OUTPUT"
           fi
 
   # =======================================
@@ -325,11 +342,19 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     needs: [detect-changes, restore-lambda-binaries]
-    environment: dev
+    environment: dev-apply
+    # Same group as ci-secure.yml's DEV plan. Hold it across authentication,
+    # planning, saved-plan checks, apply and cleanup for both push and dispatch.
+    concurrency:
+      group: dev-terraform-state
+      queue: max
     if: |
-      always() &&
+      always() && !cancelled() && needs.detect-changes.result == 'success' &&
       needs.detect-changes.outputs.deploy-infrastructure == 'true' &&
       needs.detect-changes.outputs.target-env == 'dev' &&
+      needs.detect-changes.outputs.github-env == 'dev-apply' &&
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access)) &&
       needs.restore-lambda-binaries.result == 'success'
     env:
       TF_PLUGIN_CACHE_DIR: ${{ github.workspace }}/.terraform.d/plugin-cache
@@ -355,11 +380,12 @@ jobs:
           terraform-wrapper: 'false'
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: GitHubActions-TerraformApply-DEV
+        id: dev-auth
+        env:
+          DEV_ROLE_ARN: ${{ secrets.AWS_DEV_APPLY_ROLE_ARN }}
+          TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
+          DEPLOY_ENV: ${{ needs.detect-changes.outputs.github-env }}
+        run: python3 -IS scripts/ci/dev_oidc_auth.py
 
       - name: Get Cloudflare API Token from SSM
         run: |
@@ -374,19 +400,6 @@ jobs:
         run: |
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
           terraform init -backend-config="bucket=terraform-state-${ACCOUNT_ID}"
-
-      - name: Setup Bun for route migration
-        uses: $/.github/actions/setup-bun-deps
-        with:
-          working-directory: scripts/deploy
-
-      - name: Prepare active release routing before edge cutover
-        env:
-          TARGET_ENV: dev
-        run: |
-          BUCKET=$(aws ssm get-parameter --name "/serverless-blog/$TARGET_ENV/storage/public-site-bucket-name" --query 'Parameter.Value' --output text)
-          KVS=$(aws ssm get-parameter --name "/serverless-blog/$TARGET_ENV/cdn/release-kvs-arn" --query 'Parameter.Value' --output text)
-          bun scripts/deploy/prepareRoutes.ts "$BUCKET" "$KVS"
 
       - name: Rotate DEV access password in SSM
         if: github.event_name == 'workflow_dispatch' && inputs.rotate_dev_access == true
@@ -403,8 +416,7 @@ jobs:
           echo "TF_VAR_basic_auth_password=$PASSWORD" >> $GITHUB_ENV
           echo "✓ Basic Auth credentials loaded from SSM"
 
-      # Bootstrap WebAuthn MFA, then make a fresh plan and reject MFA overwrites.
-      # The API bootstrap is separately verified; it is not represented in a PR plan.
+      # Routine DEV deployment requires completed WebAuthn bootstrap.
       - name: Terraform Apply
         working-directory: terraform/environments/dev
         env:
@@ -413,6 +425,33 @@ jobs:
           echo "========================================="
           echo "Deploying to DEV Environment"
           echo "========================================="
+          # Routine releases must not bootstrap MFA or attempt SMS/IAM
+          # recovery. Validate the existing client before any deployment.
+          for inspection in --inspect-tier --inspect-mfa; do
+            decision=$(python3 ../../../scripts/configure_passkey_mfa.py --environment dev "$inspection")
+            [[ "$decision" == false ]] || exit 1
+          done
+          python3 -IS ../../../scripts/configure_passkey_mfa.py --environment dev --check-only >/dev/null
+          terraform() {
+            [[ "$1" == "-chdir=$GITHUB_WORKSPACE/terraform/environments/dev" ]] || return 1
+            case "$2" in
+              plan)
+                # Reject targeted SMS recovery and tier/rotation plans.
+                [[ $# == 4 && "$4" == -out=*/plan ]] || return 1 ;;
+              show) ;;
+              apply)
+                [[ $# == 5 && "$5" == */plan ]] || return 1
+                # Inspect the same binary the next command will apply. Route
+                # preparation belongs only to a separately reviewed edge change.
+                command terraform "$1" show -json "$5" |
+                  python3 -IS "$GITHUB_WORKSPACE/scripts/ci/check_dev_routine_plan.py" || return 1 ;;
+              *) return 1 ;;
+            esac
+            command terraform "$@"
+          }
+          export -f terraform
+          # Stop if the child shell cannot import the saved-plan check.
+          bash -c '[[ $(type -t terraform) == function ]]'
           bash ../../../scripts/deploy_passkey_infrastructure.sh dev
           echo "✓ DEV deployment complete"
 
@@ -430,6 +469,14 @@ jobs:
         run: |
           echo "cloudfront_domain=$(terraform output -raw cloudfront_domain_name 2>/dev/null || echo 'N/A')" >> $GITHUB_OUTPUT
           echo "api_endpoint=$(terraform output -raw api_endpoint 2>/dev/null || echo 'N/A')" >> $GITHUB_OUTPUT
+
+      - name: Remove DEV job credentials
+        if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
       - name: Deployment Summary
         env:
@@ -560,30 +607,99 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [detect-changes, deploy-infrastructure-dev, deploy-infrastructure-prd]
-    environment: ${{ needs.detect-changes.outputs.github-env }}
+    environment: ${{ needs.detect-changes.outputs.site-github-env }}
     if: |
       always() &&
       needs.detect-changes.outputs.deploy-frontend == 'true' &&
-      (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
-      (needs.deploy-infrastructure-prd.result == 'success' || needs.deploy-infrastructure-prd.result == 'skipped')
+      ((!cancelled() && needs.detect-changes.result == 'success' &&
+        needs.detect-changes.outputs.target-env == 'dev' &&
+        needs.detect-changes.outputs.github-env == 'dev-apply' &&
+        needs.detect-changes.outputs.site-github-env == 'dev-site' &&
+        github.ref == 'refs/heads/develop' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access)) &&
+        ((needs.detect-changes.outputs.deploy-infrastructure == 'true' && needs.deploy-infrastructure-dev.result == 'success') ||
+         (needs.detect-changes.outputs.deploy-infrastructure == 'false' && needs.deploy-infrastructure-dev.result == 'skipped')) &&
+        needs.deploy-infrastructure-prd.result == 'skipped') ||
+       (needs.detect-changes.outputs.target-env == 'prd' &&
+        needs.detect-changes.outputs.github-env == 'prod' &&
+        needs.detect-changes.outputs.site-github-env == 'prod' &&
+        github.ref == 'refs/heads/main' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'prd')) &&
+        (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
+        (needs.deploy-infrastructure-prd.result == 'success' || needs.deploy-infrastructure-prd.result == 'skipped')))
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
+      - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'dev'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        with:
+          node-version: '22'
+
+      - name: Setup Bun + Install Dependencies (admin)
+        if: needs.detect-changes.outputs.target-env == 'dev'
+        uses: $/.github/actions/setup-bun-deps
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        with:
+          working-directory: frontend/admin
+
       - name: Configure AWS credentials (OIDC)
+        id: dev-auth
+        if: |
+          needs.detect-changes.outputs.target-env == 'dev' &&
+          needs.detect-changes.outputs.github-env == 'dev-apply' &&
+          needs.detect-changes.outputs.site-github-env == 'dev-site' &&
+          github.ref == 'refs/heads/develop' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access))
+        env:
+          DEV_ROLE_ARN: ${{ secrets.AWS_DEV_SITE_ROLE_ARN }}
+          DEV_SITE_PURPOSE: admin-build
+          TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
+          DEPLOY_ENV: ${{ needs.detect-changes.outputs.site-github-env }}
+        run: python3 -IS scripts/ci/dev_oidc_auth.py
+
+      - name: Configure AWS credentials (OIDC) (PRD)
+        id: prod-auth
+        if: |
+          needs.detect-changes.outputs.target-env == 'prd' &&
+          needs.detect-changes.outputs.github-env == 'prod' &&
+          needs.detect-changes.outputs.site-github-env == 'prod' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'prd'))
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: GitHubActions-FrontendBuild-Admin
 
+      - name: Require exactly the selected AWS session
+        if: needs.detect-changes.outputs.target-env == 'dev'
+        env:
+          TARGET: ${{ needs.detect-changes.outputs.target-env }}
+          DEV: ${{ steps.dev-auth.outcome }}
+          PROD: ${{ steps.prod-auth.outcome }}
+        run: |
+          case "$TARGET:$DEV:$PROD" in
+            dev:success:skipped) ;;
+            *) exit 1 ;;
+          esac
+
       - name: Get Cognito Config from SSM
         id: cognito
         env:
           TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          fi
           POOL_ID=$(aws ssm get-parameter --name "/serverless-blog/${TARGET_ENV}/cognito/user-pool-id" --query "Parameter.Value" --output text)
           CLIENT_ID=$(aws ssm get-parameter --name "/serverless-blog/${TARGET_ENV}/cognito/user-pool-client-id" --query "Parameter.Value" --output text)
           echo "user_pool_id=$POOL_ID" >> $GITHUB_OUTPUT
@@ -591,12 +707,22 @@ jobs:
           AUTH_CONFIG=$(python3 scripts/configure_passkey_mfa.py --environment "${TARGET_ENV}" --check-only)
           echo "mfa_required=$(echo "$AUTH_CONFIG" | jq -r .mfa_required)" >> $GITHUB_OUTPUT
 
+      - name: Remove DEV job credentials
+        if: always() && needs.detect-changes.outputs.target-env == 'dev'
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
+
       - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'prd'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '22'
 
       - name: Setup Bun + Install Dependencies (admin)
+        if: needs.detect-changes.outputs.target-env == 'prd'
         uses: $/.github/actions/setup-bun-deps
         with:
           working-directory: frontend/admin
@@ -614,7 +740,11 @@ jobs:
 
       - name: Build
         working-directory: frontend/admin
-        run: bun run build
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          fi
+          bun run build
         env:
           NODE_ENV: production
           VITE_COGNITO_USER_POOL_ID: ${{ steps.cognito.outputs.user_pool_id }}
@@ -629,6 +759,9 @@ jobs:
       - name: Verify build artifact
         working-directory: frontend/admin
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          fi
           bun run verify:bundle
           bun run verify:budget
         env:
@@ -654,42 +787,75 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [detect-changes, build-frontend-admin, deploy-infrastructure-dev]
-    environment: dev
+    environment: dev-site
     if: |
-      always() &&
+      always() && !cancelled() && needs.detect-changes.result == 'success' &&
       needs.detect-changes.outputs.deploy-frontend == 'true' &&
       needs.detect-changes.outputs.target-env == 'dev' &&
+        needs.detect-changes.outputs.github-env == 'dev-apply' &&
+        needs.detect-changes.outputs.site-github-env == 'dev-site' &&
+        github.ref == 'refs/heads/develop' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access)) &&
       needs.build-frontend-admin.result == 'success' &&
-      (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped')
+      ((needs.detect-changes.outputs.deploy-infrastructure == 'true' && needs.deploy-infrastructure-dev.result == 'success') ||
+         (needs.detect-changes.outputs.deploy-infrastructure == 'false' && needs.deploy-infrastructure-dev.result == 'skipped'))
     steps:
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - name: Checkout DEV authentication helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: GitHubActions-AdminDeploy-DEV
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/dev_oidc_auth.py
+            /scripts/rotate_dev_access.py
+
+      - name: Download Admin Site build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        with:
+          name: frontend-admin-build
+          path: admin-dist/
+
+      - name: Check downloaded site files before authentication
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          [[ -d admin-dist && ! -L admin-dist && -s admin-dist/index.html ]] || exit 1
+          unsafe=$(find admin-dist ! -type d \( ! -type f -o -perm -100 -o -perm -010 -o -perm -001 \) -print) || exit 1
+          [[ -z "$unsafe" ]] || exit 1
+
+      - name: Configure AWS credentials (OIDC)
+        id: dev-auth
+        env:
+          DEV_ROLE_ARN: ${{ secrets.AWS_DEV_SITE_ROLE_ARN }}
+          DEV_SITE_PURPOSE: admin-pub
+          TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
+          DEPLOY_ENV: ${{ needs.detect-changes.outputs.site-github-env }}
+        run: python3 -IS scripts/ci/dev_oidc_auth.py
 
       - name: Get deployment config from SSM
         id: config
         env:
           TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           ADMIN_BUCKET=$(aws ssm get-parameter --name "/serverless-blog/${TARGET_ENV}/storage/admin-site-bucket-name" --query "Parameter.Value" --output text)
           DIST_ID=$(aws ssm get-parameter --name "/serverless-blog/${TARGET_ENV}/cdn/distribution-id" --query "Parameter.Value" --output text)
+          echo "::add-mask::$ADMIN_BUCKET"
+          echo "::add-mask::$DIST_ID"
           echo "admin_bucket=$ADMIN_BUCKET" >> $GITHUB_OUTPUT
           echo "distribution_id=$DIST_ID" >> $GITHUB_OUTPUT
           echo "✓ Retrieved deployment config from SSM"
-
-      - name: Download Admin Site build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: frontend-admin-build
-          path: admin-dist/
 
       - name: Deploy Admin Site to S3
         env:
           ADMIN_BUCKET: ${{ steps.config.outputs.admin_bucket }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           # Admin files stored under /admin/ prefix to avoid CloudFront cache key collision
           echo "Deploying Admin Site to S3 (under /admin/ prefix)..."
           aws s3 sync admin-dist/ "s3://${ADMIN_BUCKET}/admin/" --delete
@@ -699,12 +865,21 @@ jobs:
         env:
           DISTRIBUTION_ID: ${{ steps.config.outputs.distribution_id }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           if [ -n "${DISTRIBUTION_ID}" ]; then
             aws cloudfront create-invalidation --distribution-id "${DISTRIBUTION_ID}" --paths "/admin/*"
             echo "✓ CloudFront cache invalidated for /admin/* (Distribution: ${DISTRIBUTION_ID})"
           else
             echo "⚠ CloudFront distribution ID not found in SSM, skipping invalidation"
           fi
+      - name: Remove DEV job credentials
+        if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
+
 
   # =======================================
   # Deploy Admin Site (PRD) - Requires Approval
@@ -786,12 +961,26 @@ jobs:
       revision: ${{ steps.revision.outputs.value }}
     # SSG build must run AFTER infrastructure is deployed because it fetches posts from the API
     needs: [detect-changes, deploy-infrastructure-dev, deploy-infrastructure-prd]
-    environment: ${{ needs.detect-changes.outputs.github-env }}
+    environment: ${{ needs.detect-changes.outputs.site-github-env }}
     if: |
       always() &&
       needs.detect-changes.outputs.deploy-astro == 'true' &&
-      (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
-      (needs.deploy-infrastructure-prd.result == 'success' || needs.deploy-infrastructure-prd.result == 'skipped')
+      ((!cancelled() && needs.detect-changes.result == 'success' &&
+        needs.detect-changes.outputs.target-env == 'dev' &&
+        needs.detect-changes.outputs.github-env == 'dev-apply' &&
+        needs.detect-changes.outputs.site-github-env == 'dev-site' &&
+        github.ref == 'refs/heads/develop' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access)) &&
+        ((needs.detect-changes.outputs.deploy-infrastructure == 'true' && needs.deploy-infrastructure-dev.result == 'success') ||
+         (needs.detect-changes.outputs.deploy-infrastructure == 'false' && needs.deploy-infrastructure-dev.result == 'skipped')) &&
+        needs.deploy-infrastructure-prd.result == 'skipped') ||
+       (needs.detect-changes.outputs.target-env == 'prd' &&
+        needs.detect-changes.outputs.github-env == 'prod' &&
+        needs.detect-changes.outputs.site-github-env == 'prod' &&
+        github.ref == 'refs/heads/main' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'prd')) &&
+        (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped') &&
+        (needs.deploy-infrastructure-prd.result == 'success' || needs.deploy-infrastructure-prd.result == 'skipped')))
     steps:
       - name: Checkout code
         # Pin to specific commit SHA for security (Requirement 9.8)
@@ -803,7 +992,58 @@ jobs:
         id: revision
         run: echo "value=r$(date +%s)-${GITHUB_SHA::12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
+      - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'dev'
+        # Pin to specific commit SHA for security (Requirement 9.8)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        with:
+          node-version: '22'
+
+      - name: Setup Bun + Install Dependencies (public-astro)
+        if: needs.detect-changes.outputs.target-env == 'dev'
+        # Pin to specific commit SHA for security (Requirement 9.8)
+        uses: $/.github/actions/setup-bun-deps
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        with:
+          working-directory: frontend/public-astro
+
+      - name: Cache public image transformations
+        if: needs.detect-changes.outputs.target-env == 'dev'
+        uses: $/.github/actions/cache-astro-images
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        with:
+          scope: ${{ needs.detect-changes.outputs.target-env }}
+
       - name: Configure AWS credentials (OIDC)
+        id: dev-auth
+        if: |
+          needs.detect-changes.outputs.target-env == 'dev' &&
+          needs.detect-changes.outputs.github-env == 'dev-apply' &&
+          needs.detect-changes.outputs.site-github-env == 'dev-site' &&
+          github.ref == 'refs/heads/develop' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access))
+        env:
+          DEV_ROLE_ARN: ${{ secrets.AWS_DEV_SITE_ROLE_ARN }}
+          DEV_SITE_PURPOSE: astro-build
+          TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
+          DEPLOY_ENV: ${{ needs.detect-changes.outputs.site-github-env }}
+        run: python3 -IS scripts/ci/dev_oidc_auth.py
+
+      - name: Configure AWS credentials (OIDC) (PRD)
+        id: prod-auth
+        if: |
+          needs.detect-changes.outputs.target-env == 'prd' &&
+          needs.detect-changes.outputs.github-env == 'prod' &&
+          needs.detect-changes.outputs.site-github-env == 'prod' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'prd'))
         # OIDC authentication for temporary credentials (Requirement 9.4)
         # Pin to specific commit SHA for security (Requirement 9.8)
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
@@ -812,30 +1052,51 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: GitHubActions-AstroBuild
 
+      - name: Require exactly the selected AWS session
+        if: needs.detect-changes.outputs.target-env == 'dev'
+        env:
+          TARGET: ${{ needs.detect-changes.outputs.target-env }}
+          DEV: ${{ steps.dev-auth.outcome }}
+          PROD: ${{ steps.prod-auth.outcome }}
+        run: |
+          case "$TARGET:$DEV:$PROD" in
+            dev:success:skipped) ;;
+            *) exit 1 ;;
+          esac
+
       - name: Get API URL from SSM
         id: api
         env:
           TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
         run: |
           # Retrieve API URL and mask sensitive values (Requirement 9.7)
-          API_URL=$(aws ssm get-parameter --name "/serverless-blog/${TARGET_ENV}/api/endpoint" --query "Parameter.Value" --output text 2>/dev/null || echo "/api")
+          if [[ "$TARGET_ENV" == dev ]]; then
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+            API_URL=$(aws ssm get-parameter --name "/serverless-blog/dev/api/endpoint" --query "Parameter.Value" --output text 2>/dev/null)
+            [[ "$API_URL" =~ ^https://[a-zA-Z0-9.-]+/api$ ]] || exit 1
+          else
+            API_URL=$(aws ssm get-parameter --name "/serverless-blog/${TARGET_ENV}/api/endpoint" --query "Parameter.Value" --output text 2>/dev/null || echo "/api")
+          fi
           echo "::add-mask::$API_URL"
           echo "api_url=$API_URL" >> $GITHUB_OUTPUT
           echo "✓ API URL retrieved from SSM"
 
       - name: Setup Node.js
+        if: needs.detect-changes.outputs.target-env == 'prd'
         # Pin to specific commit SHA for security (Requirement 9.8)
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '22'
 
       - name: Setup Bun + Install Dependencies (public-astro)
+        if: needs.detect-changes.outputs.target-env == 'prd'
         # Pin to specific commit SHA for security (Requirement 9.8)
         uses: $/.github/actions/setup-bun-deps
         with:
           working-directory: frontend/public-astro
 
       - name: Cache public image transformations
+        if: needs.detect-changes.outputs.target-env == 'prd'
         uses: $/.github/actions/cache-astro-images
         with:
           scope: ${{ needs.detect-changes.outputs.target-env }}
@@ -855,17 +1116,26 @@ jobs:
         working-directory: frontend/public-astro
         # Requirement 9.10: API_URL as environment variable
         run: |
+          if [[ "$TARGET_ENV" == dev ]]; then
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          fi
           echo "========================================="
           echo "Building Astro SSG"
           echo "========================================="
           # API fetching now shares the DEV environment gate. Keep credentials
           # local to this build step; never write them to artifacts or PUBLIC_*.
-          if [ "${TARGET_ENV}" = "dev" ] && [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$API_URL/posts?limit=1")" = "401" ]; then
+          if [ "${TARGET_ENV}" = "dev" ] && [ "$(unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE; curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$API_URL/posts?limit=1")" = "401" ]; then
             BASIC_AUTH_USERNAME=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/username" --with-decryption --query "Parameter.Value" --output text)
             BASIC_AUTH_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/password" --with-decryption --query "Parameter.Value" --output text)
             echo "::add-mask::$BASIC_AUTH_USERNAME"
             echo "::add-mask::$BASIC_AUTH_PASSWORD"
             export BASIC_AUTH_USERNAME BASIC_AUTH_PASSWORD
+          fi
+          if [ "$TARGET_ENV" = dev ]; then
+            if [[ -n "${AWS_SHARED_CREDENTIALS_FILE:-}${DEV_AUTH_SCOPE:-}" ]]; then
+              python3 -IS ../../scripts/ci/dev_oidc_auth.py --cleanup
+            fi
+            unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE DEV_AUTH_SCOPE
           fi
           bun run build
           echo "✓ Astro build complete"
@@ -882,9 +1152,20 @@ jobs:
           API_URL: ${{ steps.api.outputs.api_url }}
           SITE_URL: ${{ steps.site.outputs.url }}
 
+      - name: Remove DEV job credentials
+        if: always() && needs.detect-changes.outputs.target-env == 'dev'
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
+
       - name: Validate build output
         working-directory: frontend/public-astro
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          fi
           echo "Validating build output..."
 
           # Check required files exist
@@ -923,65 +1204,92 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [detect-changes, build-astro, deploy-infrastructure-dev]
-    environment: dev
+    environment: dev-site
     if: |
-      always() &&
+      always() && !cancelled() && needs.detect-changes.result == 'success' &&
       needs.detect-changes.outputs.deploy-astro == 'true' &&
       needs.detect-changes.outputs.target-env == 'dev' &&
+        needs.detect-changes.outputs.github-env == 'dev-apply' &&
+        needs.detect-changes.outputs.site-github-env == 'dev-site' &&
+        github.ref == 'refs/heads/develop' &&
+        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && !inputs.rotate_dev_access)) &&
       needs.build-astro.result == 'success' &&
-      (needs.deploy-infrastructure-dev.result == 'success' || needs.deploy-infrastructure-dev.result == 'skipped')
+      ((needs.detect-changes.outputs.deploy-infrastructure == 'true' && needs.deploy-infrastructure-dev.result == 'success') ||
+         (needs.detect-changes.outputs.deploy-infrastructure == 'false' && needs.deploy-infrastructure-dev.result == 'skipped'))
     steps:
       - name: Checkout code
         # Pin to specific commit SHA for security (Requirement 9.8)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         with:
           persist-credentials: false
-
-      - name: Configure AWS credentials (OIDC)
-        # OIDC authentication (Requirement 9.4)
-        # Pin to specific commit SHA (Requirement 9.8)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: GitHubActions-AstroDeploy-DEV
-
-      - name: Get deployment config from SSM
-        id: config
-        run: |
-          # Retrieve bucket and distribution IDs from SSM (Requirement 9.7: mask sensitive values)
-          PUBLIC_BUCKET=$(aws ssm get-parameter --name "/serverless-blog/dev/storage/public-site-bucket-name" --query "Parameter.Value" --output text)
-          echo "::add-mask::$PUBLIC_BUCKET"
-          echo "bucket=$PUBLIC_BUCKET" >> $GITHUB_OUTPUT
-
-          DIST_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/distribution-id" --query "Parameter.Value" --output text)
-          echo "distribution_id=$DIST_ID" >> $GITHUB_OUTPUT
-
-          KVS_ARN=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/release-kvs-arn" --query "Parameter.Value" --output text)
-          echo "kvs_arn=$KVS_ARN" >> $GITHUB_OUTPUT
-
-          PUBLIC_URL=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/public-url" --query "Parameter.Value" --output text)
-          echo "public_url=$PUBLIC_URL" >> "$GITHUB_OUTPUT"
-          echo "✓ Retrieved deployment config from SSM"
-
-      - name: Download Astro build artifact
-        # Pin to specific commit SHA (Requirement 9.8)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: astro-build
-          path: dist/
 
       - name: Setup Node.js
         # Pin to specific commit SHA (Requirement 9.8)
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         with:
           node-version: '22'
 
       - name: Setup Bun + Install Dependencies (deploy scripts)
         # Pin to specific commit SHA (Requirement 9.8)
         uses: $/.github/actions/setup-bun-deps
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         with:
           working-directory: scripts/deploy
+
+      - name: Download Astro build artifact
+        # Pin to specific commit SHA (Requirement 9.8)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        with:
+          name: astro-build
+          path: dist/
+
+      - name: Check downloaded site files before authentication
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          [[ -d dist && ! -L dist && -s dist/index.html ]] || exit 1
+          unsafe=$(find dist ! -type d \( ! -type f -o -perm -100 -o -perm -010 -o -perm -001 \) -print) || exit 1
+          [[ -z "$unsafe" ]] || exit 1
+
+      - name: Configure AWS credentials (OIDC)
+        id: dev-auth
+        env:
+          DEV_ROLE_ARN: ${{ secrets.AWS_DEV_SITE_ROLE_ARN }}
+          DEV_SITE_PURPOSE: astro-pub
+          TARGET_ENV: ${{ needs.detect-changes.outputs.target-env }}
+          DEPLOY_ENV: ${{ needs.detect-changes.outputs.site-github-env }}
+        run: python3 -IS scripts/ci/dev_oidc_auth.py
+
+      - name: Get deployment config from SSM
+        id: config
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          # Retrieve bucket and distribution IDs from SSM (Requirement 9.7: mask sensitive values)
+          PUBLIC_BUCKET=$(aws ssm get-parameter --name "/serverless-blog/dev/storage/public-site-bucket-name" --query "Parameter.Value" --output text)
+          echo "::add-mask::$PUBLIC_BUCKET"
+          echo "bucket=$PUBLIC_BUCKET" >> $GITHUB_OUTPUT
+
+          DIST_ID=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/distribution-id" --query "Parameter.Value" --output text)
+          echo "::add-mask::$DIST_ID"
+          echo "distribution_id=$DIST_ID" >> $GITHUB_OUTPUT
+
+          KVS_ARN=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/release-kvs-arn" --query "Parameter.Value" --output text)
+          echo "::add-mask::$KVS_ARN"
+          echo "kvs_arn=$KVS_ARN" >> $GITHUB_OUTPUT
+
+          PUBLIC_URL=$(aws ssm get-parameter --name "/serverless-blog/dev/cdn/public-url" --query "Parameter.Value" --output text)
+          echo "public_url=$PUBLIC_URL" >> "$GITHUB_OUTPUT"
+          echo "✓ Retrieved deployment config from SSM"
 
       - name: Deploy to S3 (Atomic Deployment)
         id: deploy
@@ -992,6 +1300,7 @@ jobs:
           PUBLIC_BUCKET: ${{ steps.config.outputs.bucket }}
           KVS_ARN: ${{ steps.config.outputs.kvs_arn }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           echo "========================================="
           echo "Deploying Astro SSG to DEV"
           echo "========================================="
@@ -1003,7 +1312,7 @@ jobs:
           # Keep the build-start revision when publishing the artifact.
           REVISION="${BUILD_REVISION}"
 
-          if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${PUBLIC_URL}/")" = "401" ]; then
+          if [ "$(unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE; curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${PUBLIC_URL}/")" = "401" ]; then
             SITE_VERIFY_BASIC_USER=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/username" --with-decryption --query "Parameter.Value" --output text)
             SITE_VERIFY_BASIC_PASSWORD=$(aws ssm get-parameter --name "/serverless-blog/dev/basic-auth/password" --with-decryption --query "Parameter.Value" --output text)
             echo "::add-mask::$SITE_VERIFY_BASIC_USER"
@@ -1020,6 +1329,7 @@ jobs:
             --site-url "${PUBLIC_URL}"
 
           # Require observable publication even if the publisher exits prematurely.
+          unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE
           node verify-public-manifest.mjs "${PUBLIC_URL}" "$REVISION"
 
           END_TIME=$(date +%s)
@@ -1040,6 +1350,7 @@ jobs:
         env:
           DISTRIBUTION_ID: ${{ steps.config.outputs.distribution_id }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           if [ -n "${DISTRIBUTION_ID}" ]; then
             echo "Creating CloudFront invalidation..."
             # For SSG, we invalidate common paths instead of /*
@@ -1051,11 +1362,20 @@ jobs:
             echo "⚠️ CloudFront distribution not found, skipping invalidation"
           fi
 
+      - name: Remove DEV job credentials
+        if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
+
       - name: Deployment Summary
         env:
           PUBLIC_BUCKET: ${{ steps.config.outputs.bucket }}
           DISTRIBUTION_ID: ${{ steps.config.outputs.distribution_id }}
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           echo "========================================="
           echo "✓ Astro SSG DEV Deployment Complete"
           echo "========================================="

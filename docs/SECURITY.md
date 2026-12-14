@@ -108,7 +108,7 @@
 
 1. **範囲を特定する**: CloudTrail で不審な API 呼び出しを確認し、CloudWatch Logs で `requestId` から追跡する
    （[structured-logging.md](./structured-logging.md)）。
-2. **隔離する**: GitHub の `AWS_ROLE_ARN` のロールと DEV 管理 E2E 専用ロール（`AWS_DEV_E2E_ROLE_ARN`、[dev-e2e-iam.md](./dev-e2e-iam.md)）の信頼ポリシーを無効にする。必要なら API Gateway のステージのスロットリングを 0 にする。
+2. **隔離する**: 影響範囲を確認し、DEV Plan と PRD（各環境の `AWS_ROLE_ARN`）、DEV インフラ（`AWS_DEV_APPLY_ROLE_ARN`）、DEV サイト（`AWS_DEV_SITE_ROLE_ARN`、[切替手順](./deployment.md#dev-の切替手順)）、DEV 管理 E2E 専用ロール（`AWS_DEV_E2E_ROLE_ARN`、[dev-e2e-iam.md](./dev-e2e-iam.md)）のうち該当する信頼ポリシーを無効にし、発行済みセッションも別途封じ込める。必要なら API Gateway のステージのスロットリングを 0 にする。
 3. **認証情報を失効させる**: Cognito ユーザーのセッションを取り消し、漏れた可能性のあるシークレット（SSM、GitHub Secrets）を更新する。
 4. **データを戻す**: DynamoDB は PITR、S3 はバージョニングから戻す。
 5. **記録する**: 原因と再発防止策を Issue に残す。

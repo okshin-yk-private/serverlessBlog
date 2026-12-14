@@ -104,6 +104,14 @@ describe('atomic release workflow contracts', () => {
             `
         curl() { printf '200'; }
         node() {
+          if [[ "$TARGET" == dev ]]; then
+            [[ -z "$ACTIONS_ID_TOKEN_REQUEST_TOKEN$ACTIONS_ID_TOKEN_REQUEST_URL" ]] || return 97
+            if [[ "$1" == "--import" ]]; then
+              [[ "$AWS_PROFILE" == fixture && "$AWS_SHARED_CREDENTIALS_FILE" == fixture ]] || return 96
+            else
+              [[ -z "$AWS_PROFILE$AWS_SHARED_CREDENTIALS_FILE" ]] || return 95
+            fi
+          fi
           if [ "$1" = "--import" ]; then return 0; fi
           [ "$1" = "verify-public-manifest.mjs" ] || return 99
           [ "$2" = "https://site.test" ] && [ "$3" = "r20-test" ] || return 98
@@ -115,7 +123,12 @@ describe('atomic release workflow contracts', () => {
           {
             encoding: 'utf8',
             env: {
-              ...process.env,
+              PATH: '/usr/bin:/bin',
+              TARGET: environment,
+              AWS_PROFILE: 'fixture',
+              AWS_SHARED_CREDENTIALS_FILE: 'fixture',
+              ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'fixture',
+              ACTIONS_ID_TOKEN_REQUEST_URL: 'fixture',
               VERIFIER_EXIT: verifierExit,
               BUILD_REVISION: 'r20-test',
               PUBLIC_URL: 'https://site.test',
