@@ -1306,8 +1306,13 @@ describe('DEV Plan and routine deployment separation', () => {
       );
       const list = job.steps!;
       const helpers = list.filter((s) => s.run?.includes('dev_oidc_auth.py'));
-      expect(helpers, id).toHaveLength(1);
+      expect(helpers, id).toHaveLength(id === 'build-astro' ? 3 : 2);
       const auth = helpers[0];
+      expect(auth.id).toBe('dev-auth');
+      for (const step of helpers.slice(1)) {
+        expect(step.run?.match(/dev_oidc_auth\.py/g)).toHaveLength(1);
+        expect(step.run).toContain('dev_oidc_auth.py --cleanup');
+      }
       expect(auth.run).toBe('python3 -IS scripts/ci/dev_oidc_auth.py');
       if (site) {
         expect(auth.env).toEqual({
@@ -1348,8 +1353,12 @@ describe('DEV Plan and routine deployment separation', () => {
           ? "always() && needs.detect-changes.outputs.target-env == 'dev'"
           : 'always()'
       );
-      expect(list[cleanup].run).toContain(
-        'rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"'
+      expect(list[cleanup].env).toEqual({
+        DEV_AUTH_SCOPE: '${{ steps.dev-auth.outputs.scope }}',
+      });
+      expect(list[cleanup].run?.trim()).toBe(
+        'unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL\n' +
+          'python3 -IS scripts/ci/dev_oidc_auth.py --cleanup'
       );
       if (!shared) {
         expect(auth.if).toBeUndefined();
@@ -1561,7 +1570,7 @@ describe('DEV site credential lifetime', () => {
         if (id === 'build-frontend-admin') expect(cleanup).toBeLessThan(build);
         else
           expect(steps[build].run).toMatch(
-            /rm -f -- .*dev-job-aws[/]credentials[\s\S]*unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE[\s\S]*bun run build/
+            /python3 -IS [^ ]+dev_oidc_auth\.py --cleanup[\s\S]*unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE DEV_AUTH_SCOPE[\s\S]*bun run build/
           );
         for (const index of [build, verify]) {
           expect(steps[index].run).toMatch(

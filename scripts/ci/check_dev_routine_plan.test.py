@@ -5,7 +5,6 @@ import copy
 import hashlib
 import json
 from pathlib import Path
-import re
 import runpy
 import shutil
 import subprocess
@@ -106,18 +105,46 @@ def workspace(root):
     for script in ("deploy_passkey_infrastructure.sh", "ci/check_backup_plan.py",
                    "ci/summarize_plan.py", "ci/check_dev_routine_plan.py"):
         shutil.copyfile(ROOT / "scripts" / script, root / "scripts" / script)
-    rotation = (ROOT / "scripts/rotate_dev_access.py").read_text()
+    # Run the original CLIs, including argument parsing and all guards. Only
+    # substitute fixture constants in memory, never persist a rewritten source.
+    (root / "original").symlink_to(ROOT / "scripts", target_is_directory=True)
     (root / "scripts/rotate_dev_access.py").write_text(
-        re.sub(r'^DEV_ACCOUNT = "[0-9]{12}"$', f'DEV_ACCOUNT = "{ACCOUNT}"', rotation, flags=re.M))
-    mfa = (ROOT / "scripts/configure_passkey_mfa.py").read_text()
-    (root / "scripts/configure_passkey_mfa.py").write_text(
-        re.sub(r"^RP_IDS = .*", "RP_IDS = {'dev': 'dev.test', 'prd': 'prd.test'}", mfa, flags=re.M))
+        f'DEV_ACCOUNT = "{ACCOUNT}"\n' + textwrap.dedent("""
+            from pathlib import Path
+            import runpy
+
+            script = Path(__file__).parents[1] / "original/rotate_dev_access.py"
+            main = runpy.run_path(str(script))["main"]
+            main.__globals__["DEV_ACCOUNT"] = DEV_ACCOUNT
+            main()
+        """))
+    (root / "scripts/configure_passkey_mfa.py").write_text(textwrap.dedent("""
+        import argparse
+        from pathlib import Path
+        import runpy
+        import sys
+
+        # The CLI has no main() function. Set fixture RP IDs immediately
+        # before the real parser runs, retaining the environment choices.
+        parse_args = argparse.ArgumentParser.parse_args
+        def parse_fixture_args(parser, *args, **kwargs):
+            sys.modules["__main__"].RP_IDS.update(dev="dev.test", prd="prd.test")
+            return parse_args(parser, *args, **kwargs)
+
+        argparse.ArgumentParser.parse_args = parse_fixture_args
+        script = Path(__file__).parents[1] / "original/configure_passkey_mfa.py"
+        runpy.run_path(str(script), run_name="__main__")
+    """))
 
     (root / "bin/python3").symlink_to(sys.executable)
     commands = {
         "terraform": r'''
           case "$1" in
-            plan) touch tfplan.binary; exit 2 ;;
+            plan)
+              touch tfplan.binary
+              printf "%s" "$DIAGNOSTIC"
+              printf "%s" "$DIAGNOSTIC" >&2
+              exit "${PLAN_EXIT:-2}" ;;
             show) cat "$FIXTURE"; exit ;;
           esac
           case "$2" in
@@ -276,7 +303,7 @@ class Routine(unittest.TestCase):
         script = textwrap.dedent(shell.split("        run: |\n")[1].split("\n      - name:")[0])
         cwd = self.root / "terraform/environments/dev"
         env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
-               "GITHUB_OUTPUT": str(self.root / "outputs"), "SCENARIO": "ci",
+               "GITHUB_OUTPUT": str(self.root / "outputs"), "SCENARIO": "ci", "DIAGNOSTIC": CANARY,
                "FIXTURE": str(self.root / "fixture"), "LOG": str(self.root / "calls")}
         for case, doc in examples():
             if case not in ("normal", "mixed", "backup", "backup-code", "all-code", "backup-role"):
@@ -290,6 +317,71 @@ class Routine(unittest.TestCase):
             self.assertEqual(result.returncode == 0, case != "backup")
             self.assertEqual(summary.exists(), case != "backup")
             self.assertEqual("::warning::" in result.stdout, case in ("mixed", "backup-role"))
+
+    def test_ci_diagnostics_and_cleanup(self):
+        ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
+        job = ci.split("  terraform-plan-dev:\n")[1].split("  terraform-plan-prd:\n")[0]
+        script = textwrap.dedent(job.split("      - name: Terraform Plan\n")[1]
+                                 .split("        run: |\n")[1].split("\n      - name:")[0])
+        cleanup = job.split("      - name: Remove raw plan files\n")[1].split("        run: ")[1].splitlines()[0]
+        cwd = self.root / "terraform/environments/dev"
+        summary = cwd / "tfplan-summary.md"
+        outputs = self.root / "outputs"
+        fixture = self.root / "fixture"
+        fixture.write_text(json.dumps(plan()))
+        (cwd / "tfplan.json").unlink(missing_ok=True)
+        for code, message, category in [
+            (1, "AccessDeniedException", "permission"),
+            (3, "Error acquiring the state lock: AccessDenied", "lock"),
+            (4, "Error releasing the state lock", "lock"),
+            (7, "Invalid value for input variable", "input"),
+            (8, "TLS handshake timeout", "network"),
+            (42, "unknown", "other"),
+            (0, "UnauthorizedOperation", None),
+            (2, "connection refused", None),
+        ]:
+            with self.subTest(code=code):
+                summary.unlink(missing_ok=True)
+                outputs.unlink(missing_ok=True)
+                hostile = f"{message}\n::warning::{CANARY}\r\x1b[31m\nvalue={CANARY}\n" + CANARY * 5000
+                env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
+                       "GITHUB_OUTPUT": str(outputs), "FIXTURE": str(fixture), "SCENARIO": "ci",
+                       "DIAGNOSTIC": hostile, "PLAN_EXIT": str(code)}
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
+                                        env=env, capture_output=True, text=True, timeout=15)
+                self.assertFalse((cwd / "tfplan_output.txt").exists())
+                self.assertEqual(result.returncode, code if category else 0)
+                self.assertEqual(result.stderr, "")
+                if category:
+                    self.assertEqual(result.stdout, f"Terraform plan failed. Diagnostic category: {category}\n")
+                    self.assertFalse(summary.exists() or outputs.exists() or (cwd / "tfplan.json").exists())
+                else:
+                    self.assertEqual(result.stdout, summary.read_text())
+                    self.assertNotIn(CANARY, result.stdout)
+                    self.assertEqual(outputs.read_text(), f"exitcode={code}\n")
+                subprocess.run(["bash", "-e", "-c", cleanup], cwd=cwd, env=env,
+                               check=True, capture_output=True, timeout=5)
+                for name in ("tfplan.binary", "tfplan.json", "tfplan_output.txt"):
+                    self.assertFalse((cwd / name).exists())
+
+    def test_ci_broken_classifier_cannot_publish_or_turn_failure_into_success(self):
+        ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
+        job = ci.split("  terraform-plan-dev:\n")[1].split("  terraform-plan-prd:\n")[0]
+        script = textwrap.dedent(job.split("      - name: Terraform Plan\n")[1]
+                                 .split("        run: |\n")[1].split("\n      - name:")[0])
+        cwd = self.root / "terraform/environments/dev"
+        summary = cwd / "tfplan-summary.md"
+        summary.unlink(missing_ok=True)
+        for code in (0, 1, 2, 23):
+            for status in (0, 1):
+                env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "PLAN_EXIT": str(code),
+                       "DIAGNOSTIC": CANARY, "CLASSIFIER": str(status)}
+                broken = "awk() { cat; echo ::warning::INVALID; return \"$CLASSIFIER\"; }\n"
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", broken + script],
+                                        cwd=cwd, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1 if code in (0, 2) else code)
+                self.assertEqual(result.stdout, "Terraform plan failed. Diagnostic category: other\n")
+                self.assertFalse(result.stderr or summary.exists())
 
     def test_all_function_names_and_hashes(self):
         doc = plan()

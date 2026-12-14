@@ -883,6 +883,7 @@ jobs:
           terraform-wrapper: 'false'
 
       - name: Configure AWS credentials (OIDC)
+        id: dev-auth
         env:
           DEV_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
         run: python3 -IS scripts/ci/dev_oidc_auth.py
@@ -920,20 +921,46 @@ jobs:
           if [ -n "${RUNNER_TEMP:-}" ] && [ -f "${RUNNER_TEMP}/tf-plan-secrets.env" ]; then
             . "${RUNNER_TEMP}/tf-plan-secrets.env"
           fi
+          # Stream both channels into a fixed classifier. Never retain or
+          # echo diagnostics. Bash must preserve Terraform's detailed exit code.
+          umask 077
           exitcode=0
-          terraform plan -out=tfplan.binary -lock-timeout=5m -detailed-exitcode -no-color > tfplan_output.txt 2>&1 || exitcode=$?
+          category=$(
+            terraform plan -out=tfplan.binary -lock-timeout=5m -detailed-exitcode -no-color 2>&1 |
+              LC_ALL=C awk '
+                /AccessDenied|UnauthorizedOperation|not authorized to perform|PermissionDenied/ { permission = 1 }
+                /Error acquiring the state lock|Error releasing the state lock|Error locking state/ { lock = 1 }
+                /Invalid value for input variable|No value for required variable|Invalid function argument/ { input = 1 }
+                /no such host|connection refused|i\/o timeout|TLS handshake timeout/ { network = 1 }
+                END {
+                  if (lock) print "lock"
+                  else if (permission) print "permission"
+                  else if (input) print "input"
+                  else if (network) print "network"
+                  else print "other"
+                }' 2>/dev/null
+            statuses=("${PIPESTATUS[@]}")
+            if (( statuses[1] != 0 && (statuses[0] == 0 || statuses[0] == 2) )); then
+              exit 1
+            fi
+            exit "${statuses[0]}"
+          ) || exitcode=$?
+          case "$category" in
+            permission|lock|input|network|other) ;;
+            *) category=other; case "$exitcode" in 0|2) exitcode=1 ;; esac ;;
+          esac
           if [ "$exitcode" != 0 ] && [ "$exitcode" != 2 ]; then
-            echo "Terraform plan failed (exit $exitcode). Raw diagnostics are not published."
-            exit 1
+            echo "Terraform plan failed. Diagnostic category: $category"
+            exit "$exitcode"
           fi
-          terraform show -json tfplan.binary > tfplan.json 2>> tfplan_output.txt
-          if ! python3 ../../../scripts/ci/check_backup_plan.py < tfplan.json >> tfplan_output.txt 2>&1; then
+          terraform show -json tfplan.binary > tfplan.json 2>/dev/null
+          if ! python3 ../../../scripts/ci/check_backup_plan.py < tfplan.json >/dev/null 2>&1; then
             echo "Backup protection rejected the plan. No summary will be published."
             exit 1
           fi
           # Advisory only. Keep the Plan and summary available for maintenance
           # reviews. Deploy independently checks its own saved binary.
-          if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py < tfplan.json >> tfplan_output.txt 2>&1; then
+          if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py < tfplan.json >/dev/null 2>&1; then
             echo "::warning::DEV routine deployment not confirmed. Review before merging."
           fi
           python3 ../../../scripts/ci/summarize_plan.py < tfplan.json > tfplan-summary.md
@@ -942,13 +969,11 @@ jobs:
 
       - name: Remove DEV job credentials
         if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
         run: |
-          if [[ "${AWS_SHARED_CREDENTIALS_FILE:-}" == "$RUNNER_TEMP/dev-job-aws/credentials" ]]; then
-            rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
-            rmdir -- "$RUNNER_TEMP/dev-job-aws"
-            echo "AWS_PROFILE=" >> "$GITHUB_ENV"
-            echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
-          fi
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
       - name: Upload Plan Summary
         if: steps.plan.outcome == 'success'

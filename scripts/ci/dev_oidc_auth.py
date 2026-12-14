@@ -2,11 +2,15 @@
 """GitHub-hosted DEV Plan and Deploy jobs only. Never use the default AWS chain."""
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -181,35 +185,134 @@ def assume(arn, session, token, subject, principal):
     return user, values
 
 
+PROFILE_DIR = "dev-job-aws"
+# Keep the default config and instance metadata disabled after revocation.
+PROFILE_VARS = ("AWS_PROFILE", "AWS_SHARED_CREDENTIALS_FILE", "DEV_AUTH_SCOPE")
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def runner_temp(env):
+    raw = env["RUNNER_TEMP"]
+    require(re.fullmatch(r"/[a-zA-Z0-9_./-]+", raw))
+    path = Path(raw)
+    require(path != Path("/") and str(path.resolve(strict=True)) == raw and path.is_dir())
+    return path
+
+
+def append_command(env, key, text):
+    # Runner command files are outside the profile and must not be links.
+    path = Path(env[key])
+    root = runner_temp(env)
+    require(path.is_relative_to(root) and not path.is_relative_to(root / PROFILE_DIR))
+    require(path.resolve(strict=True) == path)
+    with os.fdopen(os.open(path, os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW), "a", encoding="utf8") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        f.write(text)
+
+
+@contextmanager
+def directory_fd(path, parent=None):
+    fd = os.open(path, DIRECTORY, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def scope_for(env, info, nonce):
+    # Bind the auth step output to this job, attempt and actual directory.
+    job = env["GITHUB_JOB"]
+    require(job in JOBS)
+    return digest(f"{job}:{env['GITHUB_RUN_ID']}:{env['GITHUB_RUN_ATTEMPT']}:"
+                  f"{info.st_dev}:{info.st_ino}:{nonce}")
+
+
+def erase(parent, fd):
+    # Remove the profile first, even if a CLI left unexpected files. All
+    # descendant operations are relative to the opened directory, never HOME.
+    require(shutil.rmtree.avoids_symlink_attacks)
+    try:
+        os.unlink("credentials", dir_fd=fd)
+    except FileNotFoundError:
+        pass
+    # Preserve the ownership marker until all other entries are gone so
+    # always() can retry a partially failed in-step cleanup.
+    for name in sorted(os.listdir(fd), key=lambda entry: entry.startswith(".owner-")):
+        if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            shutil.rmtree(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+    require(os.path.samestat(os.fstat(fd), os.stat(PROFILE_DIR, dir_fd=parent, follow_symlinks=False)))
+    os.rmdir(PROFILE_DIR, dir_fd=parent)
+
+
+def cleanup(env):
+    try:
+        scope = env.get("DEV_AUTH_SCOPE", "")
+        profile = env.get("AWS_SHARED_CREDENTIALS_FILE", "")
+        if not scope:
+            # No profile was issued (e.g. checkout or OIDC failed).
+            require(not profile and not env.get("AWS_PROFILE"))
+            return
+        require(re.fullmatch("[0-9a-f]{32}:[0-9a-f]{64}", scope))
+        nonce, binding = scope.split(":")
+        root = runner_temp(env)
+        with directory_fd(root) as parent:
+            if not os.path.lexists(root / PROFILE_DIR):
+                # Astro already removed its profile before building.
+                require(not profile and not env.get("AWS_PROFILE"))
+                return
+            with directory_fd(PROFILE_DIR, parent) as fd:
+                require(binding == scope_for(env, os.fstat(fd), nonce))
+                marker = os.stat(".owner-" + nonce, dir_fd=fd, follow_symlinks=False)
+                require(stat.S_ISREG(marker.st_mode) and marker.st_nlink == 1)
+                erase(parent, fd)
+                # A substituted reference never selects a deletion target.
+                require(profile == str(root / PROFILE_DIR / "credentials"))
+    finally:
+        append_command(env, "GITHUB_ENV", "".join(f"{name}=\n" for name in PROFILE_VARS))
+
+
 def verify_and_publish(env, directory, account, principal, user, values):
-    # Use the same closed profile as the CLI, Terraform and JS SDK consumers.
     target = directory / "credentials"
     settings = {
         "AWS_PROFILE": "dev-job", "AWS_SHARED_CREDENTIALS_FILE": str(target),
         "AWS_CONFIG_FILE": "/dev/null", "AWS_EC2_METADATA_DISABLED": "true",
         "AWS_DEFAULT_REGION": REGION,
     }
-    directory.mkdir(mode=0o700)
-    try:
-        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            f.write("[dev-job]\n")
-            for key, value in values.items():
-                f.write(f"{key} = {value}\n")
-        result = subprocess.run(
-            ["aws", "sts", "get-caller-identity", "--region", REGION, "--endpoint-url", ENDPOINT,
-             "--output", "json", "--no-cli-pager"],
-            env={"PATH": env["PATH"], "HOME": str(directory), **settings},
-            timeout=30, check=True, capture_output=True,
-        )
-        identity = json.loads(result.stdout, object_pairs_hook=unique)
-        require(identity == {"Account": account, "Arn": principal, "UserId": user})
-        with open(env["GITHUB_ENV"], "a", encoding="utf8") as f:
-            for key, value in settings.items():
-                f.write(f"{key}={value}\n")
-    except BaseException:
-        target.unlink(missing_ok=True)
-        directory.rmdir()
-        raise
+    with directory_fd(directory.parent) as parent:
+        os.mkdir(PROFILE_DIR, mode=0o700, dir_fd=parent)
+        with directory_fd(PROFILE_DIR, parent) as fd:
+            try:
+                nonce = secrets.token_hex(16)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                os.close(os.open(".owner-" + nonce, flags, 0o600, dir_fd=fd))
+                scope = nonce + ":" + scope_for(env, os.fstat(fd), nonce)
+                append_command(env, "GITHUB_OUTPUT", f"scope={scope}\n")
+                with os.fdopen(os.open("credentials", flags, 0o600, dir_fd=fd), "w") as f:
+                    f.write("[dev-job]\n")
+                    for key, value in values.items():
+                        f.write(f"{key} = {value}\n")
+                # The CLI can populate HOME even for GetCallerIdentity. Dispose
+                # of that separate tree immediately, before publishing anything.
+                os.mkdir("cli-home", mode=0o700, dir_fd=fd)
+                result = subprocess.run(
+                    ["aws", "sts", "get-caller-identity", "--region", REGION,
+                     "--endpoint-url", ENDPOINT, "--output", "json", "--no-cli-pager"],
+                    env={"PATH": env["PATH"], "HOME": str(directory / "cli-home"), **settings},
+                    timeout=30, check=True, capture_output=True,
+                )
+                shutil.rmtree("cli-home", dir_fd=fd)
+                identity = json.loads(result.stdout, object_pairs_hook=unique)
+                require(identity == {"Account": account, "Arn": principal, "UserId": user})
+                if env["GITHUB_JOB"] == "build-astro":
+                    # Also revoke within this DEV build, before starting Bun.
+                    settings["DEV_AUTH_SCOPE"] = scope
+                append_command(env, "GITHUB_ENV", "".join(f"{k}={v}\n" for k, v in settings.items()))
+            except BaseException:
+                erase(parent, fd)
+                raise
 
 
 def authenticate(env):
@@ -220,9 +323,7 @@ def authenticate(env):
             require(key == "AWS_DEFAULT_REGION" and value == REGION)
         require(key not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "BOTO_CONFIG",
                             "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "SSLKEYLOGFILE"})
-    temp = env["RUNNER_TEMP"]
-    require(re.fullmatch(r"/[a-zA-Z0-9_./-]+", temp) and ".." not in Path(temp).parts)
-    directory = Path(temp) / "dev-job-aws"
+    directory = runner_temp(env) / PROFILE_DIR
     require(not os.path.lexists(directory))
     session, expected = context(env)
     account, name, arn = role(env)
@@ -232,14 +333,18 @@ def authenticate(env):
     verify_and_publish(env, directory, account, principal, user, values)
 
 
-def main():
+def main(args=()):
     try:
-        authenticate(os.environ)
+        if args == ["--cleanup"]:
+            cleanup(os.environ)
+        else:
+            require(not args)
+            authenticate(os.environ)
     except Exception:
-        print("DEV OIDC authentication failed", file=sys.stderr)
+        print("DEV profile cleanup failed" if args else "DEV OIDC authentication failed", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

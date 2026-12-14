@@ -472,13 +472,11 @@ jobs:
 
       - name: Remove DEV job credentials
         if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
         run: |
-          if [[ "${AWS_SHARED_CREDENTIALS_FILE:-}" == "$RUNNER_TEMP/dev-job-aws/credentials" ]]; then
-            rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
-            rmdir -- "$RUNNER_TEMP/dev-job-aws"
-            echo "AWS_PROFILE=" >> "$GITHUB_ENV"
-            echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
-          fi
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
       - name: Deployment Summary
         env:
@@ -711,13 +709,11 @@ jobs:
 
       - name: Remove DEV job credentials
         if: always() && needs.detect-changes.outputs.target-env == 'dev'
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
         run: |
-          if [[ "${AWS_SHARED_CREDENTIALS_FILE:-}" == "$RUNNER_TEMP/dev-job-aws/credentials" ]]; then
-            rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
-            rmdir -- "$RUNNER_TEMP/dev-job-aws"
-            echo "AWS_PROFILE=" >> "$GITHUB_ENV"
-            echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
-          fi
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
       - name: Setup Node.js
         if: needs.detect-changes.outputs.target-env == 'prd'
@@ -878,13 +874,11 @@ jobs:
           fi
       - name: Remove DEV job credentials
         if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
         run: |
-          if [[ "${AWS_SHARED_CREDENTIALS_FILE:-}" == "$RUNNER_TEMP/dev-job-aws/credentials" ]]; then
-            rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
-            rmdir -- "$RUNNER_TEMP/dev-job-aws"
-            echo "AWS_PROFILE=" >> "$GITHUB_ENV"
-            echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
-          fi
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
 
   # =======================================
@@ -1138,10 +1132,10 @@ jobs:
             export BASIC_AUTH_USERNAME BASIC_AUTH_PASSWORD
           fi
           if [ "$TARGET_ENV" = dev ]; then
-            if [ -n "${AWS_SHARED_CREDENTIALS_FILE:-}" ]; then
-              rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
+            if [[ -n "${AWS_SHARED_CREDENTIALS_FILE:-}${DEV_AUTH_SCOPE:-}" ]]; then
+              python3 -IS ../../scripts/ci/dev_oidc_auth.py --cleanup
             fi
-            unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE
+            unset AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE DEV_AUTH_SCOPE
           fi
           bun run build
           echo "✓ Astro build complete"
@@ -1160,13 +1154,11 @@ jobs:
 
       - name: Remove DEV job credentials
         if: always() && needs.detect-changes.outputs.target-env == 'dev'
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
         run: |
-          if [[ "${AWS_SHARED_CREDENTIALS_FILE:-}" == "$RUNNER_TEMP/dev-job-aws/credentials" ]]; then
-            rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
-            rmdir -- "$RUNNER_TEMP/dev-job-aws"
-            echo "AWS_PROFILE=" >> "$GITHUB_ENV"
-            echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
-          fi
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
       - name: Validate build output
         working-directory: frontend/public-astro
@@ -1372,13 +1364,11 @@ jobs:
 
       - name: Remove DEV job credentials
         if: always()
+        env:
+          DEV_AUTH_SCOPE: ${{ steps.dev-auth.outputs.scope }}
         run: |
-          if [[ "${AWS_SHARED_CREDENTIALS_FILE:-}" == "$RUNNER_TEMP/dev-job-aws/credentials" ]]; then
-            rm -f -- "$RUNNER_TEMP/dev-job-aws/credentials"
-            rmdir -- "$RUNNER_TEMP/dev-job-aws"
-            echo "AWS_PROFILE=" >> "$GITHUB_ENV"
-            echo "AWS_SHARED_CREDENTIALS_FILE=" >> "$GITHUB_ENV"
-          fi
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          python3 -IS scripts/ci/dev_oidc_auth.py --cleanup
 
       - name: Deployment Summary
         env:
