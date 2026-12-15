@@ -428,10 +428,10 @@ jobs:
           # Routine releases must not bootstrap MFA or attempt SMS/IAM
           # recovery. Validate the existing client before any deployment.
           for inspection in --inspect-tier --inspect-mfa; do
-            decision=$(python3 ../../../scripts/configure_passkey_mfa.py --environment dev "$inspection")
+            decision=$(python3 ../../../scripts/configure_passkey_mfa.py --environment dev "$inspection" 2>/dev/null)
             [[ "$decision" == false ]] || exit 1
           done
-          python3 -IS ../../../scripts/configure_passkey_mfa.py --environment dev --check-only >/dev/null
+          python3 -IS ../../../scripts/configure_passkey_mfa.py --environment dev --check-only >/dev/null 2>&1
           terraform() {
             [[ "$1" == "-chdir=$GITHUB_WORKSPACE/terraform/environments/dev" ]] || return 1
             case "$2" in
@@ -441,10 +441,30 @@ jobs:
               show) ;;
               apply)
                 [[ $# == 5 && "$5" == */plan ]] || return 1
-                # Inspect the same binary the next command will apply. Route
-                # preparation belongs only to a separately reviewed edge change.
-                command terraform "$1" show -json "$5" |
-                  python3 -IS "$GITHUB_WORKSPACE/scripts/ci/check_dev_routine_plan.py" || return 1 ;;
+                # FD 3 carries fixed events/counts only. Keep both Terraform
+                # streams private, including partial JSON from a failed show.
+                # PLAN_DIR belongs to the child script's EXIT cleanup.
+                [[ "$5" == "$PLAN_DIR/plan" && "$3" == -lock-timeout=10m && "$4" == -auto-approve ]] || return 1
+                if ! command terraform "$1" show -json "$5" 3>&- >"$PLAN_DIR/recheck.json"; then
+                  echo 'DEV re-show failed' >&3
+                  return 1
+                fi
+                echo 'DEV re-show succeeded' >&3 || return 1
+                if ! python3 -IS "$GITHUB_WORKSPACE/scripts/ci/check_dev_routine_plan.py" --diagnostics <"$PLAN_DIR/recheck.json" >&3 3>&-; then
+                  echo 'DEV routine gate failed' >&3
+                  return 1
+                fi
+                echo 'DEV routine gate succeeded' >&3 || return 1
+                rm -f "$PLAN_DIR/recheck.json" || return 1
+                echo 'DEV apply command starting' >&3 || return 1
+                if command terraform "$@" 3>&-; then
+                  echo 'DEV apply command succeeded' >&3
+                else
+                  local rc=$?
+                  echo 'DEV apply command failed' >&3
+                  return "$rc"
+                fi
+                return ;;
               *) return 1 ;;
             esac
             command terraform "$@"
@@ -452,7 +472,7 @@ jobs:
           export -f terraform
           # Stop if the child shell cannot import the saved-plan check.
           bash -c '[[ $(type -t terraform) == function ]]'
-          bash ../../../scripts/deploy_passkey_infrastructure.sh dev
+          DEV_ROUTINE_APPLY=true bash ../../../scripts/deploy_passkey_infrastructure.sh dev
           echo "✓ DEV deployment complete"
 
       - name: Verify old DEV credentials are rejected

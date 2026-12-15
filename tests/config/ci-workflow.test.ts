@@ -115,13 +115,56 @@ describe('CI aggregate executes the workflow shell', () => {
     );
   });
 
+  test('DEV routine jobs and positive step evidence are mandatory', () => {
+    const selected = "needs.setup-labels.outputs.dev-routine == 'true'";
+    const evidence =
+      "needs.terraform-build-lambdas.outputs.verified == 'true' && needs.terraform-plan-dev.outputs.routine-passed == 'true' && (needs.terraform-plan-dev.outputs.plan-exitcode == '0' || needs.terraform-plan-dev.outputs.plan-exitcode == '2')";
+    const success: Record<string, string> = {
+      [selected]: 'true',
+      [evidence]: 'true',
+      'needs.terraform-fmt.outputs.fmt-outcome': 'success',
+      'needs.terraform-validate-dev.outputs.validated': 'success',
+    };
+    for (const name of [
+      'terraform-fmt',
+      'terraform-build-lambdas',
+      'terraform-validate-dev',
+      'terraform-plan-dev',
+    ]) {
+      const required = gate
+        .split(`needs.${name}.result }}" "\${{ `)[1]
+        .split(' }}')[0];
+      expect(required).toContain(selected);
+      success[required] = 'true';
+      for (const result of ['failure', 'skipped', 'cancelled', '']) {
+        expect(runGate({ ...success, [`needs.${name}.result`]: result })).toBe(
+          1
+        );
+      }
+    }
+    expect(runGate(success)).toBe(0);
+    for (const key of [
+      evidence,
+      'needs.terraform-fmt.outputs.fmt-outcome',
+      'needs.terraform-validate-dev.outputs.validated',
+    ]) {
+      expect(runGate({ ...success, [key]: '' })).toBe(1);
+    }
+    expect(
+      runGate({
+        "needs.setup-labels.outputs.dev-routine != 'true' && needs.setup-labels.outputs.dev-routine != 'false'":
+          'true',
+      })
+    ).toBe(1);
+  });
+
   test('optional failures are never accepted', () => {
     expect(runGate({ 'needs.terraform-plan-prd.result': 'failure' })).toBe(1);
   });
 
   test('fork Terraform PRs may skip plan while same-repo PRs and merge_group require it', () => {
     const devPlanExpr =
-      "needs.setup-labels.outputs.has-terraform == 'true' && needs.setup-labels.outputs.base-ref == 'develop' && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository)";
+      "(needs.setup-labels.outputs.has-terraform == 'true' || needs.setup-labels.outputs.dev-routine == 'true') && needs.setup-labels.outputs.base-ref == 'develop' && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository)";
     const prdPlanExpr =
       "needs.setup-labels.outputs.has-terraform == 'true' && needs.setup-labels.outputs.base-ref == 'main' && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository)";
 

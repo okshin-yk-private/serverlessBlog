@@ -177,7 +177,9 @@ IAM の trust と権限を分離して初めて、サイト環境のトークン
 
 ### DEV の定常適用範囲
 
-- PR と merge queue の DEV Plan は `scripts/ci/check_dev_routine_plan.py` を早期検査として使う。範囲外や判定不能なら警告を出し、従来の保全検査と要約を維持する。Plan が成功しても定常配信できるとは限らない。警告を確認した場合は統合前に保守担当と調整する。
+- 同一リポジトリの develop 向け PR と merge queue で、`go-functions/**` または `scripts/ci/check_dev_routine_plan.py` を変更すると、フォーマット検査、Lambda 全体のビルドまたは完全一致キャッシュの復元と検証、DEV Validate、DEV Plan、定常判定が必須になる。判定コードの変更でも現在の Go 一式を使うため、直近の配信失敗で残った変更も state と比較できる。判定拒否・判定不能・必須結果欠落時は統合を止める。Go 単独でも Plan の待ち時間と実行費用が増える。fork の PR に DEV の資格情報は渡さない。
+- これらのパスを含まない Terraform 保守変更などの DEV Plan は従来どおり定常判定の警告と保全検査・要約を残す。警告時は統合前に保守担当と調整する。CI の成功だけでは統合後の権限・ロック・最新の状態での適用成功を保証できない。
+- DEV の CloudFront 配信は API ステージに加え、呼出権限、キーの関連付け、メソッド設定、レスポンス、ログ権限が揃うまで待つ。CodeBuild プロジェクトは配信 URL と KVS、監視は関数名とステージを参照する。これにより Go コードだけの変更で、別用途のアーカイブやアカウント情報の読取を適用時まで延期しない。
 - DEV の Apply はまずティア・MFA を検査し、`configure_passkey_mfa.py --environment dev --check-only` で既存のパスキー、サインイン方式、アプリクライアントも確認する。段階適用スクリプトによる保全・E2E・MFA の検査と適用後の再確認を残す。実際に適用する保存 plan を直前にもう一度 JSON に変換し、同じ検査を必須とする。判定不能なら全件を停止する。CI の plan は再利用しない。
 - 許容するのは変更なし、列挙したデータソースの読取と、東京リージョンの既存 DEV Lambda 17件（アプリ16件とバックアップ用 `module.content_backup.aws_lambda_function.export`）の純粋なコード更新だけ。単独でも、共通 Go 入力の更新で17件が同時に変わる場合でも、同じ保存計画の全件を検査する。
 - アドレス、AWS provider、DEV アカウント、関数識別子、実行ロール、ZIP のパス、`source_code_hash` と適用直前のファイルの SHA-256 を照合する。差分はハッシュと限定した provider 計算属性の未確定値だけを許す。実行ロール、環境変数、タグ、設定、他リソース、外部 DNS、移動・取込・置換、ドリフトの変更が混在する場合は適用前に全件停止する。`-target` で一部を適用して完了扱いにしない。
@@ -206,7 +208,9 @@ IAM の trust と権限を分離して初めて、サイト環境のトークン
 
 `Terraform Apply` ステップの `terraform-deploy-phase` ログには工程名（`phase`）、経過ミリ秒（`durationMs`）、成否（`status`）を出力する。DEV の SMS 復旧は `sms-recovery-*`、必要時の Cognito ティア変更は `tier-upgrade-*`、本適用は `final-*` で区別する。MFA の設定・再確認も個別に記録する。
 
-`*-show` は段階適用スクリプトが保存した plan ごとに1回行う `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。DEV の定常配信では追加の show と定常範囲の検査も apply 時間に含む。検査で失敗した場合も final-apply が失敗と記録されるため、記録だけでは変更開始を判定できない。
+`*-show` は段階適用スクリプトが保存した plan ごとに1回行う `terraform show -json` の所要時間。出力には平文の認証情報が含まれ得るため、権限 `0700` の一時ディレクトリ内に `0600` で保存する。`*-backup-check`、`*-mfa-check`、必要時の `final-rotation-capture`、`*-summary` は同じ JSON を読み込む。JSON は apply 前に削除し、失敗時も終了処理でディレクトリごと削除する。キャッシュや成果物には保存しない。DEV の `final-apply` は再変換・定常判定を含む。内訳は `DEV re-show`、`DEV routine gate`、`DEV apply command` で記録する。`starting` はコマンド呼出し直前の記録であり、AWS の変更を証明しない。失敗や中断時は部分反映も確認する。
+
+DEV 判定拒否時は固定の分類と件数だけをログに出す。許可外の更新・読取、読取の延期理由、更新の未確定値、既知の設定差、ドリフト等は重複し得る。分類不能時も拒否を維持する。要約・成果物には従来の操作件数だけを載せる。
 
 DEV で tier と MFA の変更が不要かつ全体 plan で SMS 用 IAM 2件がともに `no-op` の場合、`sms-recovery-*` と `configure-mfa` は実行しない。適用後の `verify-mfa` は常に実行する。復旧が必要な場合は [DEV の SMS ロール復元](security/admin-passkey-rollout.md#dev-の-sms-ロール復元) を参照。
 

@@ -234,7 +234,7 @@ module "cdn" {
   admin_site_bucket_name                  = module.storage.admin_site_bucket_name
   admin_site_bucket_regional_domain_name  = module.storage.admin_site_bucket_regional_domain_name
   rest_api_id                             = module.api.rest_api_id
-  api_stage_name                          = module.api.stage_name
+  api_stage_name                          = module.api.origin_stage_name
   aws_region                              = var.aws_region
   price_class                             = "PriceClass_100"
 
@@ -253,7 +253,10 @@ module "cdn" {
 
   tags = local.common_tags
 
-  depends_on = [module.storage, module.api]
+  # Only the distribution needs a ready API (including invoke permissions
+  # and origin key binding). A module-wide edge defers the unrelated edge
+  # archive and caller identity on every upstream function code change.
+  depends_on = [module.storage]
 }
 
 #------------------------------------------------------------------------------
@@ -427,12 +430,14 @@ module "monitoring" {
     module.database.categories_table_name,
   ]
   api_gateway_name  = "${var.project_name}-api-${var.environment}"
-  api_gateway_stage = var.environment
+  api_gateway_stage = module.api.stage_name
   enable_alarms     = false # Alarms disabled for dev
 
   tags = local.common_tags
 
-  depends_on = [module.lambda, module.database, module.api]
+  # Names and stage above order the metric consumers. Keep the database
+  # dependency, but do not defer caller identity behind Lambda code changes.
+  depends_on = [module.database]
 }
 
 #------------------------------------------------------------------------------
@@ -489,7 +494,9 @@ module "codebuild" {
 
   tags = local.common_tags
 
-  depends_on = [module.storage, module.cdn]
+  # api_base_url orders the project after the distribution, and the KVS
+  # ARN orders its policy. The role's account lookup needs neither.
+  depends_on = [module.storage]
 }
 
 #------------------------------------------------------------------------------

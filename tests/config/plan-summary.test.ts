@@ -206,6 +206,7 @@ cat "$PLAN_FIXTURE"
             env: {
               ...process.env,
               PATH: `${bin}:${process.env.PATH}`,
+              DEV_ROUTINE: 'false',
               FAKE_EXIT_CODE: String(exitCode),
               PLAN_FIXTURE: fixture,
               GITHUB_OUTPUT: output,
