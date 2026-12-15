@@ -145,16 +145,18 @@ def workspace(root):
               printf "%s" "$DIAGNOSTIC"
               printf "%s" "$DIAGNOSTIC" >&2
               exit "${PLAN_EXIT:-2}" ;;
-            show) cat "$FIXTURE"; exit ;;
+            show) cat "$FIXTURE"; printf "%s" "$DIAGNOSTIC" >&2; exit "${SHOW_EXIT:-0}" ;;
           esac
           case "$2" in
             plan) echo plan >>"$LOG"; echo fixture >"${4#-out=}" ;;
             show)
               test -f "$4" || exit 1
               echo show >>"$LOG"
+              echo PRIVATE-FIXTURE >&2
+              cat "$FIXTURE"
               if [ "$SCENARIO" = show-error ] && [ "$(grep -c show "$LOG")" = 2 ]; then exit 1; fi
-              cat "$FIXTURE" ;;
-            apply) echo apply >>"$LOG"; test -f "$5" && [ "$SCENARIO" != deny ] ;;
+              ;;
+            apply) echo PRIVATE-FIXTURE; echo PRIVATE-FIXTURE >&2; echo apply >>"$LOG"; test -f "$5" && [ "$SCENARIO" != deny ] ;;
             *) exit 1 ;;
           esac
         ''',
@@ -270,6 +272,29 @@ def examples():
         yield case, doc
 
 
+def mixed_plan():
+    doc = plan()
+    items = doc["resource_changes"]
+    items.extend(function(key) for key in (*FUNCTIONS, "export"))
+    for address in (
+        "module.cdn.data.archive_file." + CANARY,
+        "module.cdn.data.aws_caller_identity.edge",
+        "module.monitoring.data.aws_caller_identity.monitoring",
+        "module.codebuild.data.aws_caller_identity.current",
+    ):
+        item = resource(address, {}, ["read"])
+        item["action_reason"] = "read_because_dependency_pending"
+        items.append(item)
+    for index in range(3):
+        item = resource(f"module.fake.aws_iam_role_policy.{CANARY}{index}", {"policy": CANARY}, ["update"])
+        item["change"].update(after_unknown={"policy": True}, after={})
+        items.append(item)
+    item = resource("module.cdn.aws_lambda_function." + CANARY, {"source_code_hash": OLD}, ["update"])
+    item["change"].update(after_unknown={"source_code_hash": True}, after={})
+    items.append(item)
+    return doc
+
+
 class Routine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -297,13 +322,96 @@ class Routine(unittest.TestCase):
                     if case in ("client", "sign-in", "tier", "mfa"):
                         self.assertNotIn("plan", calls)
 
+    def test_routine_child_requires_imported_gate(self):
+        result = subprocess.run(
+            ["bash", str(self.root / "scripts/deploy_passkey_infrastructure.sh"), "dev"],
+            env={"PATH": f"{self.root}/bin:/usr/bin:/bin", "DEV_ROUTINE_APPLY": "true"},
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "Missing DEV saved-plan gate\n")
+
+    def test_private_stage_boundaries(self):
+        workflow = (ROOT / ".github/workflows/deploy.yml").read_text()
+        clean = next(doc for case, doc in examples() if case == "all-code")
+        rejected = plan()
+        rejected["resource_changes"].append(
+            resource("module.content_backup.aws_s3_bucket." + CANARY, {}, ["delete"]))
+        for case, doc, events in [
+            ("backup-rejected", rejected, []),
+            ("show-error", clean, ["re-show failed"]),
+            ("mixed", mixed_plan(), ["re-show succeeded", "routine gate failed"]),
+            ("deny", clean, ["re-show succeeded", "routine gate succeeded",
+                             "apply command starting", "apply command failed"]),
+            ("normal", clean, ["re-show succeeded", "routine gate succeeded",
+                               "apply command starting", "apply command succeeded"]),
+        ]:
+            with self.subTest(case=case):
+                result, calls = run_shell(self.root, workflow, doc, case)
+                self.assertEqual(result.returncode == 0, case == "normal")
+                self.assertEqual(calls.count("apply"), int(case in ("deny", "normal")))
+                self.assertFalse(list(self.root.rglob("recheck.json")))
+                self.assertFalse(list(self.root.rglob("terraform.log")))
+                output = result.stdout + result.stderr
+                self.assertNotIn(CANARY, output)
+                self.assertNotIn("module.", output)
+                self.assertEqual([line[4:] for line in result.stderr.splitlines()
+                                  if line.startswith("DEV ") and "rejected" not in line], events)
+                if case == "backup-rejected":
+                    self.assertIn('"phase":"final-backup-check"', output)
+                    self.assertEqual(calls.count("show"), 1)
+                if case == "mixed":
+                    counts = json.loads(output.split("DEV routine rejected ")[1].splitlines()[0])
+                    self.assertEqual([counts[k] for k in (
+                        "code_updates", "denied_updates", "unknown_updates", "policy_unknown",
+                        "denied_reads", "archive_reads", "identity_reads", "pending_dependency",
+                    )], [17, 4, 4, 3, 1, 1, 3, 4])
+
+    def test_ci_required_routine(self):
+        ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
+        shell = ci.split("  terraform-plan-dev:\n")[1].split("      - name: Terraform Plan\n")[1]
+        script = textwrap.dedent(shell.split("        run: |\n")[1].split("\n      - name:")[0])
+        cwd = self.root / "terraform/environments/dev"
+        outputs = self.root / "outputs"
+        summary = cwd / "tfplan-summary.md"
+        clean = next(doc for case, doc in examples() if case == "all-code")
+        bad = next(doc for case, doc in examples() if case == "configuration")
+        bad.update(resource_drift=[{"address": CANARY}], deferred_changes=[{"value": CANARY}])
+        for case, doc in [("mixed", mixed_plan()), ("configuration", bad), ("show", clean),
+                          ("invalid", {}), ("normal", clean), ("unchanged", plan())]:
+            with self.subTest(case=case):
+                outputs.unlink(missing_ok=True)
+                summary.unlink(missing_ok=True)
+                (self.root / "fixture").write_text(json.dumps(doc))
+                env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
+                       "GITHUB_OUTPUT": str(outputs), "DEV_ROUTINE": "true", "DIAGNOSTIC": CANARY,
+                       "PLAN_EXIT": "0" if case == "unchanged" else "2",
+                       "SHOW_EXIT": "1" if case == "show" else "0", "FIXTURE": str(self.root / "fixture")}
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
+                                        env=env, capture_output=True, text=True, timeout=15)
+                success = case in ("normal", "unchanged")
+                self.assertEqual(result.returncode == 0, success)
+                self.assertEqual(summary.exists(), success)
+                self.assertEqual(outputs.exists(), success)
+                output = result.stdout + result.stderr
+                if success:
+                    self.assertEqual(outputs.read_text(), "routine-passed=true\nexitcode=" + env["PLAN_EXIT"] + "\n")
+                    output += summary.read_text() + outputs.read_text()
+                if case == "configuration":
+                    for field in ("drift", "deferred", "configuration_changes"):
+                        self.assertIn(f'"{field}": 1', output)
+                if case == "show":
+                    self.assertEqual(output, "DEV plan show failed\n")
+                self.assertNotIn(CANARY, output)
+                self.assertNotIn("module.", output)
+                self.assertNotIn("::warning::", output)
+
     def test_ci_advisory_keeps_plan_summary(self):
         ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
         shell = ci.split("  terraform-plan-dev:\n")[1].split("      - name: Terraform Plan\n")[1]
         script = textwrap.dedent(shell.split("        run: |\n")[1].split("\n      - name:")[0])
         cwd = self.root / "terraform/environments/dev"
         env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
-               "GITHUB_OUTPUT": str(self.root / "outputs"), "SCENARIO": "ci", "DIAGNOSTIC": CANARY,
+               "GITHUB_OUTPUT": str(self.root / "outputs"), "SCENARIO": "ci", "DEV_ROUTINE": "false", "DIAGNOSTIC": CANARY,
                "FIXTURE": str(self.root / "fixture"), "LOG": str(self.root / "calls")}
         for case, doc in examples():
             if case not in ("normal", "mixed", "backup", "backup-code", "all-code", "backup-role"):
@@ -346,7 +454,7 @@ class Routine(unittest.TestCase):
                 hostile = f"{message}\n::warning::{CANARY}\r\x1b[31m\nvalue={CANARY}\n" + CANARY * 5000
                 env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
                        "GITHUB_OUTPUT": str(outputs), "FIXTURE": str(fixture), "SCENARIO": "ci",
-                       "DIAGNOSTIC": hostile, "PLAN_EXIT": str(code)}
+                       "DEV_ROUTINE": "false", "DIAGNOSTIC": hostile, "PLAN_EXIT": str(code)}
                 result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
                                         env=env, capture_output=True, text=True, timeout=15)
                 self.assertFalse((cwd / "tfplan_output.txt").exists())

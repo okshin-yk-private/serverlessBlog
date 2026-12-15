@@ -29,6 +29,7 @@ type Concurrency = {
   'cancel-in-progress'?: boolean | string;
 };
 type Job = {
+  outputs?: Record<string, string>;
   name?: string;
   concurrency?: Concurrency;
   'timeout-minutes'?: number;
@@ -1058,7 +1059,7 @@ describe('deploy path triggers and CI/deploy detection match documented rollout 
       );
       expect(ciRun.status, ciRun.stderr).toBe(0);
       expect(ciRun.stdout.trim()).toBe(
-        'astro=true\nadmin=true\ninfrastructure=false\ndeploy-scripts=false\ngo=true\nterraform=true'
+        'astro=true\nadmin=true\ninfrastructure=false\ndeploy-scripts=false\ngo=true\nterraform=true\ndev-routine=false'
       );
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -1250,6 +1251,7 @@ describe('DEV Plan and routine deployment separation', () => {
       'github.event.pull_request.head.repo.full_name': 'fixture/repo',
       'needs.setup-labels.result': 'success',
       'needs.setup-labels.outputs.has-terraform': 'true',
+      'needs.setup-labels.outputs.dev-routine': 'false',
       'needs.terraform-validate-dev.result': 'success',
       'needs.terraform-build-lambdas.result': 'success',
       'needs.setup-labels.outputs.base-ref': 'develop',
@@ -1272,6 +1274,110 @@ describe('DEV Plan and routine deployment separation', () => {
       expect(gate(job.if!, { ...context, ...bad })).toBe(false);
     }
   });
+  test('Go only selects the complete trusted DEV path and leaves PRD alone', () => {
+    const jobs = ciSecure.jobs;
+    const selection = jobs['setup-labels'].outputs!['dev-routine'].replace(
+      /^\s*\$\{\{|\}\}\s*$/g,
+      ''
+    );
+    for (const [event, base, repository, changed, expected] of [
+      ['pull_request', 'develop', 'fixture/repo', 'true', true],
+      ['merge_group', 'develop', '', 'true', true],
+      ['pull_request', 'develop', 'fork/repo', 'true', false],
+      ['pull_request_target', 'develop', 'fixture/repo', 'true', false],
+      ['pull_request', 'main', 'fixture/repo', 'true', false],
+      ['merge_group', 'main', '', 'true', false],
+      ['pull_request', 'develop', 'fixture/repo', 'false', false],
+    ] as const) {
+      const context = {
+        'github.event_name': event,
+        'github.event.pull_request.head.repo.full_name': repository,
+        'steps.get-pr.outputs.base-ref': base,
+        'steps.frontend-changes.outputs.dev-routine': changed,
+        'needs.setup-labels.outputs.has-terraform': 'false',
+        'needs.setup-labels.outputs.base-ref': base,
+        'needs.setup-labels.result': 'success',
+        'needs.terraform-fmt.result': 'success',
+        'needs.terraform-build-lambdas.result': 'success',
+        'needs.terraform-validate-dev.result': 'success',
+        'needs.terraform-validate-prd.result': 'success',
+      };
+      const selected = gate(selection, context);
+      expect(selected).toBe(expected);
+      const values = {
+        ...context,
+        'needs.setup-labels.outputs.dev-routine': String(selected),
+      };
+      for (const name of [
+        'terraform-fmt',
+        'terraform-build-lambdas',
+        'terraform-validate-dev',
+        'terraform-plan-dev',
+      ]) {
+        expect(gate(jobs[name].if!, values)).toBe(expected);
+      }
+      for (const name of [
+        'terraform-validate-prd',
+        'terraform-plan-prd',
+        'terraform-security-scan',
+        'terraform-test-matrix-prep',
+      ]) {
+        expect(gate(jobs[name].if!, values)).toBe(false);
+      }
+    }
+    const plan = jobs['terraform-plan-dev'].steps!.find(
+      (step) => step.id === 'plan'
+    )!;
+    expect(plan.env!.DEV_ROUTINE).toBe(
+      '${{ needs.setup-labels.outputs.dev-routine }}'
+    );
+    const proof = jobs['terraform-plan-dev'].outputs!['routine-passed'].replace(
+      /^\s*\$\{\{|\}\}\s*$/g,
+      ''
+    );
+    const ready = Object.fromEntries(
+      [
+        'download',
+        'dev-auth',
+        'inputs',
+        'init',
+        'plan',
+        'cleanup-auth',
+        'cleanup-plan',
+      ].map((id) => {
+        expect(
+          jobs['terraform-plan-dev'].steps!.some((step) => step.id === id)
+        ).toBe(true);
+        return [`steps.${id}.outcome`, 'success'];
+      })
+    );
+    ready['steps.plan.outputs.routine-passed'] = 'true';
+    expect(gate(proof, ready)).toBe(true);
+    for (const key of Object.keys(ready))
+      expect(gate(proof, { ...ready, [key]: '' })).toBe(false);
+    const verified = jobs['terraform-build-lambdas'].outputs!.verified.replace(
+      /^\s*\$\{\{|\}\}\s*$/g,
+      ''
+    );
+    const hit = {
+      'steps.cache.outputs.cache-hit': 'true',
+      'steps.build.outcome': 'skipped',
+      'steps.verify-binaries.outcome': 'success',
+      'steps.upload-binaries.outcome': 'success',
+    };
+    expect(gate(verified, hit)).toBe(true);
+    const miss = { ...hit, 'steps.cache.outputs.cache-hit': 'false' };
+    expect(gate(verified, miss)).toBe(false);
+    expect(gate(verified, { ...miss, 'steps.build.outcome': 'success' })).toBe(
+      true
+    );
+    for (const key of [
+      'steps.verify-binaries.outcome',
+      'steps.upload-binaries.outcome',
+    ])
+      expect(gate(verified, { ...hit, [key]: 'skipped' })).toBe(false);
+  });
+
   test('six pinned consumers, step-only secrets and unconditional cleanup', () => {
     expect(
       Object.keys((ciSecure as Workflow & { on: object }).on).sort()
@@ -1582,7 +1688,7 @@ describe('DEV site credential lifetime', () => {
   }
 });
 
-test('real DEV Apply shell uses the same saved-plan rules as the advisory CI check', () => {
+test('real DEV Apply shell uses the same saved-plan rules as CI', () => {
   const infrastructure = deploy.jobs['deploy-infrastructure-dev'];
   const apply = infrastructure.steps!.find(
     (s) => s.name === 'Terraform Apply'
@@ -1591,7 +1697,7 @@ test('real DEV Apply shell uses the same saved-plan rules as the advisory CI che
     (s) => s.id === 'plan'
   )!.run!;
   expect(plan).toContain(
-    'if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py < tfplan.json'
+    'if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py --diagnostics < tfplan.json'
   );
   expect(plan).toContain('::warning::DEV routine deployment not confirmed');
   expect(apply).toContain('check_dev_routine_plan.py');

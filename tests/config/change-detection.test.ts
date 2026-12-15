@@ -209,6 +209,26 @@ describe('complete push and PR component detection', () => {
     });
   }
 
+  for (const [path, required] of [
+    ['go-functions/go.mod', 'true'],
+    ['go-functions/go.sum', 'true'],
+    ['go-functions/cmd/posts/create/main.go', 'true'],
+    ['go-functions/Makefile', 'true'],
+    ['scripts/ci/check_dev_routine_plan.py', 'true'],
+    ['scripts/ci/dev_oidc_auth.py', 'false'],
+    ['terraform/environments/dev/main.tf', 'false'],
+    ['frontend/admin/App.tsx', 'false'],
+    ['docs/deployment.md', 'false'],
+  ]) {
+    test(`DEV routine detection for ${path}`, () => {
+      const repo = fixture();
+      repo.write(path);
+      repo.commit();
+      expect(flags(repo.detect('ci'))['dev-routine']).toBe(required);
+      expect(flags(repo.detect('deploy'))).not.toHaveProperty('dev-routine');
+    });
+  }
+
   for (const [path, go, terraform] of [
     ['go-functions/cmd/auth/login/main.go', 'true', 'false'],
     ['go-functions/internal/clients/clients.go', 'true', 'false'],

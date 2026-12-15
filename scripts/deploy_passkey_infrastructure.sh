@@ -4,6 +4,12 @@
 set -euo pipefail
 TARGET_ENV="${1:?Expected dev or prd}"
 case "$TARGET_ENV" in dev|prd) ;; *) exit 1 ;; esac
+# The routine workflow exports the saved-plan gate as a shell function.
+# Check the actual child too, before it can run any Terraform operation.
+if [[ "${DEV_ROUTINE_APPLY:-false}" == true && "$TARGET_ENV" == dev && $(type -t terraform) != function ]]; then
+  echo "Missing DEV saved-plan gate" >&2
+  exit 1
+fi
 ROTATION_ARGS=()
 if [ "${ROTATE_DEV_ACCESS:-false}" = true ]; then
   if [ "$TARGET_ENV" != dev ]; then
@@ -44,7 +50,18 @@ timed() {
   local phase=$1 started finished rc=0 status=succeeded
   shift
   started=$(monotonic_ms)
-  "$@" || rc=$?
+  # A rejected DEV guard may include an address or provider diagnostics.
+  # Only decision stdout (captured by the caller) and the count summary
+  # may leave a Python helper. Preserve the exit status in every branch.
+  if [[ "$TARGET_ENV" == dev && "${DEV_ROUTINE_APPLY:-false}" == true && "$1" == python3 ]]; then
+    case "$phase" in
+      inspect-tier|inspect-mfa|*-mfa-check|sms-recovery-check|*-summary)
+        "$@" 2>/dev/null || rc=$? ;;
+      *) "$@" >/dev/null 2>&1 || rc=$? ;;
+    esac
+  else
+    "$@" || rc=$?
+  fi
   finished=$(monotonic_ms)
   if (( rc != 0 )); then status=failed; fi
   # Keep stdout available for machine-readable decisions.
@@ -62,7 +79,12 @@ render_plan() {
 # though they hold credentials. Never publish human-readable plan/apply output.
 terraform_private() {
   local rc=0
-  terraform -chdir="$TF_DIR" "$@" >"$PLAN_DIR/terraform.log" 2>&1 || rc=$?
+  if [[ "$TARGET_ENV" == dev && "${DEV_ROUTINE_APPLY:-false}" == true && "$1" == apply ]]; then
+    # The DEV workflow wrapper closes FD 3 before invoking Terraform.
+    terraform -chdir="$TF_DIR" "$@" 3>&2 >"$PLAN_DIR/terraform.log" 2>&1 || rc=$?
+  else
+    terraform -chdir="$TF_DIR" "$@" >"$PLAN_DIR/terraform.log" 2>&1 || rc=$?
+  fi
   if (( rc != 0 )); then
     echo "Terraform operation failed; raw diagnostics are not published"
     return "$rc"

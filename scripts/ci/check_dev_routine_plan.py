@@ -152,6 +152,35 @@ def check_code(resource, account):
     require(after["source_code_hash"] == base64.b64encode(digest).decode("ascii"))
 
 
+def dev_account():
+    source = (ROOT / "scripts/rotate_dev_access.py").read_text(encoding="utf8")
+    account, = re.findall(r'^DEV_ACCOUNT = "([0-9]{12})"$', source, re.M)
+    return account
+
+
+def check_resource(plan, resource, account, seen):
+    address = resource["address"]
+    require(isinstance(address, str) and address and address not in seen)
+    seen.add(address)
+    require("previous_address" not in resource and "deposed" not in resource)
+    require("importing" not in resource and "generated_config" not in resource)
+    require(resource["provider_name"] == PROVIDERS[resource["type"].split("_", 1)[0]])
+    mode, change = resource["mode"], resource["change"]
+    require(mode in ("managed", "data"))
+    require("importing" not in change and "generated_config" not in change)
+    require(change.get("replace_paths", []) == [])
+    if change["actions"] == ["no-op"]:
+        require(isinstance(change["before"], dict))
+        unchanged(change)
+    elif mode == "data":
+        require(change["actions"] == ["read"] and address in READS)
+        require(address.rsplit("data.", 1)[1].split(".", 1)[0] == resource["type"])
+    else:
+        require(plan.get("applyable", True) is True)
+        require(change["actions"] == ["update"])
+        check_code(resource, account)
+
+
 def check(plan):
     require(plan["format_version"] == "1.2")
     require(plan["complete"] is True and plan["errored"] is False)
@@ -162,36 +191,77 @@ def check(plan):
 
     resources = plan["resource_changes"]
     require(isinstance(resources, list) and resources)
-    source = (ROOT / "scripts/rotate_dev_access.py").read_text(encoding="utf8")
-    account, = re.findall(r'^DEV_ACCOUNT = "([0-9]{12})"$', source, re.M)
+    account = dev_account()
     seen = set()
     for resource in resources:
-        address = resource["address"]
-        require(isinstance(address, str) and address and address not in seen)
-        seen.add(address)
-        require("previous_address" not in resource and "deposed" not in resource)
-        require("importing" not in resource and "generated_config" not in resource)
-        require(resource["provider_name"] == PROVIDERS[resource["type"].split("_", 1)[0]])
-        mode, change = resource["mode"], resource["change"]
-        require(mode in ("managed", "data"))
-        require("importing" not in change and "generated_config" not in change)
-        require(change.get("replace_paths", []) == [])
-        if change["actions"] == ["no-op"]:
-            require(isinstance(change["before"], dict))
+        check_resource(plan, resource, account, seen)
+
+
+def rejection_counts(plan):
+    # Diagnostic only. A malformed record, output or ZIP must never turn
+    # a rejected plan into a successful check. Categories can overlap.
+    counts = dict(
+        drift=len(plan.get("resource_drift", [])),
+        deferred=len(plan.get("deferred_changes", [])),
+        invocations=len(plan.get("action_invocations", [])),
+        incomplete=int(plan.get("complete") is not True),
+        outputs=0, code_updates=0, denied_updates=0, unknown_updates=0,
+        policy_unknown=0, configuration_changes=0, denied_reads=0,
+        archive_reads=0, identity_reads=0, pending_dependency=0, other_rejected=0,
+    )
+    for change in plan.get("output_changes", {}).values():
+        try:
             unchanged(change)
-        elif mode == "data":
-            require(change["actions"] == ["read"] and address in READS)
-            require(address.rsplit("data.", 1)[1].split(".", 1)[0] == resource["type"])
+        except Exception:
+            counts["outputs"] += 1
+
+    account, seen = dev_account(), set()
+    for item in plan["resource_changes"]:
+        change = item["change"]
+        if change["actions"] == ["read"]:
+            counts["archive_reads"] += int(item["type"] == "archive_file")
+            counts["identity_reads"] += int(item["type"] == "aws_caller_identity")
+            counts["pending_dependency"] += int(item.get("action_reason") == "read_because_dependency_pending")
+        try:
+            check_resource(plan, item, account, seen)
+        except Exception:
+            if change["actions"] == ["read"]:
+                counts["denied_reads"] += 1
+            elif change["actions"] == ["update"]:
+                counts["denied_updates"] += 1
+                mask = change.get("after_unknown", {})
+                counts["unknown_updates"] += int(not known(mask))
+                counts["policy_unknown"] += int(any(
+                    not known(mask.get(field, False)) for field in ("policy", "assume_role_policy")
+                ))
+                # Only compare known inputs. Do not count Lambda code or
+                # provider-computed metadata as configuration changes.
+                before, after = change["before"], change["after"]
+                ignored = COMPUTED | {"source_code_hash"} if item["type"] == "aws_lambda_function" else set()
+                counts["configuration_changes"] += int(any(
+                    known(mask.get(field, False)) and
+                    (field not in before or field not in after or not same(before[field], after[field]))
+                    for field in (before.keys() | after.keys()) - ignored
+                ))
+            else:
+                counts["other_rejected"] += 1
         else:
-            require(plan.get("applyable", True) is True)
-            require(change["actions"] == ["update"])
-            check_code(resource, account)
+            counts["code_updates"] += int(change["actions"] == ["update"])
+    return counts
 
 
 def main():
+    plan = None
     try:
-        check(json.load(sys.stdin, object_pairs_hook=unique))
+        plan = json.load(sys.stdin, object_pairs_hook=unique)
+        check(plan)
     except Exception:
+        if sys.argv[1:] == ["--diagnostics"]:
+            try:
+                counts = rejection_counts(plan)
+            except Exception:
+                counts = {"unclassified": 1}
+            print("DEV routine rejected " + json.dumps(counts, sort_keys=True))
         print("DEV plan requires separate review. Routine deployment stopped.", file=sys.stderr)
         return 1
     return 0

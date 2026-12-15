@@ -29,6 +29,7 @@ INFRASTRUCTURE=false
 DEPLOY_SCRIPTS=false
 GO=false
 TERRAFORM=false
+DEV_ROUTINE=false
 while IFS= read -r -d '' CHANGED_PATH; do
   case "$CHANGED_PATH" in
     scripts/configure_passkey_mfa.py|scripts/deploy_passkey_infrastructure.sh|scripts/rotate_dev_access.py) INFRASTRUCTURE=true; ADMIN=true ;;
@@ -41,6 +42,11 @@ while IFS= read -r -d '' CHANGED_PATH; do
     scripts/deploy/*) ASTRO=true; DEPLOY_SCRIPTS=true ;;
   esac
   if [ "$MODE" = ci ]; then
+    # A change to the gate itself must also prove it can release the current
+    # Go tree, including changes from a previous failed push.
+    case "$CHANGED_PATH" in
+      go-functions/*|scripts/ci/check_dev_routine_plan.py) DEV_ROUTINE=true ;;
+    esac
     case "$CHANGED_PATH" in
       playwright.config.ts|tests/e2e/specs/home.spec.ts|tests/e2e/specs/article.spec.ts|tests/e2e/specs/editorial.spec.ts)
         ASTRO=true ;;
@@ -63,6 +69,7 @@ done < "$CHANGED_PATHS"
 if [ "$MODE" = ci ]; then
   printf 'astro=%s\nadmin=%s\ninfrastructure=%s\ndeploy-scripts=%s\ngo=%s\nterraform=%s\n' \
     "$ASTRO" "$ADMIN" "$INFRASTRUCTURE" "$DEPLOY_SCRIPTS" "$GO" "$TERRAFORM"
+  printf 'dev-routine=%s\n' "$DEV_ROUTINE"
 else
   printf 'astro=%s\nadmin=%s\ninfrastructure=%s\ndeploy-scripts=%s\n' \
     "$ASTRO" "$ADMIN" "$INFRASTRUCTURE" "$DEPLOY_SCRIPTS"
