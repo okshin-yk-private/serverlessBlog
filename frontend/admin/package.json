@@ -68,7 +68,8 @@
     "prosemirror-model": "1.25.12",
     "cross-spawn": "^7.1.1",
     "minimatch@^11": "^11.0.10",
-    "ws": "^8.23.0"
+    "ws": "^8.23.0",
+    "parse5": "^8.1.1"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
