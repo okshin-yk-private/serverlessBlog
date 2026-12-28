@@ -952,7 +952,7 @@ jobs:
           umask 077
           exitcode=0
           category=$(
-            terraform plan -out=tfplan.binary -lock-timeout=5m -detailed-exitcode -no-color 2>&1 |
+            terraform plan -out=tfplan.binary -lock-timeout=5m -parallelism=5 -detailed-exitcode -no-color 2>&1 |
               LC_ALL=C awk '
                 /AccessDenied|UnauthorizedOperation|not authorized to perform|PermissionDenied/ { permission = 1 }
                 /Error acquiring the state lock|Error releasing the state lock|Error locking state/ { lock = 1 }

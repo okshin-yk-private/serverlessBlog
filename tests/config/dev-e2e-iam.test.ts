@@ -6,6 +6,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -1234,6 +1235,31 @@ describe('DEV Terraform state serialization', () => {
 });
 
 describe('DEV Plan and routine deployment separation', () => {
+  test('only the DEV CI Plan fixes -parallelism=5, exactly once', () => {
+    const plan = ciSecure.jobs['terraform-plan-dev'].steps!.find(
+      (step) => step.id === 'plan'
+    )!.run!;
+    const commands = plan.match(/^\s*terraform plan\b.*$/gm) ?? [];
+    expect(commands.map((line) => line.trim())).toEqual([
+      'terraform plan -out=tfplan.binary -lock-timeout=5m -parallelism=5 -detailed-exitcode -no-color 2>&1 |',
+    ]);
+    // Every other plan/apply path (PRD Plan, Deploy pre-plan and Apply,
+    // other workflows and scripts) keeps Terraform's default parallelism.
+    const sources = [
+      ...readdirSync('.github/workflows').map((f) => `.github/workflows/${f}`),
+      ...readdirSync('.github/actions', { recursive: true })
+        .map(String)
+        .filter((f) => /\.ya?ml$/.test(f))
+        .map((f) => `.github/actions/${f}`),
+      'scripts/deploy_passkey_infrastructure.sh',
+      'scripts/local-deploy.sh',
+    ];
+    const hits = sources.flatMap((file) =>
+      (readFileSync(file, 'utf8').match(/parallelism/g) ?? []).map(() => file)
+    );
+    expect(hits).toEqual(['.github/workflows/ci-secure.yml']);
+    expect(plan.match(/parallelism/g)).toEqual(['parallelism']);
+  });
   test('isolated auth contract', () => {
     const result = spawnSync(
       'python3',

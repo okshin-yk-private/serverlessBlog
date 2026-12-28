@@ -141,6 +141,8 @@ def workspace(root):
         "terraform": r'''
           case "$1" in
             plan)
+              # Only the DEV CI Plan uses this form. Reject any other argv.
+              [ "$*" = "plan -out=tfplan.binary -lock-timeout=5m -parallelism=5 -detailed-exitcode -no-color" ] || exit 97
               touch tfplan.binary
               printf "%s" "$DIAGNOSTIC"
               printf "%s" "$DIAGNOSTIC" >&2
