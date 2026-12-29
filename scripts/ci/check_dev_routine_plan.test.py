@@ -25,6 +25,21 @@ RULES = runpy.run_path(str(ROOT / "scripts/ci/check_dev_routine_plan.py"))
 FUNCTIONS = RULES["FUNCTIONS"]
 EXPORT_PATH = "modules/content-backup/.terraform/tmp/posts-export_backup.zip"
 EXPORT_ADDRESS = "module.content_backup.aws_lambda_function.export"
+CERT = {
+    "arn": CANARY, "domain_name": CANARY, "private_key": None, "status": "ISSUED",
+    "not_before": "2026-01-01T00:00:00Z", "not_after": "2027-01-31T23:59:59Z",
+    "renewal_eligibility": "ELIGIBLE", "renewal_summary": [], "tags": {"Name": CANARY},
+}
+RENEWED = {
+    "not_before": "2026-12-01T00:00:00Z", "not_after": "2028-01-01T23:59:59Z",
+    "renewal_summary": [{"renewal_status": "SUCCESS", "renewal_status_reason": CANARY,
+                         "updated_at": "2026-12-01T00:00:00Z"}],
+}
+DRIFT_KEYS = ("drift_acm_validity", "drift_acm_renewal", "drift_cloudfront_etag", "drift_other", "drift_unknown")
+KEYS = {"drift", "deferred", "invocations", "incomplete", "outputs", "code_updates", "denied_updates",
+        "unknown_updates", "policy_unknown", "configuration_changes", "denied_reads", "archive_reads",
+        "identity_reads", "pending_dependency", "other_rejected", *DRIFT_KEYS}
+REJECTED = "DEV plan requires separate review. Routine deployment stopped.\n"
 
 
 def resource(address, value, actions=None):
@@ -295,6 +310,97 @@ def mixed_plan():
     item["change"].update(after_unknown={"source_code_hash": True}, after={})
     items.append(item)
     return doc
+
+
+def drifted(kind="aws_acm_certificate", **after):
+    # A refreshed record in the resource_drift shape. Addresses and values are private.
+    acm = kind == "aws_acm_certificate"
+    item = resource(f"module.{CANARY}.{kind}.{CANARY}", copy.deepcopy(
+        CERT if acm else {"etag": "E1" + CANARY, "id": CANARY, "status": "Deployed"}), ["update"])
+    mask = {"private_key": True, "renewal_summary": [], "tags": {}} if acm else {}
+    item["change"].update(before_sensitive=mask, after_sensitive=copy.deepcopy(mask))
+    item["change"]["after"].update(after)
+    return item
+
+
+def drift_cases():
+    # Counts in DRIFT_KEYS order. A record counts once in each category it touches.
+    cdn, unknown = "aws_cloudfront_distribution", (0, 0, 0, 0, 1)
+    yield "validity", [drifted(not_after=RENEWED["not_after"])], (1, 0, 0, 0, 0)
+    yield "validity-both", [drifted(not_before=CANARY, not_after=CANARY)], (1, 0, 0, 0, 0)
+    yield "summary", [drifted(renewal_summary=RENEWED["renewal_summary"])], (0, 1, 0, 0, 0)
+    yield "eligibility", [drifted(renewal_eligibility="INELIGIBLE")], (0, 1, 0, 0, 0)
+    yield "renewed", [drifted(**RENEWED)], (1, 1, 0, 0, 0)
+    yield "etag", [drifted(cdn, etag="E2")], (0, 0, 1, 0, 0)
+    yield "two-records", [drifted(**RENEWED), drifted(not_after=CANARY)], (2, 1, 0, 0, 0)
+    yield "acm-and-other", [drifted(**RENEWED, tags={})], (1, 1, 0, 1, 0)
+    yield "etag-and-other", [drifted(cdn, etag="E2", status="InProgress")], (0, 0, 1, 1, 0)
+    item = drifted(**RENEWED)
+    item["change"]["after_unknown"] = {"status": True}
+    del item["change"]["after"]["status"]
+    yield "acm-and-unknown", [item], (1, 1, 0, 0, 1)
+    item = drifted(not_after=CANARY)
+    item["change"]["after_unknown"] = {CANARY: True}
+    yield "unknown-elsewhere", [item], (1, 0, 0, 0, 1)
+    # A named attribute is never missing, null, sensitive or of another shape.
+    for field, value in (("not_after", None), ("not_after", 1), ("not_after", [CANARY]), ("not_before", {}),
+                         ("renewal_summary", None), ("renewal_summary", {CANARY: CANARY}),
+                         ("renewal_summary", [CANARY]), ("renewal_eligibility", False)):
+        yield "shape-" + field, [drifted(**{field: value})], unknown
+    for value in (None, 1, [CANARY]):
+        yield "shape-etag", [drifted(cdn, etag=value)], unknown
+    for kind, field in (("aws_acm_certificate", "not_after"), (cdn, "etag")):
+        item = drifted(kind)
+        del item["change"]["after"][field]
+        yield "missing-" + field, [item], unknown
+    item = drifted(not_after=CANARY)
+    item["change"]["after_sensitive"]["not_after"] = True
+    yield "sensitive-validity", [item], unknown
+    item = drifted()
+    item["change"]["before_sensitive"]["not_after"] = True
+    yield "sensitivity-only-validity", [item], unknown
+    item = drifted(**RENEWED)
+    item["change"].update(before_sensitive=True, after_sensitive=True)
+    yield "all-sensitive", [item], unknown
+    item = drifted()
+    item["change"]["after_sensitive"]["tags"] = True
+    yield "sensitivity-only-other", [item], (0, 0, 0, 1, 0)
+    yield "sensitive-other", [drifted(private_key=CANARY)], (0, 0, 0, 1, 0)
+    # An etag of another resource or provider is not the distribution's.
+    for kind in ("aws_cloudfront_function", "aws_cloudfront_cache_policy", "aws_s3_object", "aws_acm_certificate"):
+        yield "etag-" + kind, [drifted(kind, etag="E2")], (0, 0, 0, 1, 0)
+    item = drifted(cdn, etag="E2")
+    item["provider_name"] = RULES["PROVIDERS"]["cloudflare"]
+    yield "etag-provider", [item], (0, 0, 0, 1, 0)
+    yield "etag-nested", [drifted(cdn, origin=[{"etag": "E2"}])], (0, 0, 0, 1, 0)
+    hostile = "\n::warning::" + CANARY + "\r\x1b[31m \"\\"
+    yield "dynamic", [drifted("aws_" + hostile, **{hostile: hostile})], (0, 0, 0, 1, 0)
+    item = drifted(cdn)
+    del item["change"]["after"]["status"]
+    yield "missing-other", [item], (0, 0, 0, 1, 0)
+    item = drifted(cdn)
+    item["change"]["before"][CANARY] = None
+    yield "missing-null", [item], (0, 0, 0, 1, 0)
+    # Anything but a visible update of a managed object is unknown.
+    for actions in (["delete"], ["create"], ["no-op"], ["read"], ["delete", "create"], "update", None):
+        item = drifted(not_after=CANARY)
+        item["change"]["actions"] = actions
+        yield "actions", [item], unknown
+    item = drifted()
+    item["change"].update(actions=["delete"], after=None, after_sensitive=False)
+    yield "deleted", [item], unknown
+    for patch in ({"mode": "data"}, {"deposed": CANARY}, {"type": [CANARY]}, {"change": None}, {"change": {}}):
+        yield "record", [{**drifted(not_after=CANARY), **patch}], unknown
+    for patch in ({"after_unknown": True}, {"after_unknown": None}, {"after_unknown": []},
+                  {"before_sensitive": None}, {"after_sensitive": CANARY},
+                  {"before": None}, {"before": []}, {"after": CANARY}):
+        item = drifted(not_after=CANARY)
+        item["change"].update(patch)
+        yield "change", [item], unknown
+    yield "unchanged", [drifted()], unknown
+    yield "nan", [drifted(not_after=CANARY, tags={CANARY: float("nan")})], unknown
+    yield "malformed", [CANARY, None, [], {}], (0, 0, 0, 0, 4)
+    yield "mixed", [drifted(**RENEWED), drifted(cdn, etag="E2"), drifted(cdn, status=CANARY), CANARY], (1, 1, 1, 1, 1)
 
 
 class Routine(unittest.TestCase):
@@ -641,6 +747,66 @@ class Routine(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
             self.assertNotIn(CANARY, result.stderr)
+
+    def gate(self, body, *args):
+        return subprocess.run([sys.executable, "-IS", str(self.root / "scripts/ci/check_dev_routine_plan.py"), *args],
+                              input=body, text=True, capture_output=True, timeout=10)
+
+    def diagnose(self, doc):
+        # Rejected output is one line of fixed keys and integers, whatever the input holds.
+        result = self.gate(json.dumps(doc), "--diagnostics")
+        self.assertEqual((result.returncode, result.stderr), (1, REJECTED))
+        counts = json.loads(result.stdout.removeprefix("DEV routine rejected "))
+        self.assertEqual(set(counts), KEYS)
+        self.assertTrue(all(type(value) is int for value in counts.values()))
+        self.assertEqual(result.stdout, "DEV routine rejected " + json.dumps(counts, sort_keys=True) + "\n")
+        self.assertNotIn(CANARY, result.stdout + result.stderr)
+        return counts
+
+    def test_drift_diagnostics(self):
+        # 291 unchanged resources, two of them also refreshed outside Terraform.
+        acm = drifted(**RENEWED)
+        acm["change"]["after_sensitive"]["renewal_summary"] = [{}]
+        cdn = drifted("aws_cloudfront_distribution", etag="E2")
+        doc = {**plan(), "resource_drift": [acm, cdn], "resource_changes": [
+            resource(f"module.{CANARY}.aws_s3_object.{CANARY}{index}", {"etag": CANARY}) for index in range(289)
+        ] + [resource(item["address"], item["change"]["after"]) for item in (acm, cdn)]}
+        with self.assertRaises(ValueError):
+            self.checker["check"](doc)
+        self.assertEqual(self.diagnose(doc), {**dict.fromkeys(KEYS, 0), "drift": 2, "drift_acm_validity": 1,
+                                              "drift_acm_renewal": 1, "drift_cloudfront_etag": 1})
+        for case, records, expected in drift_cases():
+            with self.subTest(case=case):
+                doc = {**plan(), "resource_drift": records}
+                with self.assertRaises(ValueError):
+                    self.checker["check"](doc)
+                counts = self.diagnose(doc)
+                self.assertEqual(counts["drift"], len(records))
+                self.assertEqual(tuple(counts[key] for key in DRIFT_KEYS), expected)
+                self.assertEqual(sum(counts[key] for key in KEYS - {"drift", *DRIFT_KEYS}), 0)
+
+    def test_drift_gate_parity(self):
+        clean = next(doc for case, doc in examples() if case == "all-code")
+        drift = [drifted(**RENEWED)]
+        for doc, args in ((clean, ()), (clean, ("--diagnostics",)), (plan(), ("--diagnostics",))):
+            result = self.gate(json.dumps(doc), *args)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        # Drift alone rejects an allowed plan. The other counts keep their meaning.
+        self.assertEqual(self.diagnose({**clean, "resource_drift": drift}), {
+            **dict.fromkeys(KEYS, 0), "drift": 1, "code_updates": 17, "drift_acm_validity": 1, "drift_acm_renewal": 1})
+        bad = next(doc for case, doc in examples() if case == "configuration")
+        self.assertEqual(self.diagnose(bad), {**dict.fromkeys(KEYS, 0), "denied_updates": 1,
+                                              "unknown_updates": 1, "configuration_changes": 1})
+        counts = self.diagnose(mixed_plan())
+        self.assertEqual([counts[key] for key in DRIFT_KEYS], [0] * 5)
+        result = self.gate(json.dumps({**clean, "resource_drift": drift}))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", REJECTED))
+        # Diagnostics that cannot run keep the existing fallback and rejection.
+        for body in ("", CANARY, "null", "[]", "{}", '{"x": 1, "x": 2}', json.dumps({"resource_drift": drift}),
+                     json.dumps({**clean, "resource_drift": 1})):
+            result = self.gate(body, "--diagnostics")
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (1, 'DEV routine rejected {"unclassified": 1}\n', REJECTED))
 
 
 if __name__ == "__main__":
