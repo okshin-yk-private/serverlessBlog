@@ -210,7 +210,8 @@ def drift_categories(item):
     # A record counts once in each category it touches. A named attribute must
     # be known, not sensitive and of its type on both sides. Unknown values,
     # anything but a managed update and a record without a visible change are
-    # unknown.
+    # unknown. Masks of an equal value that differ only in shape, with no
+    # sensitive mark on either side, are not a change.
     change = item["change"]
     before, after = change["before"], change["after"]
     masks = (change.get("after_unknown", {}), change.get("before_sensitive", False),
@@ -223,7 +224,8 @@ def drift_categories(item):
     for field in before.keys() | after.keys():
         unknown, *sensitive = (mask.get(field, False) if isinstance(mask, dict) else mask for mask in masks)
         values = before.get(field), after.get(field)
-        if not known(unknown) or (field in before and field in after and same(*values) and same(*sensitive)):
+        if not known(unknown) or (field in before and field in after and same(*values)
+                                  and (same(*sensitive) or all(map(known, sensitive)))):
             continue
         if (item["type"], field) not in names:
             found.add("drift_other")
@@ -255,8 +257,10 @@ def rejection_counts(plan):
         except Exception:
             counts["outputs"] += 1
     # Each drift record counts in at least one drift_* category, independent
-    # of resource_changes.
-    for item in plan.get("resource_drift", []):
+    # of resource_changes. Only a list holds records: any other container,
+    # even an empty one, is a single unknown record.
+    drift = plan.get("resource_drift", [])
+    for item in drift if isinstance(drift, list) else [None]:
         try:
             found = drift_categories(item)
         except Exception:

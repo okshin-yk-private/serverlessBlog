@@ -366,6 +366,26 @@ def drift_cases():
     item["change"]["after_sensitive"]["tags"] = True
     yield "sensitivity-only-other", [item], (0, 0, 0, 1, 0)
     yield "sensitive-other", [drifted(private_key=CANARY)], (0, 0, 0, 1, 0)
+    # Masks of an equal value can differ in shape (missing, [], {}) without a sensitive
+    # mark. That field is unchanged, in either direction; a real change still counts.
+    for side in ("before_sensitive", "after_sensitive"):
+        shape_only = drifted()
+        for field in ("renewal_summary", "tags"):
+            del shape_only["change"][side][field]
+        yield "mask-shape-" + side, [shape_only], unknown
+        yield "mask-shape-order-" + side, [shape_only, drifted(not_after=CANARY)], (1, 0, 0, 0, 1)
+        yield "mask-shape-order-reversed-" + side, [drifted(not_after=CANARY), shape_only], (1, 0, 0, 0, 1)
+        for after, expected in (({"not_after": CANARY}, (1, 0, 0, 0, 0)),
+                                ({"renewal_summary": RENEWED["renewal_summary"]}, (0, 1, 0, 0, 0)),
+                                ({"tags": {}}, (0, 0, 0, 1, 0))):
+            item = drifted(**after)
+            for field in ("renewal_summary", "tags"):
+                del item["change"][side][field]
+            yield "mask-shape-and-change-" + side, [item], expected
+        # A real sensitive mark on one side still makes the field unknown or other.
+        item = drifted()
+        item["change"][side].update(renewal_summary=True, tags=True)
+        yield "mask-sensitive-" + side, [item], (0, 0, 0, 1, 1)
     # An etag of another resource or provider is not the distribution's.
     for kind in ("aws_cloudfront_function", "aws_cloudfront_cache_policy", "aws_s3_object", "aws_acm_certificate"):
         yield "etag-" + kind, [drifted(kind, etag="E2")], (0, 0, 0, 1, 0)
@@ -801,6 +821,15 @@ class Routine(unittest.TestCase):
         self.assertEqual([counts[key] for key in DRIFT_KEYS], [0] * 5)
         result = self.gate(json.dumps({**clean, "resource_drift": drift}))
         self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", REJECTED))
+        # Only a list holds drift records. Any other container is one unknown, even
+        # when empty, and drift keeps the base count. Missing or [] adds nothing.
+        for container in (CANARY[:7], CANARY, "", {}, {CANARY: CANARY}, drift[0]):
+            doc = {**plan(), "resource_drift": container}
+            with self.assertRaises(ValueError):
+                self.checker["check"](doc)
+            self.assertEqual(self.diagnose(doc), {**dict.fromkeys(KEYS, 0), "drift": len(container), "drift_unknown": 1})
+        for doc in (bad, {**bad, "resource_drift": []}):
+            self.assertEqual([self.diagnose(doc)[key] for key in DRIFT_KEYS], [0] * 5)
         # Diagnostics that cannot run keep the existing fallback and rejection.
         for body in ("", CANARY, "null", "[]", "{}", '{"x": 1, "x": 2}', json.dumps({"resource_drift": drift}),
                      json.dumps({**clean, "resource_drift": 1})):
