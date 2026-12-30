@@ -21,6 +21,7 @@ import (
 	"serverless-blog/go-functions/internal/auth"
 	"serverless-blog/go-functions/internal/clients"
 	"serverless-blog/go-functions/internal/domain"
+	"serverless-blog/go-functions/internal/journey"
 	"serverless-blog/go-functions/internal/middleware"
 	"serverless-blog/go-functions/internal/poststore"
 )
@@ -70,6 +71,9 @@ func handleRequest(ctx context.Context, request events.APIGatewayProxyRequest) (
 	}
 
 	// Get the post from DynamoDB
+	if postID == journey.Resource {
+		return journey.Read(ctx, dynamoClient, tableName, userID, request.QueryStringParameters["before"])
+	}
 	getInput := &dynamodb.GetItemInput{
 		TableName:      &tableName,
 		ConsistentRead: aws.Bool(true),

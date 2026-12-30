@@ -51,16 +51,19 @@ AWS Provider は `FactorConfiguration` に未対応であり、この項目は T
    設定を再読込して変更がないことを確認し、既存 SMS/TOTP/Email/WebAuthn を保持したまま
    `SetUserPoolMfaConfig` で `MfaConfiguration` だけを `ON` にする。全設定の読み戻しが
    一致しない場合はパスキー移行へ進まない。利用者の MFA 選択や資格情報は変更しない。
-   DEV では、既存プールが参照する旧 CDK の SMS 送信用 IAM ロールを先に復元する。
-   対象を IAM ロールと inline policy の2リソースに限定した plan を作成し、作成または
-   変更なしだけを許可する。プール更新・既存ロールの編集・削除・置換は拒否する。
-   その後、既存プールの tier を読み取り、必要な場合のみ、`enable_passkeys=false` の plan で
-   Essentials を先に準備する。この plan でも MFA 変更・プール再作成は拒否する。
-2. GetUserPoolMfaConfig の既存 MFA 設定を保持し、RP ID・本人確認必須・Factor を
+   DEV では tier と MFA の設定を確認する。tier の更新が不要で WebAuthn の RP ID、
+   本人確認必須、Factor がすでに一致する場合は、全体 plan で SMS 用 IAM を検査する。
+   ロールと inline policy が両方とも `no-op` なら、個別の復旧と MFA の再設定を省略し、
+   検査済みの全体 plan を使って手順4へ進む。
+2. DEV で IAM の作成が必要なら全体 plan を破棄する。作成が必要な場合や tier・MFA を
+   変更する場合は、Cognito への書き込み前に IAM 2件に限定した plan を検査する。
+   作成が必要な場合だけ適用する。tier の変更が必要なら `enable_passkeys=false` の
+   全体 plan で Essentials を先に準備する。
+3. GetUserPoolMfaConfig の既存 MFA 設定を保持し、RP ID・本人確認必須・Factor を
    SetUserPoolMfaConfig で設定する。SMS を含む既存設定を送信し、読み戻しで全設定の
-   一致を要求する。一致しなければ停止する。
-3. **その後に新しい Terraform plan を作成**する。Provider の MFA API 呼出しを起こす
-   6項目の差分・未知値、プール作成・削除・置換があれば apply を拒否する。
+   一致を要求する。一致しなければ停止する。書き込み後には必ず新しい全体 plan を作成する。
+   すべての全体 plan で、Provider の MFA API 呼出しを起こす6項目の差分・未知値やプールの
+   作成・削除・置換を拒否する。DEV の全体 plan は SMS 用 IAM 2件が `no-op` の場合のみ適用する。
 4. 許可した plan を適用し、Factor、MFA、RP ID、tier、Pool の第一要素、Client の
    `ALLOW_USER_AUTH` を再取得する。一致しない場合はデプロイ失敗とする。
 5. 管理画面ビルドも同じ読み取り確認を要求し、確認済みの MFA policy とパスキー有効化を埋め込む。
@@ -93,6 +96,11 @@ ARN に制限する。送信権限は対象リージョンの `sns:Publish`。�
 ARN を持たないため `Resource = "*"` が必要になる。これは既存 SMS 送信能力を復元する
 変更であり、送信が利用されれば SMS 料金が発生し得る。TOTP 設定や利用者の MFA 選択は変更しない。
 PRD のロール復元は含めない。
+
+ロールまたは inline policy の更新・削除・置換や、plan 上での検査対象の欠落・重複は拒否する。
+復旧用の plan では対象外のリソース変更も拒否する。全体 plan で作成を検出してから復元する場合、
+全体 plan を再作成するため、従来より時間がかかることがある。通常時の読み取り確認では
+`SetUserPoolMfaConfig` による SMS 権限の検査や実際の SMS 配信は確認できない。
 
 復元後も通常の全体 plan と MFA 読み戻しを必ず実行する。DEV のロール作成直後の IAM
 伝播遅延に限り、SMS ロールの信頼・アクセス権エラーを最大6回、合計31秒の待機で再試行する。
