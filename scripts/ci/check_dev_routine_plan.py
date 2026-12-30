@@ -60,6 +60,15 @@ READS = {
     "module.monitoring.data.aws_caller_identity.monitoring",
     "module.storage.data.aws_caller_identity.current",
 }
+# Refreshed attributes that rejection diagnostics name, with the JSON type both
+# sides must have. Any other changed attribute or resource counts as other.
+DRIFT = {
+    ("aws_acm_certificate", "not_before"): ("drift_acm_validity", str),
+    ("aws_acm_certificate", "not_after"): ("drift_acm_validity", str),
+    ("aws_acm_certificate", "renewal_eligibility"): ("drift_acm_renewal", str),
+    ("aws_acm_certificate", "renewal_summary"): ("drift_acm_renewal", list),
+    ("aws_cloudfront_distribution", "etag"): ("drift_cloudfront_etag", str),
+}
 
 
 def require(ok):
@@ -197,6 +206,38 @@ def check(plan):
         check_resource(plan, resource, account, seen)
 
 
+def drift_categories(item):
+    # A record counts once in each category it touches. A named attribute must
+    # be known, not sensitive and of its type on both sides. Unknown values,
+    # anything but a managed update and a record without a visible change are
+    # unknown. Masks of an equal value that differ only in shape, with no
+    # sensitive mark on either side, are not a change.
+    change = item["change"]
+    before, after = change["before"], change["after"]
+    masks = (change.get("after_unknown", {}), change.get("before_sensitive", False),
+             change.get("after_sensitive", False))
+    require(change["actions"] == ["update"] and item["mode"] == "managed" and "deposed" not in item)
+    require(isinstance(before, dict) and isinstance(after, dict) and isinstance(item["type"], str))
+    require(all(isinstance(mask, (dict, bool)) for mask in masks))
+    names = DRIFT if item["provider_name"] == PROVIDERS["aws"] else {}
+    found = set() if known(masks[0]) else {"drift_unknown"}
+    for field in before.keys() | after.keys():
+        unknown, *sensitive = (mask.get(field, False) if isinstance(mask, dict) else mask for mask in masks)
+        values = before.get(field), after.get(field)
+        if not known(unknown) or (field in before and field in after and same(*values)
+                                  and (same(*sensitive) or all(map(known, sensitive)))):
+            continue
+        if (item["type"], field) not in names:
+            found.add("drift_other")
+            continue
+        category, kind = names[item["type"], field]
+        entries = [entry for value in values if isinstance(value, list) for entry in value]
+        shaped = all(isinstance(value, kind) for value in values) and all(isinstance(e, dict) for e in entries)
+        found.add(category if shaped and all(map(known, sensitive)) else "drift_unknown")
+    require(found)
+    return found
+
+
 def rejection_counts(plan):
     # Diagnostic only. A malformed record, output or ZIP must never turn
     # a rejected plan into a successful check. Categories can overlap.
@@ -208,12 +249,24 @@ def rejection_counts(plan):
         outputs=0, code_updates=0, denied_updates=0, unknown_updates=0,
         policy_unknown=0, configuration_changes=0, denied_reads=0,
         archive_reads=0, identity_reads=0, pending_dependency=0, other_rejected=0,
+        drift_acm_validity=0, drift_acm_renewal=0, drift_cloudfront_etag=0, drift_other=0, drift_unknown=0,
     )
     for change in plan.get("output_changes", {}).values():
         try:
             unchanged(change)
         except Exception:
             counts["outputs"] += 1
+    # Each drift record counts in at least one drift_* category, independent
+    # of resource_changes. Only a list holds records: any other container,
+    # even an empty one, is a single unknown record.
+    drift = plan.get("resource_drift", [])
+    for item in drift if isinstance(drift, list) else [None]:
+        try:
+            found = drift_categories(item)
+        except Exception:
+            found = {"drift_unknown"}
+        for category in found:
+            counts[category] += 1
 
     account, seen = dev_account(), set()
     for item in plan["resource_changes"]:
