@@ -1210,3 +1210,32 @@ func TestHandler_RejectsReservedSentinelIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestJourneyOnlyReadsOwnJournal(t *testing.T) {
+	defer setupTest(t)()
+	dynamoClientGetter = func() (DynamoDBClientInterface, error) {
+		return &MockDynamoDBClient{GetItemFunc: func(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+			if in.Key["id"].(*types.AttributeValueMemberS).Value != "JOURNEY#user-123" || !*in.ConsistentRead {
+				t.Fatal("unexpected journal lookup")
+			}
+			return &dynamodb.GetItemOutput{}, nil
+		}}, nil
+	}
+	req := createAuthenticatedRequest("_journey")
+	req.QueryStringParameters = map[string]string{"userId": "other"}
+	resp, err := Handler(t.Context(), req)
+	if err != nil || resp.StatusCode != 200 || resp.Body != "{\"entries\":[]}" || resp.Headers["Cache-Control"] != "no-store" {
+		t.Fatal(resp, err)
+	}
+	for _, tc := range []struct {
+		req    events.APIGatewayProxyRequest
+		status int
+	}{
+		{createUnauthenticatedRequest("_journey"), 401}, {createAuthenticatedRequest("JOURNEY#other"), 404},
+	} {
+		got, _ := Handler(t.Context(), tc.req)
+		if got.StatusCode != tc.status {
+			t.Fatal(got)
+		}
+	}
+}

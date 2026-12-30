@@ -1,4 +1,10 @@
 import { test, expect } from '../fixtures/csp';
+import {
+  assertApiSharesAdminOrigin,
+  checkAdminListFromBrowser,
+  resolveApiBase,
+} from '../utils/adminAuth';
+import { ADMIN_LOGIN_LIST_ANNOTATION } from '../utils/safeReporter';
 
 /**
  * 管理画面認証フローの最小限E2Eテスト
@@ -34,9 +40,21 @@ test.describe('Admin Authentication - Minimal E2E', () => {
     // 実 AWS 環境 (MSW 無効) では実在する Cognito ユーザーが必要。
     // CI では auth モジュールが作るテストユーザーの認証情報が SSM 経由で
     // 渡る (deploy.yml)。手元での実環境実行など未設定の場合のみスキップする。
-    test.skip(
+    // deploy.yml の Admin ステップは E2E_ADMIN_API_CHECK=required を設定し、
+    // 認証情報の欠落を skip (= 検査未実施のまま成功) ではなく失敗にする。
+    const missingRealCredentials =
       process.env.VITE_ENABLE_MSW_MOCK === 'false' &&
-        !(process.env.TEST_ADMIN_EMAIL && process.env.TEST_ADMIN_PASSWORD),
+      !(process.env.TEST_ADMIN_EMAIL && process.env.TEST_ADMIN_PASSWORD);
+    if (
+      missingRealCredentials &&
+      process.env.E2E_ADMIN_API_CHECK === 'required'
+    ) {
+      throw new Error(
+        'E2E_ADMIN_API_CHECK=required but TEST_ADMIN_EMAIL/TEST_ADMIN_PASSWORD are not both set'
+      );
+    }
+    test.skip(
+      missingRealCredentials,
       '実環境では TEST_ADMIN_EMAIL/TEST_ADMIN_PASSWORD が必要'
     );
 
@@ -46,6 +64,28 @@ test.describe('Admin Authentication - Minimal E2E', () => {
     // Assert: ダッシュボードにリダイレクトされることを確認
     await page.waitForURL('**/dashboard', { timeout: 10000 });
     expect(page.url()).toContain('/dashboard');
+
+    // 実環境では、ログインしたブラウザ自身 (DEV ゲート Cookie + Bearer) から admin API が
+    // 成功することまで確かめる。画面遷移だけでは、Cookie を失った画面の API 呼び出しが
+    // CloudFront で 401 になっていても成功に見える。global-teardown の一覧検査は
+    // 別ブラウザでの独立ログインなので、この確認の代わりにはならない。
+    // 成功 = 転送なしの HTTP 200 + JSON + items 配列 (utils/adminAuth.ts)。API の 3xx は
+    // 転送先へ送る前に中止される (utils/devAuth.ts)。失敗理由は固定文言と HTTP 状態だけ。
+    if (process.env.VITE_ENABLE_MSW_MOCK === 'false') {
+      const adminBase = (test.info().project.use.baseURL ?? '').replace(
+        /\/*$/,
+        '/'
+      );
+      const apiBase = resolveApiBase(adminBase);
+      assertApiSharesAdminOrigin(adminBase, apiBase);
+      const problem = await checkAdminListFromBrowser(page, apiBase);
+      // 境界が中止したリクエスト (API の転送など) があれば、その種別で先に失敗させる
+      await adminLoginPage.assertNoBlockedRequests('the admin API check');
+      expect(problem, 'admin API list from the logged-in browser').toBeNull();
+      // 正常ログイン → 画面からの一覧が通った試行だけに付ける印。required の実行は
+      // この印を持つ成功試行が無ければ失敗になる (utils/safeReporter.ts)。
+      test.info().annotations.push({ ...ADMIN_LOGIN_LIST_ANNOTATION });
+    }
   });
 
   test('should show error message with invalid credentials', async ({

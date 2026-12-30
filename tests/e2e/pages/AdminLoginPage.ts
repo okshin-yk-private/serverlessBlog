@@ -1,5 +1,40 @@
-import { Page } from '@playwright/test';
+import { test, type BrowserContext, type Page } from '@playwright/test';
+import {
+  DEV_SESSION_COOKIE_NAME,
+  guardAdminBrowserContext,
+  isWithinAdmin,
+  type AdminBrowserGuard,
+} from '../utils/devAuth';
 import { BasePage } from './BasePage';
+
+/** コンテキストごとに 1 回だけ境界を設定する (同じテスト内で navigate を繰り返しても重ねない) */
+const guards = new WeakMap<BrowserContext, Promise<AdminBrowserGuard>>();
+function guardFor(
+  context: BrowserContext,
+  base: string
+): Promise<AdminBrowserGuard> {
+  let guard = guards.get(context);
+  if (!guard) {
+    guard = guardAdminBrowserContext(context, base);
+    guards.set(context, guard);
+  }
+  return guard;
+}
+
+/**
+ * 実環境 (VITE_ENABLE_MSW_MOCK=false) の spec 実行中なら、project の admin baseURL
+ * (末尾スラッシュ付き) を返す。MSW のローカル実行や test 外 (global-teardown は
+ * utils/adminAuth.ts で同じ確認を自前で行う) では undefined を返し、確認しない。
+ */
+function realAdminBaseURL(): string | undefined {
+  if (process.env.VITE_ENABLE_MSW_MOCK !== 'false') return undefined;
+  try {
+    const base = test.info().project.use.baseURL;
+    return base ? base.replace(/\/*$/, '/') : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * 管理画面ログインページオブジェクト
@@ -25,18 +60,65 @@ export class AdminLoginPage extends BasePage {
   }
 
   /**
+   * 実環境では、資格情報を入力・送信する前に、ページが admin オリジン
+   * (scheme + host + port) の admin パス配下にあることを確認する。外れていれば
+   * 入力せずに失敗させる (メッセージに URL は含めない)。
+   */
+  private async assertOnAdmin(stage: string): Promise<void> {
+    const base = realAdminBaseURL();
+    if (!base) return;
+    const guard = await guardFor(this.page.context(), base);
+    if (guard.violated()) {
+      throw new Error(
+        `admin login stopped before ${stage}: a request outside the admin origin was blocked`
+      );
+    }
+    if (!isWithinAdmin(this.page.url(), base)) {
+      throw new Error(
+        `admin login stopped before ${stage}: the page is outside the admin origin`
+      );
+    }
+  }
+
+  /**
+   * 実環境で、送信先の境界 (utils/devAuth.ts) が 1 件でもリクエストを中止していれば失敗させる
+   * (admin オリジン外への送信、admin API の転送など。メッセージに URL は含めない)。
+   */
+  async assertNoBlockedRequests(stage: string): Promise<void> {
+    const base = realAdminBaseURL();
+    if (!base) return;
+    const guard = await guardFor(this.page.context(), base);
+    const counts = guard.violations();
+    if (guard.violated()) {
+      throw new Error(
+        `blocked requests after ${stage}: navigation=${counts.navigation}, ` +
+          `subresource=${counts.subresource}, apiRedirect=${counts.apiRedirect}`
+      );
+    }
+  }
+
+  /**
    * ログインページに移動
+   *
+   * 実環境では、最初の遷移より前にコンテキストへ送信先の境界 (utils/devAuth.ts) を
+   * 設定する: admin オリジンへの転送は実際の応答で 1 段ずつ確かめ、同じホストの別ポート
+   * など admin オリジン外 (Cognito 等の amazonaws.com を除く) へは送信前に中止する
+   * (ブラウザはホスト限定の DEV ゲート Cookie を同一ホストの別ポートにも送るため)。
    */
   async navigate(): Promise<void> {
+    const base = realAdminBaseURL();
+    if (base) await guardFor(this.page.context(), base);
     // BaseURLからの相対パスでログインページに移動
     await this.goto('/login');
     await this.waitForPageLoad();
+    await this.assertOnAdmin('filling the form');
   }
 
   /**
    * メールアドレスを入力
    */
   async enterEmail(email: string): Promise<void> {
+    await this.assertOnAdmin('entering the email');
     await this.fill(this.selectors.emailInput, email);
   }
 
@@ -48,6 +130,7 @@ export class AdminLoginPage extends BasePage {
       name: 'パスワードでログインする',
     });
     if (await passwordMode.isVisible()) await passwordMode.click();
+    await this.assertOnAdmin('entering the password');
     await this.fill(this.selectors.passwordInput, password);
   }
 
@@ -64,6 +147,7 @@ export class AdminLoginPage extends BasePage {
    * (admin-crud.spec.ts のローカル失敗の真因)。
    */
   async clickLogin(): Promise<void> {
+    await this.assertOnAdmin('submitting the form');
     await this.click(this.selectors.loginButton);
 
     // ネットワークレスポンスではなく UI の結果 (成功 = /dashboard への遷移完了、
@@ -171,6 +255,16 @@ export class AdminLoginPage extends BasePage {
    * 認証情報をクリア（テスト用）
    */
   async clearCredentials(): Promise<void> {
-    await this.clearAllStorage();
+    // DEV の環境ゲート Cookie は残す: 消すと、画面からの /api/* 呼び出しが
+    // CloudFront で 401 になる (Basic は 401 チャレンジ時にしか再送されず、Bearer と
+    // 同じ Authorization ヘッダーを使う API リクエストでは使えない)。
+    await this.clearLocalStorage();
+    await this.clearSessionStorage();
+    const context = this.page.context();
+    const keep = (await context.cookies()).filter(
+      (c) => c.name === DEV_SESSION_COOKIE_NAME
+    );
+    await context.clearCookies();
+    if (keep.length > 0) await context.addCookies(keep);
   }
 }

@@ -31,6 +31,7 @@ import (
 	"serverless-blog/go-functions/internal/buildtrigger"
 	"serverless-blog/go-functions/internal/clients"
 	"serverless-blog/go-functions/internal/domain"
+	"serverless-blog/go-functions/internal/journey"
 	"serverless-blog/go-functions/internal/markdown"
 	"serverless-blog/go-functions/internal/middleware"
 	"serverless-blog/go-functions/internal/poststore"
@@ -84,6 +85,21 @@ func Handler(ctx context.Context, request events.APIGatewayProxyRequest) (events
 }
 
 func handleRequest(ctx context.Context, request events.APIGatewayProxyRequest) (events.APIGatewayProxyResponse, error) {
+	if request.PathParameters["id"] == journey.Resource {
+		user := auth.UserID(request)
+		if user == "" {
+			return middleware.MessageResponse(401, "unauthorized")
+		}
+		db, table, errResp := getClientAndTable(ctx)
+		if errResp != nil {
+			return *errResp, nil
+		}
+		return journey.Save(ctx, db, table, user, request.Body)
+	}
+	return updateArticle(ctx, request)
+}
+
+func updateArticle(ctx context.Context, request events.APIGatewayProxyRequest) (events.APIGatewayProxyResponse, error) {
 	// Validate and parse request
 	postID, req, userID, errResp := validateAndParseRequest(request)
 	if errResp != nil {

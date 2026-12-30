@@ -3,6 +3,8 @@ import { useState, useEffect } from 'react';
 import { getPosts } from '../api/posts';
 import type { Post } from '../api/posts';
 import AdminLayout from '../components/AdminLayout';
+import { Landscape } from '../journey/Landscape';
+import '../journey/journey.css';
 import { DashboardSkeleton } from '../components/skeleton';
 
 const DashboardPage = () => {
@@ -86,6 +88,12 @@ const DashboardPage = () => {
       subtitle="Bone of my fallacy 管理画面へようこそ"
     >
       <div data-testid="dashboard">
+        <Link to="/journey" className="journey-cover journey-teaser">
+          <Landscape lights={0} chapter={1} />
+          <span className="journey-kicker">Journey / 自分だけの記録</span>
+          <strong>冒険地図を開く →</strong>
+          <span>かつて書いた記事に、今の自分から返事を。</span>
+        </Link>
         {/* 記事統計 */}
         <div className="admin-stat-grid">
           <div className="admin-stat-card">

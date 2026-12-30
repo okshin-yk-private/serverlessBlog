@@ -11,15 +11,17 @@ import (
 )
 
 const (
+	// JourneyPrefix isolates private journal pages and milestone reservations.
+	JourneyPrefix         = "JOURNEY#"
 	siteBuildStateItemID  = "__SITE_BUILD_STATE__"
 	slugReservationPrefix = "SLUG#"
 )
 
 // IsReservedID reports whether id belongs to an internal DynamoDB sentinel row
-// (site-build coordinator state or slug uniqueness reservation) rather than a
+// (journey data, site-build coordinator state or slug uniqueness reservation) rather than a
 // user-managed post or category item.
 func IsReservedID(id string) bool {
-	return id == siteBuildStateItemID || strings.HasPrefix(id, slugReservationPrefix)
+	return strings.HasPrefix(id, JourneyPrefix) || id == siteBuildStateItemID || strings.HasPrefix(id, slugReservationPrefix)
 }
 
 // VersionCondition supports existing items that predate version tracking.

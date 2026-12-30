@@ -47,6 +47,18 @@ variable "create_e2e_test_user" {
   description = "Create a Cognito user for post-deploy E2E tests (non-production only)"
 }
 
+variable "e2e_test_user_enabled" {
+  type        = bool
+  default     = false
+  description = "Whether the E2E test user may sign in. Defaults to false so a normal apply never re-enables a user disabled outside Terraform; changing it updates the user in place."
+}
+
+variable "e2e_sign_in_approval" {
+  type        = string
+  default     = null
+  description = "Ordering only: a reviewed sign-in approval record (DEV) that must be written before the E2E user is updated. Its content is judged by the plan guard, not here. Null (default) changes nothing."
+}
+
 variable "e2e_test_user_email" {
   type        = string
   default     = "e2e-admin@example.com"

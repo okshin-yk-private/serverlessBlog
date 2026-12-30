@@ -1,4 +1,9 @@
-import { test, expect } from '../fixtures/csp';
+import { test as cspTest, expect } from '../fixtures/csp';
+import { publicBoundaryFixtures } from '../utils/devAuth';
+
+// 実環境 (VITE_ENABLE_MSW_MOCK=false) では、ページを作る前に送信先の境界を設定する
+// (同じホストの別ポート・別スキームへ DEV ゲート Cookie を送らせない。utils/devAuth.ts)
+const test = cspTest.extend(publicBoundaryFixtures);
 
 /**
  * 記事詳細ページの最小限E2Eテスト
