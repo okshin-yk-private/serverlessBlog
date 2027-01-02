@@ -305,93 +305,113 @@ resource "aws_cloudfront_function" "public_ssg" {
   ]
   code = <<-EOF
 import cf from 'cloudfront';
-const kvs = cf.kvs();
+var kvs = null;
+try {
+  kvs = cf.kvs();
+} catch (error) {
+  kvs = null;
+}
 
 ${local.viewer_guard}
 
 async function handler(event) {
-  var request = event.request;
-  var denied = guardRequest(request);
-  if (denied) return denied;
-  var uri = request.uri;
-  // A missing bucket is an incomplete/unavailable release, never proof of 404.
-  // All 32 immutable buckets are published atomically with activeRevision.
-  delete request.headers['x-blog-public-not-found'];
+  var stage = 'guard';
+  try {
+    var request = event.request;
+    var denied = guardRequest(request);
+    if (denied) return denied;
+    stage = 'preprocess';
+    var uri = request.uri;
+    // A missing bucket is an incomplete/unavailable release, never proof of 404.
+    // All 32 immutable buckets are published atomically with activeRevision.
+    delete request.headers['x-blog-public-not-found'];
 
-  // Known file extensions for web assets
-  var knownExtensions = ['html','htm','js','mjs','cjs','css','json','xml','txt','jpg','jpeg','png','gif','webp','svg','ico','avif','woff','woff2','ttf','eot','otf','pdf','mp3','mp4','webm','ogg','map','wasm'];
+    // Known file extensions for web assets
+    var knownExtensions = ['html','htm','js','mjs','cjs','css','json','xml','txt','jpg','jpeg','png','gif','webp','svg','ico','avif','woff','woff2','ttf','eot','otf','pdf','mp3','mp4','webm','ogg','map','wasm'];
 
-  // Check for file extension in last segment
-  var segments = uri.split('/');
-  var lastSegment = segments[segments.length - 1];
+    // Check for file extension in last segment
+    var segments = uri.split('/');
+    var lastSegment = segments[segments.length - 1];
 
-  if (lastSegment !== '') {
-    var lastDotIndex = lastSegment.lastIndexOf('.');
-    if (lastDotIndex > 0) {
-      var ext = lastSegment.substring(lastDotIndex + 1).toLowerCase();
-      for (var i = 0; i < knownExtensions.length; i++) {
-        if (knownExtensions[i] === ext) {
-          lastSegment = '';
-          break;
+    if (lastSegment !== '') {
+      var lastDotIndex = lastSegment.lastIndexOf('.');
+      if (lastDotIndex > 0) {
+        var ext = lastSegment.substring(lastDotIndex + 1).toLowerCase();
+        for (var i = 0; i < knownExtensions.length; i++) {
+          if (knownExtensions[i] === ext) {
+            lastSegment = '';
+            break;
+          }
         }
       }
     }
-  }
 
-  // Release prefixes are internal origin paths, never viewer-facing routes.
-  var decodedUri;
-  try { decodedUri = decodeURIComponent(uri); } catch (error) { decodedUri = '/releases'; }
-  if (decodedUri === '/releases' || decodedUri.indexOf('/releases/') === 0 ||
-      /(^|\/)\.{1,2}(\/|$)/.test(decodedUri)) {
-    return { statusCode: 404, statusDescription: 'Not Found',
-      headers: { 'cache-control': { value: 'no-store' } } };
-  }
+    // Release prefixes are internal origin paths, never viewer-facing routes.
+    var decodedUri;
+    try { decodedUri = decodeURIComponent(uri); } catch (error) { decodedUri = '/releases'; }
+    if (decodedUri === '/releases' || decodedUri.indexOf('/releases/') === 0 ||
+        /(^|\/)\.{1,2}(\/|$)/.test(decodedUri)) {
+      return { statusCode: 404, statusDescription: 'Not Found',
+        headers: { 'cache-control': { value: 'no-store' } } };
+    }
 
-  // These paths use separate origins/cache behaviors and are never versioned.
-  if (uri === '/_astro' || uri.indexOf('/_astro/') === 0 ||
-      uri === '/api' ||
-      uri.indexOf('/api/') === 0 ||
-      uri === '/admin' ||
-      uri.indexOf('/admin/') === 0 ||
-      uri === '/images' ||
-      uri.indexOf('/images/') === 0) {
-    return request;
-  }
-
-  // Rewrite extensionless public routes to Astro's generated index.html.
-  if (lastSegment !== '') {
-    request.uri = uri + '/index.html';
-  } else if (uri.charAt(uri.length - 1) === '/') {
-    request.uri = uri + 'index.html';
-  }
-
-  // KVS is eventually consistent. Both releases remain complete while this
-  // value propagates, and shared hashed assets are kept outside the release.
-  try {
-    var revision = await kvs.get('activeRevision');
-    if (/^r\d+(?:-[a-z0-9][a-z0-9._-]*)?$/.test(revision)) {
-      var objectPath = decodeURIComponent(request.uri);
-      var hash = 2166136261;
-      for (var j = 0; j < objectPath.length; j++) {
-        hash ^= objectPath.charCodeAt(j);
-        hash = Math.imul(hash, 16777619);
-      }
-      var rawPaths = await kvs.get('routes:v1:' + revision + ':' + ((hash >>> 0) % 32));
-      var paths = JSON.parse(rawPaths);
-      if (!Array.isArray(paths)) throw new Error('Invalid route index');
-      if (paths.indexOf(objectPath) === -1) {
-        request.uri = '/404.html';
-        request.headers['x-blog-public-not-found'] = { value: '1' };
-        // The shared 404 object must produce a complete 200/HEAD before conversion.
-        var conditional = ['if-none-match','if-modified-since','if-match','if-unmodified-since','range','if-range'];
-        for (var h = 0; h < conditional.length; h++) delete request.headers[conditional[h]];
-      }
-      request.uri = '/releases/' + revision + request.uri;
+    // These paths use separate origins/cache behaviors and are never versioned.
+    if (uri === '/_astro' || uri.indexOf('/_astro/') === 0 ||
+        uri === '/api' ||
+        uri.indexOf('/api/') === 0 ||
+        uri === '/admin' ||
+        uri.indexOf('/admin/') === 0 ||
+        uri === '/images' ||
+        uri.indexOf('/images/') === 0) {
       return request;
     }
+
+    // Rewrite extensionless public routes to Astro's generated index.html.
+    if (lastSegment !== '') {
+      request.uri = uri + '/index.html';
+    } else if (uri.charAt(uri.length - 1) === '/') {
+      request.uri = uri + 'index.html';
+    }
+
+    // KVS is eventually consistent. Both releases remain complete while this
+    // value propagates, and shared hashed assets are kept outside the release.
+    stage = 'kvs_init';
+    if (kvs && typeof kvs.get === 'function') {
+      stage = 'revision_get';
+      var revision = await kvs.get('activeRevision');
+      if (typeof revision === 'string' && /^r\d+(?:-[a-z0-9][a-z0-9._-]*)?$/.test(revision)) {
+        stage = 'route_key';
+        var objectPath = decodeURIComponent(request.uri);
+        var hash = 2166136261;
+        for (var j = 0; j < objectPath.length; j++) {
+          hash ^= objectPath.charCodeAt(j);
+          hash = Math.imul(hash, 16777619);
+        }
+        stage = 'route_get';
+        var rawPaths = await kvs.get('routes:v1:' + revision + ':' + ((hash >>> 0) % 32));
+        stage = 'route_parse';
+        var paths = JSON.parse(rawPaths);
+        if (Array.isArray(paths)) {
+          stage = 'route_apply';
+          if (paths.indexOf(objectPath) === -1) {
+            request.uri = '/404.html';
+            request.headers['x-blog-public-not-found'] = { value: '1' };
+            // The shared 404 object must produce a complete 200/HEAD before conversion.
+            var conditional = ['if-none-match','if-modified-since','if-match','if-unmodified-since','range','if-range'];
+            for (var h = 0; h < conditional.length; h++) delete request.headers[conditional[h]];
+          }
+          request.uri = '/releases/' + revision + request.uri;
+          return request;
+        }
+        stage = 'route_invalid';
+      } else {
+        stage = 'revision_invalid';
+      }
+    }
   } catch (error) {
-    // An unavailable pointer must not expose unverified legacy root content.
+    // An unavailable pointer or unexpected runtime error must fail closed.
   }
+  try { console.log('public_ssg_error:' + stage); } catch (logError) {}
   return { statusCode: 503, statusDescription: 'Service Unavailable',
     headers: { 'cache-control': { value: 'no-store' } } };
 }
@@ -411,90 +431,110 @@ resource "aws_cloudfront_function" "public_combined" {
   ]
   code = <<-EOF
 import cf from 'cloudfront';
-const kvs = cf.kvs();
+var kvs = null;
+try {
+  kvs = cf.kvs();
+} catch (error) {
+  kvs = null;
+}
 
 ${local.viewer_guard}
 
 async function handler(event) {
-  var request = event.request;
-  var denied = guardRequest(request);
-  if (denied) return denied;
-  var uri = request.uri;
-  // A missing bucket is an incomplete/unavailable release, never proof of 404.
-  // All 32 immutable buckets are published atomically with activeRevision.
-  delete request.headers['x-blog-public-not-found'];
+  var stage = 'guard';
+  try {
+    var request = event.request;
+    var denied = guardRequest(request);
+    if (denied) return denied;
+    stage = 'preprocess';
+    var uri = request.uri;
+    // A missing bucket is an incomplete/unavailable release, never proof of 404.
+    // All 32 immutable buckets are published atomically with activeRevision.
+    delete request.headers['x-blog-public-not-found'];
 
-  // Known file extensions for web assets
-  var knownExtensions = ['html','htm','js','mjs','cjs','css','json','xml','txt','jpg','jpeg','png','gif','webp','svg','ico','avif','woff','woff2','ttf','eot','otf','pdf','mp3','mp4','webm','ogg','map','wasm'];
+    // Known file extensions for web assets
+    var knownExtensions = ['html','htm','js','mjs','cjs','css','json','xml','txt','jpg','jpeg','png','gif','webp','svg','ico','avif','woff','woff2','ttf','eot','otf','pdf','mp3','mp4','webm','ogg','map','wasm'];
 
-  // Check for file extension in last segment
-  var segments = uri.split('/');
-  var lastSegment = segments[segments.length - 1];
+    // Check for file extension in last segment
+    var segments = uri.split('/');
+    var lastSegment = segments[segments.length - 1];
 
-  if (lastSegment !== '') {
-    var lastDotIndex = lastSegment.lastIndexOf('.');
-    if (lastDotIndex > 0) {
-      var ext = lastSegment.substring(lastDotIndex + 1).toLowerCase();
-      for (var i = 0; i < knownExtensions.length; i++) {
-        if (knownExtensions[i] === ext) {
-          lastSegment = '';
-          break;
+    if (lastSegment !== '') {
+      var lastDotIndex = lastSegment.lastIndexOf('.');
+      if (lastDotIndex > 0) {
+        var ext = lastSegment.substring(lastDotIndex + 1).toLowerCase();
+        for (var i = 0; i < knownExtensions.length; i++) {
+          if (knownExtensions[i] === ext) {
+            lastSegment = '';
+            break;
+          }
         }
       }
     }
-  }
 
-  // Release prefixes are internal origin paths, never viewer-facing routes.
-  var decodedUri;
-  try { decodedUri = decodeURIComponent(uri); } catch (error) { decodedUri = '/releases'; }
-  if (decodedUri === '/releases' || decodedUri.indexOf('/releases/') === 0 ||
-      /(^|\/)\.{1,2}(\/|$)/.test(decodedUri)) {
-    return { statusCode: 404, statusDescription: 'Not Found',
-      headers: { 'cache-control': { value: 'no-store' } } };
-  }
+    // Release prefixes are internal origin paths, never viewer-facing routes.
+    var decodedUri;
+    try { decodedUri = decodeURIComponent(uri); } catch (error) { decodedUri = '/releases'; }
+    if (decodedUri === '/releases' || decodedUri.indexOf('/releases/') === 0 ||
+        /(^|\/)\.{1,2}(\/|$)/.test(decodedUri)) {
+      return { statusCode: 404, statusDescription: 'Not Found',
+        headers: { 'cache-control': { value: 'no-store' } } };
+    }
 
-  // These paths use separate origins/cache behaviors and are never versioned.
-  if (uri === '/_astro' || uri.indexOf('/_astro/') === 0 ||
-      uri === '/api' ||
-      uri.indexOf('/api/') === 0 ||
-      uri === '/admin' ||
-      uri.indexOf('/admin/') === 0 ||
-      uri === '/images' ||
-      uri.indexOf('/images/') === 0) {
-    return request;
-  }
-
-  if (lastSegment !== '') {
-    request.uri = uri + '/index.html';
-  } else if (uri.charAt(uri.length - 1) === '/') {
-    request.uri = uri + 'index.html';
-  }
-
-  try {
-    var revision = await kvs.get('activeRevision');
-    if (/^r\d+(?:-[a-z0-9][a-z0-9._-]*)?$/.test(revision)) {
-      var objectPath = decodeURIComponent(request.uri);
-      var hash = 2166136261;
-      for (var j = 0; j < objectPath.length; j++) {
-        hash ^= objectPath.charCodeAt(j);
-        hash = Math.imul(hash, 16777619);
-      }
-      var rawPaths = await kvs.get('routes:v1:' + revision + ':' + ((hash >>> 0) % 32));
-      var paths = JSON.parse(rawPaths);
-      if (!Array.isArray(paths)) throw new Error('Invalid route index');
-      if (paths.indexOf(objectPath) === -1) {
-        request.uri = '/404.html';
-        request.headers['x-blog-public-not-found'] = { value: '1' };
-        // The shared 404 object must produce a complete 200/HEAD before conversion.
-        var conditional = ['if-none-match','if-modified-since','if-match','if-unmodified-since','range','if-range'];
-        for (var h = 0; h < conditional.length; h++) delete request.headers[conditional[h]];
-      }
-      request.uri = '/releases/' + revision + request.uri;
+    // These paths use separate origins/cache behaviors and are never versioned.
+    if (uri === '/_astro' || uri.indexOf('/_astro/') === 0 ||
+        uri === '/api' ||
+        uri.indexOf('/api/') === 0 ||
+        uri === '/admin' ||
+        uri.indexOf('/admin/') === 0 ||
+        uri === '/images' ||
+        uri.indexOf('/images/') === 0) {
       return request;
     }
+
+    if (lastSegment !== '') {
+      request.uri = uri + '/index.html';
+    } else if (uri.charAt(uri.length - 1) === '/') {
+      request.uri = uri + 'index.html';
+    }
+
+    stage = 'kvs_init';
+    if (kvs && typeof kvs.get === 'function') {
+      stage = 'revision_get';
+      var revision = await kvs.get('activeRevision');
+      if (typeof revision === 'string' && /^r\d+(?:-[a-z0-9][a-z0-9._-]*)?$/.test(revision)) {
+        stage = 'route_key';
+        var objectPath = decodeURIComponent(request.uri);
+        var hash = 2166136261;
+        for (var j = 0; j < objectPath.length; j++) {
+          hash ^= objectPath.charCodeAt(j);
+          hash = Math.imul(hash, 16777619);
+        }
+        stage = 'route_get';
+        var rawPaths = await kvs.get('routes:v1:' + revision + ':' + ((hash >>> 0) % 32));
+        stage = 'route_parse';
+        var paths = JSON.parse(rawPaths);
+        if (Array.isArray(paths)) {
+          stage = 'route_apply';
+          if (paths.indexOf(objectPath) === -1) {
+            request.uri = '/404.html';
+            request.headers['x-blog-public-not-found'] = { value: '1' };
+            // The shared 404 object must produce a complete 200/HEAD before conversion.
+            var conditional = ['if-none-match','if-modified-since','if-match','if-unmodified-since','range','if-range'];
+            for (var h = 0; h < conditional.length; h++) delete request.headers[conditional[h]];
+          }
+          request.uri = '/releases/' + revision + request.uri;
+          return request;
+        }
+        stage = 'route_invalid';
+      } else {
+        stage = 'revision_invalid';
+      }
+    }
   } catch (error) {
-    // An unavailable pointer must not expose unverified legacy root content.
+    // An unavailable pointer or unexpected runtime error must fail closed.
   }
+  try { console.log('public_ssg_error:' + stage); } catch (logError) {}
   return { statusCode: 503, statusDescription: 'Service Unavailable',
     headers: { 'cache-control': { value: 'no-store' } } };
 }
