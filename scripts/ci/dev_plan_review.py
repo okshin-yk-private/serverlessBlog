@@ -258,6 +258,7 @@ def verify(api, env, event, now):
 def main(phase):
     env = os.environ
     summary = ["### DEV 個別保守の判断", ""]
+    outputs = ""  # Written only if everything in "try" succeeds.
     try:
         event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf8"))
         check, state = {"preflight": (preflight, "判断待ち"), "name": (name, "待機を開始"), "verify": (verify, "判断済み")}[phase]
@@ -269,11 +270,9 @@ def main(phase):
         summary += [f"{state}。{MEANING}。", "", f"- PR: {target['pr']}"]
         summary += [f"- {label}: `{target[key]}`" for label, key in (
             ("head", "head"), ("基点 (develop)", "base"), ("統合結果", "merge"), ("tree", "tree"), ("期限 (UTC)", "expires"))]
-        summary += ["- 承認の意味: この候補の公開関数2本の保守が別経路で完了したことを、承認者が実施者とは独立に確認した記録。"
-                    "未完了、未確認なら却下する。",
+        summary += ["- 承認の意味: この候補の公開関数2本の保守が別経路で完了したことを、承認者が実施者とは独立に確認した記録。未完了、未確認なら却下する。",
                     "- 承認は適用や保守の実施を許可しない。queue の新しい全体計画が「定常」でなければ統合できない。",
-                    "- 期限は実行開始から24時間。待機は自動で終わらず、期限後の承認は再確認で止まる。"
-                    "候補、基点、当事者、保護設定が変われば失効し、再実行では引き継がない。"]
+                    "- 期限は実行開始から24時間。待機は自動で終わらず、期限後の承認は再確認で止まる。候補、基点、当事者、保護設定が変われば失効し、再実行では引き継がない。"]
         code = 0
     except Stop as error:
         summary.append(f"停止: {error}。この経路では統合できない。")

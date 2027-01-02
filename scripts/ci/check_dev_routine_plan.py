@@ -637,7 +637,8 @@ def main():
         try:
             plan = json.load(sys.stdin, object_pairs_hook=unique)
         except Exception:
-            pass
+            # The report calls an unreadable plan indeterminate. It shows neither the input nor this error.
+            plan = None
         decision, text = report(plan, os.environ)
         sys.stdout.buffer.write(text.encode("utf8"))
         return EXITS[decision]

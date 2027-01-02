@@ -15,9 +15,8 @@ import re
 import subprocess
 import sys
 import tempfile
-import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
-from unittest import mock
 
 SCRIPT = Path(__file__).with_name("dev_plan_review.py")
 spec = importlib.util.spec_from_file_location("dev_plan_review", SCRIPT)
@@ -161,8 +160,8 @@ class Review(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.root / "output"), "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
             "DEV_DECISION_CANDIDATE": candidate, "DEV_DECISION_ENVIRONMENT": NAME, **env}
         stream = io.TextIOWrapper(io.BytesIO(), encoding="utf8")
-        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stream), \
-                mock.patch.object(review.core, "GitHub", lambda repository, token: API(state)):
+        with unittest.mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stream), \
+                unittest.mock.patch.object(review.core, "GitHub", lambda repository, token: API(state)):
             code = review.main(phase)
         stream.flush()
         text = stream.buffer.getvalue().decode("utf8")
@@ -278,7 +277,8 @@ class Review(unittest.TestCase):
             self.assertEqual(self.run_phase("verify", state, candidate, DEV_DECISION_ENVIRONMENT=name)[0], 1)
 
     def test_outputs_are_published_last(self):
-        with mock.patch.object(review, "MEANING", mock.MagicMock(__format__=mock.Mock(side_effect=ValueError(CANARY)))):
+        unreadable = unittest.mock.MagicMock(__format__=unittest.mock.Mock(side_effect=ValueError(CANARY)))
+        with unittest.mock.patch.object(review, "MEANING", unreadable):
             code, outputs, _ = self.run_phase("preflight", configured())
         self.assertEqual((code, outputs), (1, {}))
         with self.assertRaises(OSError):
