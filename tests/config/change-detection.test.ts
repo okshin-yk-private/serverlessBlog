@@ -209,25 +209,60 @@ describe('complete push and PR component detection', () => {
     });
   }
 
-  for (const [path, required] of [
-    ['go-functions/go.mod', 'true'],
-    ['go-functions/go.sum', 'true'],
-    ['go-functions/cmd/posts/create/main.go', 'true'],
-    ['go-functions/Makefile', 'true'],
-    ['scripts/ci/check_dev_routine_plan.py', 'true'],
-    ['scripts/ci/dev_oidc_auth.py', 'false'],
-    ['terraform/environments/dev/main.tf', 'false'],
-    ['frontend/admin/App.tsx', 'false'],
-    ['docs/deployment.md', 'false'],
+  // dev-routine requires the strict DEV plan. deploy-trigger only says that the
+  // push starts Deploy, which can carry infrastructure from an earlier push.
+  for (const [path, required, trigger] of [
+    ['go-functions/go.mod', 'true', 'true'],
+    ['go-functions/go.sum', 'true', 'true'],
+    ['go-functions/cmd/posts/create/main.go', 'true', 'true'],
+    ['go-functions/Makefile', 'true', 'true'],
+    ['terraform/environments/dev/main.tf', 'true', 'true'],
+    ['.terraform-version', 'true', 'false'],
+    ['scripts/configure_passkey_mfa.py', 'true', 'true'],
+    ['scripts/deploy_passkey_infrastructure.sh', 'true', 'true'],
+    ['scripts/rotate_dev_access.py', 'true', 'true'],
+    ['scripts/ci/check_dev_routine_plan.py', 'true', 'true'],
+    ['scripts/ci/dev_oidc_auth.py', 'true', 'true'],
+    ['scripts/ci/dev_plan_review.py', 'true', 'false'],
+    ['scripts/ci/detect-changes.sh', 'true', 'true'],
+    ['.github/workflows/ci-secure.yml', 'true', 'false'],
+    ['.github/workflows/deploy.yml', 'true', 'true'],
+    ['.github/workflows/security-scan.yml', 'false', 'false'],
+    ['frontend/admin/App.tsx', 'false', 'true'],
+    ['frontend/public-astro/index.astro', 'false', 'true'],
+    ['tests/config/a.test.ts', 'false', 'true'],
+    ['docs/deployment.md', 'false', 'false'],
   ]) {
     test(`DEV routine detection for ${path}`, () => {
       const repo = fixture();
       repo.write(path);
       repo.commit();
-      expect(flags(repo.detect('ci'))['dev-routine']).toBe(required);
-      expect(flags(repo.detect('deploy'))).not.toHaveProperty('dev-routine');
+      expect(flags(repo.detect('ci'))).toMatchObject({
+        'dev-routine': required,
+        'deploy-trigger': trigger,
+      });
+      const deploy = flags(repo.detect('deploy'));
+      expect(deploy).not.toHaveProperty('dev-routine');
+      expect(deploy).not.toHaveProperty('deploy-trigger');
     });
   }
+
+  test('deploy-trigger covers exactly the push paths of deploy.yml', () => {
+    const paths = (
+      Bun.YAML.parse(readFileSync('.github/workflows/deploy.yml', 'utf8')) as {
+        on: { push: { paths: string[] } };
+      }
+    ).on.push.paths;
+    const source = readFileSync(detector, 'utf8')
+      .split('# The push paths of deploy.yml')[1]
+      .split('case "$CHANGED_PATH" in\n')[1]
+      .split(')')[0];
+    const patterns = source
+      .split('|')
+      .map((path) => path.replace(/[\\\s]/g, ''))
+      .map((path) => path.replace(/\/\*$/, '/**'));
+    expect(patterns.sort()).toEqual([...paths].sort());
+  });
 
   for (const [path, go, terraform] of [
     ['go-functions/cmd/auth/login/main.go', 'true', 'false'],
@@ -358,6 +393,88 @@ describe('deploy base selection (#740)', () => {
     const result = select(repo.cwd, repo.base, repo.base);
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe(repo.base);
+  });
+});
+
+describe('infrastructure left undeployed by an earlier push', () => {
+  const steps = (
+    Bun.YAML.parse(readFileSync('.github/workflows/ci-secure.yml', 'utf8')) as {
+      jobs: Record<
+        string,
+        {
+          permissions: Record<string, string>;
+          steps: { id?: string; run?: string; env?: Record<string, string> }[];
+        }
+      >;
+    }
+  ).jobs['setup-labels'];
+  const pending = steps.steps.find((step) => step.id === 'pending')!;
+
+  function run(repo: ReturnType<typeof fixture>, gh: string) {
+    for (const script of ['deploy-base.sh', 'detect-changes.sh'])
+      repo.write(
+        `scripts/ci/${script}`,
+        readFileSync(`scripts/ci/${script}`, 'utf8')
+      );
+    const output = join(repo.cwd, 'output');
+    writeFileSync(output, '');
+    const result = spawnSync(
+      'bash',
+      ['-e', '-c', `gh() { ${gh}; }\n${pending.run}`],
+      {
+        cwd: repo.cwd,
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          GITHUB_REPOSITORY: 'fixture/repo',
+          GITHUB_SHA: repo.git('rev-parse', 'HEAD'),
+          GITHUB_OUTPUT: output,
+        },
+      }
+    );
+    expect(result.stdout + result.stderr).not.toContain('PRIVATE');
+    return [result.status, readFileSync(output, 'utf8')];
+  }
+
+  test('a site change after a failed infrastructure deploy requires the plan', () => {
+    const repo = fixture();
+    repo.write('terraform/main.tf');
+    const failed = repo.commit();
+    repo.write('frontend/admin/App.tsx');
+    repo.commit();
+    // This PR alone does not select the DEV plan.
+    expect(flags(repo.detect('ci', failed))).toMatchObject({
+      'dev-routine': 'false',
+      'deploy-trigger': 'true',
+    });
+    const required = [0, 'infrastructure=true\n'];
+    expect(run(repo, `echo ${repo.base}`)).toEqual(required);
+    // The infrastructure was deployed, so only the site is left.
+    expect(run(repo, `echo ${failed}`)).toEqual([0, 'infrastructure=false\n']);
+    // No, unreadable or unusable history is never read as "nothing pending".
+    for (const gh of [
+      'return 0',
+      'echo PRIVATE >&2; return 1',
+      `echo ${failed}; return 1`,
+      'echo PRIVATE',
+      `echo ${'f'.repeat(40)}`,
+    ]) {
+      expect(run(repo, gh), gh).toEqual(required);
+    }
+  });
+
+  test('uses the same history as Deploy without a new token permission', () => {
+    expect(pending.run).toContain(
+      'actions/workflows/deploy.yml/runs?branch=develop&event=push&status=success&per_page=1'
+    );
+    expect(pending.run).toContain(
+      'bash scripts/ci/deploy-base.sh "$GITHUB_SHA" "$LAST_SUCCESS"'
+    );
+    expect(pending.env).toEqual({ GH_TOKEN: '${{ github.token }}' });
+    expect(steps.permissions).toEqual({
+      contents: 'read',
+      'pull-requests': 'write',
+    });
   });
 });
 

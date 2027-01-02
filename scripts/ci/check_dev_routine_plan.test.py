@@ -38,8 +38,11 @@ RENEWED = {
 DRIFT_KEYS = ("drift_acm_validity", "drift_acm_renewal", "drift_cloudfront_etag", "drift_other", "drift_unknown")
 KEYS = {"drift", "deferred", "invocations", "incomplete", "outputs", "code_updates", "denied_updates",
         "unknown_updates", "policy_unknown", "configuration_changes", "denied_reads", "archive_reads",
-        "identity_reads", "pending_dependency", "other_rejected", *DRIFT_KEYS}
+        "identity_reads", "pending_dependency", "other_rejected", *DRIFT_KEYS,
+        "class_maintenance", "class_prohibited", "class_indeterminate"}
 REJECTED = "DEV plan requires separate review. Routine deployment stopped.\n"
+BASIC = '"Basic ' + base64.b64encode(f"{CANARY}:{CANARY}".encode()).decode() + '"'
+SESSION = '"' + "fixture0" * 6 + '"'
 
 
 def resource(address, value, actions=None):
@@ -312,6 +315,47 @@ def mixed_plan():
     return doc
 
 
+def reviewed_code(name):
+    """Return the real code before (#990) and after (#989) with invented credentials."""
+    lines = (ROOT / "tests/config/fixtures/dev-public-functions-989.txt").read_text().split(f"@{name}\n")[1].split("@", 1)[0]
+    lines = lines.replace("<basic>", BASIC).replace("<session>", SESSION).splitlines(True)
+    return tuple("".join(line[1:] for line in lines if line[0] in kinds) for kinds in ("=-", "=+"))
+
+
+def public_function(key="public_ssg"):
+    # The shape of provider 6.75.0 from an offline plan. All values are invented.
+    address = f"module.cdn.aws_cloudfront_function.{key}" + ("[0]" if key == "public_combined" else "")
+    name, comment, _, _ = RULES["REVIEWED"][address]
+    before, after = reviewed_code(key)
+    value = {
+        "arn": f"arn:aws:cloudfront::{ACCOUNT}:function/{name}", "code": before, "comment": comment, "etag": "E1",
+        "id": name, "key_value_store_associations": [
+            f"arn:aws:cloudfront::{ACCOUNT}:key-value-store/00000000-0000-0000-0000-000000000000"],
+        "live_stage_etag": "E1", "name": name, "publish": True, "runtime": "cloudfront-js-2.0", "status": "UNASSOCIATED",
+        "tags": None, "tags_all": {"Environment": "dev"},
+    }
+    item = resource(address, value, ["update"])
+    if key == "public_combined":
+        item.update(name=key, index=0)
+    item["change"]["after"]["code"] = after
+    item["change"].update({side: {"code": True, "key_value_store_associations": [False], "tags_all": {}}
+                           for side in ("before_sensitive", "after_sensitive")})
+    return item
+
+
+def bucket(name):
+    item = resource(f"module.storage.aws_s3_bucket.{name}", {"tags": {"Name": CANARY}, "tags_all": {}}, ["update"])
+    item["change"]["after"]["tags"] = {"Name": "new"}
+    return item
+
+
+def reviewed_plan(*extra):
+    doc = plan()
+    doc["applyable"] = True
+    doc["resource_changes"] += [public_function(), public_function("public_combined"), *extra]
+    return doc
+
+
 def drifted(kind="aws_acm_certificate", **after):
     # A refreshed record in the resource_drift shape. Addresses and values are private.
     acm = kind == "aws_acm_certificate"
@@ -423,7 +467,7 @@ def drift_cases():
     yield "mixed", [drifted(**RENEWED), drifted(cdn, etag="E2"), drifted(cdn, status=CANARY), CANARY], (1, 1, 1, 1, 1)
 
 
-class Routine(unittest.TestCase):
+class Workspace(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix="routine test ")
@@ -432,6 +476,8 @@ class Routine(unittest.TestCase):
         workspace(cls.root)
         cls.checker = runpy.run_path(str(cls.root / "scripts/ci/check_dev_routine_plan.py"))
 
+
+class Routine(Workspace):
     def test_real_guards_and_shell(self):
         workflow = (ROOT / ".github/workflows/deploy.yml").read_text()
         for case, doc in examples():
@@ -468,6 +514,8 @@ class Routine(unittest.TestCase):
             ("backup-rejected", rejected, []),
             ("show-error", clean, ["re-show failed"]),
             ("mixed", mixed_plan(), ["re-show succeeded", "routine gate failed"]),
+            # A decision in CI never reaches Deploy: its own gate still refuses.
+            ("reviewed", reviewed_plan(function()), ["re-show succeeded", "routine gate failed"]),
             ("deny", clean, ["re-show succeeded", "routine gate succeeded",
                              "apply command starting", "apply command failed"]),
             ("normal", clean, ["re-show succeeded", "routine gate succeeded",
@@ -493,66 +541,76 @@ class Routine(unittest.TestCase):
                         "code_updates", "denied_updates", "unknown_updates", "policy_unknown",
                         "denied_reads", "archive_reads", "identity_reads", "pending_dependency",
                     )], [17, 4, 4, 3, 1, 1, 3, 4])
+                if case == "reviewed":
+                    self.assertIn('"class_maintenance": 2', output)
 
-    def test_ci_required_routine(self):
+    def ci_plan(self, doc, **env):
+        """Run the real Plan step. Return the result, summary, outputs and job summary."""
         ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
         shell = ci.split("  terraform-plan-dev:\n")[1].split("      - name: Terraform Plan\n")[1]
         script = textwrap.dedent(shell.split("        run: |\n")[1].split("\n      - name:")[0])
         cwd = self.root / "terraform/environments/dev"
-        outputs = self.root / "outputs"
-        summary = cwd / "tfplan-summary.md"
-        clean = next(doc for case, doc in examples() if case == "all-code")
-        bad = next(doc for case, doc in examples() if case == "configuration")
-        bad.update(resource_drift=[{"address": CANARY}], deferred_changes=[{"value": CANARY}])
-        for case, doc in [("mixed", mixed_plan()), ("configuration", bad), ("show", clean),
-                          ("invalid", {}), ("normal", clean), ("unchanged", plan())]:
+        files = [cwd / "tfplan-summary.md", self.root / "outputs", self.root / "job-summary"]
+        for path in (*files, cwd / "dev-decision.md"):
+            path.unlink(missing_ok=True)
+        (self.root / "fixture").write_text(json.dumps(doc))
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd, capture_output=True, text=True, timeout=15, env={
+            "PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(files[1]),
+            "GITHUB_STEP_SUMMARY": str(files[2]), "SCENARIO": "ci", "DIAGNOSTIC": CANARY, "PLAN_EXIT": "2",
+            "FIXTURE": str(self.root / "fixture"), **env})
+        return result, *(path.read_text() if path.exists() else None for path in files)
+
+    def test_ci_decisions(self):
+        cases = dict(examples())
+        drift = {**cases["configuration"], "resource_drift": [{"address": CANARY}], "deferred_changes": [{"value": CANARY}]}
+        tags = {**plan(), "resource_changes": [bucket(CANARY), bucket("other")]}
+        for case, doc, decision in [
+            ("normal", cases["normal"], "routine"), ("backup-code", cases["backup-code"], "routine"),
+            ("all-code", cases["all-code"], "routine"), ("unchanged", plan(), "routine"),
+            ("reviewed", reviewed_plan(), "maintenance"), ("reviewed-and-code", reviewed_plan(function()), "maintenance"),
+            ("backup-role", cases["backup-role"], "prohibited"), ("tags", tags, "prohibited"),
+            ("reviewed-and-tags", reviewed_plan(bucket(CANARY)), "prohibited"),
+            ("mixed", mixed_plan(), "indeterminate"), ("drift", drift, "indeterminate"),
+            ("reviewed-and-drift", {**reviewed_plan(), "resource_drift": [drifted()]}, "indeterminate"),
+            ("show", cases["normal"], None), ("invalid", {}, None), ("backup", cases["backup"], None),
+        ]:
             with self.subTest(case=case):
-                outputs.unlink(missing_ok=True)
-                summary.unlink(missing_ok=True)
-                (self.root / "fixture").write_text(json.dumps(doc))
-                env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
-                       "GITHUB_OUTPUT": str(outputs), "DEV_ROUTINE": "true", "DIAGNOSTIC": CANARY,
-                       "PLAN_EXIT": "0" if case == "unchanged" else "2",
-                       "SHOW_EXIT": "1" if case == "show" else "0", "FIXTURE": str(self.root / "fixture")}
-                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
-                                        env=env, capture_output=True, text=True, timeout=15)
-                success = case in ("normal", "unchanged")
-                self.assertEqual(result.returncode == 0, success)
-                self.assertEqual(summary.exists(), success)
-                self.assertEqual(outputs.exists(), success)
-                output = result.stdout + result.stderr
-                if success:
-                    self.assertEqual(outputs.read_text(), "routine-passed=true\nexitcode=" + env["PLAN_EXIT"] + "\n")
-                    output += summary.read_text() + outputs.read_text()
-                if case == "configuration":
-                    for field in ("drift", "deferred", "configuration_changes"):
-                        self.assertIn(f'"{field}": 1', output)
+                code = "0" if case == "unchanged" else "2"
+                result, summary, outputs, job = self.ci_plan(
+                    doc, PLAN_EXIT=code, SHOW_EXIT="1" if case == "show" else "0", CANDIDATE_HEAD="a" * 40)
+                # A created plan succeeds even when it is not allowed.
+                self.assertEqual(result.returncode, 0 if decision else 1, result.stderr)
+                if decision is None:
+                    self.assertEqual((summary, outputs, job), (None, None, None))
+                    summary = ""
+                else:
+                    passed = "routine-passed=true\n" if decision == "routine" else ""
+                    self.assertEqual(outputs, f"{passed}decision={decision}\nexitcode={code}\n")
+                    self.assertTrue(summary.startswith("### DEV 定常適用の判定: "))
+                    self.assertIn(f"(`{decision}`)", summary)
+                    self.assertIn("| Resource action | Count |", summary)
+                    self.assertIn(f"候補の head: `{'a' * 40}`", summary)
+                    self.assertEqual(job, summary)
+                    self.assertTrue(result.stdout.endswith(summary))
+                    self.assertEqual("DEV routine rejected {" in result.stdout, decision != "routine")
                 if case == "show":
-                    self.assertEqual(output, "DEV plan show failed\n")
-                self.assertNotIn(CANARY, output)
-                self.assertNotIn("module.", output)
-                self.assertNotIn("::warning::", output)
+                    self.assertEqual(result.stdout + result.stderr, "DEV plan show failed\n")
+                for private in (CANARY, "module.", "::warning::", "Basic ", SESSION[1:-1]):
+                    self.assertNotIn(private, result.stdout + result.stderr + summary)
 
-    def test_ci_advisory_keeps_plan_summary(self):
-        ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
-        shell = ci.split("  terraform-plan-dev:\n")[1].split("      - name: Terraform Plan\n")[1]
-        script = textwrap.dedent(shell.split("        run: |\n")[1].split("\n      - name:")[0])
-        cwd = self.root / "terraform/environments/dev"
-        env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
-               "GITHUB_OUTPUT": str(self.root / "outputs"), "SCENARIO": "ci", "DEV_ROUTINE": "false", "DIAGNOSTIC": CANARY,
-               "FIXTURE": str(self.root / "fixture"), "LOG": str(self.root / "calls")}
-        for case, doc in examples():
-            if case not in ("normal", "mixed", "backup", "backup-code", "all-code", "backup-role"):
-                continue
-            (self.root / "fixture").write_text(json.dumps(doc))
-            summary = cwd / "tfplan-summary.md"
-            summary.unlink(missing_ok=True)
-            result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
-                                    env=env, capture_output=True, text=True, timeout=15)
-            self.assertNotIn(CANARY, result.stdout + result.stderr)
-            self.assertEqual(result.returncode == 0, case != "backup")
-            self.assertEqual(summary.exists(), case != "backup")
-            self.assertEqual("::warning::" in result.stdout, case in ("mixed", "backup-role"))
+    def test_ci_stops_when_gate_and_report_disagree(self):
+        checker = self.root / "scripts/ci/check_dev_routine_plan.py"
+        original = checker.read_text()
+        try:
+            for gate in (0, 1):
+                for code in (0, 1, 2, 3, 4, 5, 6):
+                    checker.write_text(f"import sys\nprint('{CANARY}')\nsys.exit({code} if '--report' in sys.argv else {gate})\n")
+                    result, summary, outputs, job = self.ci_plan(plan())
+                    self.assertEqual(result.returncode == 0, (gate, code) in ((0, 0), (1, 3), (1, 4), (1, 5)))
+                    if result.returncode:
+                        self.assertEqual((summary, outputs, job), (None, None, None))
+        finally:
+            checker.write_text(original)
 
     def test_ci_diagnostics_and_cleanup(self):
         ci = (ROOT / ".github/workflows/ci-secure.yml").read_text()
@@ -582,7 +640,7 @@ class Routine(unittest.TestCase):
                 hostile = f"{message}\n::warning::{CANARY}\r\x1b[31m\nvalue={CANARY}\n" + CANARY * 5000
                 env = {"PATH": f"{self.root}/bin:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
                        "GITHUB_OUTPUT": str(outputs), "FIXTURE": str(fixture), "SCENARIO": "ci",
-                       "DEV_ROUTINE": "false", "DIAGNOSTIC": hostile, "PLAN_EXIT": str(code)}
+                       "DIAGNOSTIC": hostile, "PLAN_EXIT": str(code)}
                 result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=cwd,
                                         env=env, capture_output=True, text=True, timeout=15)
                 self.assertFalse((cwd / "tfplan_output.txt").exists())
@@ -594,7 +652,7 @@ class Routine(unittest.TestCase):
                 else:
                     self.assertEqual(result.stdout, summary.read_text())
                     self.assertNotIn(CANARY, result.stdout)
-                    self.assertEqual(outputs.read_text(), f"exitcode={code}\n")
+                    self.assertEqual(outputs.read_text(), f"routine-passed=true\ndecision=routine\nexitcode={code}\n")
                 subprocess.run(["bash", "-e", "-c", cleanup], cwd=cwd, env=env,
                                check=True, capture_output=True, timeout=5)
                 for name in ("tfplan.binary", "tfplan.json", "tfplan_output.txt"):
@@ -816,7 +874,7 @@ class Routine(unittest.TestCase):
             **dict.fromkeys(KEYS, 0), "drift": 1, "code_updates": 17, "drift_acm_validity": 1, "drift_acm_renewal": 1})
         bad = next(doc for case, doc in examples() if case == "configuration")
         self.assertEqual(self.diagnose(bad), {**dict.fromkeys(KEYS, 0), "denied_updates": 1,
-                                              "unknown_updates": 1, "configuration_changes": 1})
+                                              "unknown_updates": 1, "configuration_changes": 1, "class_prohibited": 1})
         counts = self.diagnose(mixed_plan())
         self.assertEqual([counts[key] for key in DRIFT_KEYS], [0] * 5)
         result = self.gate(json.dumps({**clean, "resource_drift": drift}))
@@ -836,6 +894,194 @@ class Routine(unittest.TestCase):
             result = self.gate(body, "--diagnostics")
             self.assertEqual((result.returncode, result.stdout, result.stderr),
                              (1, 'DEV routine rejected {"unclassified": 1}\n', REJECTED))
+
+
+class Decision(Workspace):
+    """Explain rejections. None of these may change what check() allows."""
+
+    def classify(self, doc):
+        decision, rows, problems = self.checker["classify"](doc)
+        try:
+            self.checker["check"](doc)
+            allowed = True
+        except Exception:
+            allowed = False
+        self.assertEqual(decision == "routine", allowed)
+        code, text = self.checker["report"](doc, {})
+        self.assertEqual(code, decision)
+        for private in (CANARY, "module.", "Basic ", SESSION[1:-1], *(pin for entry in RULES["REVIEWED"].values() for pin in entry[2:])):
+            self.assertNotIn(private, text)
+        return decision, {reason for _, _, reason in rows} | problems
+
+    def test_regression_989(self):
+        # Synthetic. The real addresses behind the recorded counts are unknown, and
+        # both invented pairs reproduce all of them: the counts cannot identify one.
+        functions, tags = reviewed_plan(), {**plan(), "applyable": True}
+        tags["resource_changes"] += [bucket("one"), bucket("two")]
+        old_rule = """
+            if ! [ "$REJECTED" = false ]; then
+              if [[ "$DEV_ROUTINE" != false ]]; then exit 1; fi
+              echo "::warning::DEV routine deployment not confirmed. Review before merging."
+            fi"""
+        for doc, decision in ((functions, "maintenance"), (tags, "prohibited")):
+            with self.assertRaises((ValueError, KeyError)):
+                self.checker["check"](doc)
+            counts = self.checker["rejection_counts"](doc)
+            old = {key: value for key, value in counts.items() if not key.startswith("class_")}
+            self.assertEqual(old, {**dict.fromkeys(old, 0), "configuration_changes": 2, "denied_updates": 2})
+            # The old CI rule only warned for Terraform-only changes, like #989.
+            for selected, code in (("false", 0), ("true", 1)):
+                result = subprocess.run(["bash", "-c", old_rule], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                        env={"PATH": "/usr/bin:/bin", "REJECTED": "true", "DEV_ROUTINE": selected})
+                self.assertEqual((result.returncode, "::warning::" in result.stdout), (code, code == 0))
+            self.assertEqual(self.classify(doc)[0], decision)
+            self.assertEqual(counts["class_" + decision], 2)
+
+    def test_reviewed_candidates(self):
+        single = {**plan(), "resource_changes": [public_function("public_combined")]}
+        self.assertEqual(self.classify(single), ("maintenance", {"reviewed-code"}))
+        self.assertEqual(self.classify(reviewed_plan()), ("maintenance", {"reviewed-code"}))
+        text = self.checker["report"](reviewed_plan(), {})[1]
+        self.assertIn("通常許可ではなく、統合候補の新しい計画で再判定が必要", text)
+        for name in ("PublicSsgFunction-dev", "PublicCombinedFunction-dev"):
+            self.assertIn(f"| CloudFront 公開関数 {name} | 更新 | 審査済みコード (#990 → #989) のみ | 要保守判断 |", text)
+        # Once maintained, the same resources are unchanged and the plan is routine.
+        doc = reviewed_plan()
+        for item in doc["resource_changes"][-2:]:
+            item["change"].update(actions=["no-op"], before=item["change"]["after"])
+        self.assertEqual(self.classify(doc), ("routine", set()))
+
+    def test_reviewed_candidate_is_exact(self):
+        def edit(path, value, sides=("before", "after")):
+            def apply(item):
+                for side in sides:
+                    item["change"][side][path] = value
+            return apply
+
+        def code(old, new, sides=("before", "after")):
+            def apply(item):
+                for side in sides:
+                    text = item["change"][side]["code"]
+                    self.assertIn(old, text)
+                    item["change"][side]["code"] = text.replace(old, new, 1)
+            return apply
+
+        def update(target, **values):
+            return lambda item: (item if target == "item" else item["change"]).update(values)
+
+        prohibited, unknown = "prohibited", "indeterminate"
+        store = f"arn:aws:cloudfront::{ACCOUNT}:key-value-store/"
+        cases = [
+            # Credentials, also only one of them or in both versions of another form.
+            (code(BASIC, '"Basic b3RoZXI="', ("after",)), prohibited, "function-credential"),
+            (code(SESSION, '"' + "a" * 48 + '"', ("after",)), prohibited, "function-credential"),
+            (code(SESSION, '"' + "a" * 47 + '"'), prohibited, "function-code"),
+            (code(BASIC, "basicAuth"), prohibited, "function-code"),
+            # One more byte anywhere, the reverse direction, and two current versions.
+            (code("return request;", "return request; "), prohibited, "function-code"),
+            (code("/.env", "/.emv", ("after",)), prohibited, "function-code"),
+            (lambda item: item["change"].update(before=item["change"]["after"], after=item["change"]["before"]), prohibited, "function-code"),
+            (edit("code", "", ("before",)), prohibited, "function-code"),
+            # Every other attribute, changed or unexpected on both sides.
+            *((edit(field, CANARY, ("after",)), prohibited, "function-attribute")
+              for field in sorted(RULES["FUNCTION_FIELDS"] - {"code"})),
+            *((edit(field, value), prohibited, "function-attribute") for field, value in (
+                ("name", "other"), ("id", "other"), ("arn", f"arn:aws:cloudfront::{'2' * 12}:function/PublicSsgFunction-dev"),
+                ("comment", "other"), ("runtime", "cloudfront-js-1.0"), ("publish", False), ("publish", 1),
+                ("etag", ""), ("live_stage_etag", None), ("status", None), ("key_value_store_associations", []),
+                ("key_value_store_associations", [store + "0" * 36, store + "1" * 36]),
+                ("key_value_store_associations", [f"arn:aws:cloudfront::{'2' * 12}:key-value-store/" + "0" * 36]))),
+            # Other actions, identity, unknown values and shapes.
+            *((update("change", actions=actions), prohibited, "action")
+              for actions in (["create"], ["delete"], ["delete", "create"], ["create", "delete"], ["forget"])),
+            *((update("item", **patch), unknown, "identity") for patch in (
+                {"provider_name": "other/aws"}, {"mode": "data"}, {"index": 0}, {"module_address": "module.other"},
+                {"previous_address": "old"}, {"deposed": "old"}, {"action_reason": CANARY}, {"importing": {}})),
+            *((update("change", after_unknown=mask), unknown, "unknown") for mask in (
+                {"etag": True}, {"live_stage_etag": True}, {"status": True}, {"code": True}, {"tags_all": True}, True, None)),
+            (update("change", replace_paths=[["name"]]), unknown, "shape"),
+            (update("change", importing={}), unknown, "shape"),
+            *((edit("new_attribute", None, sides), unknown, "shape") for sides in (("before",), ("after",), ("before", "after"))),
+            (lambda item: item["change"]["after"].pop("etag"), unknown, "shape"),
+            *((update("change", **{side: mask}), unknown, "shape") for side in ("before_sensitive", "after_sensitive") for mask in (
+                {}, True, {"code": False}, {"code": True, "comment": True})),
+            (edit("code", None, ("after",)), unknown, "shape"),
+        ]
+        for index, (apply, decision, reason) in enumerate(cases):
+            with self.subTest(index=index, reason=reason):
+                doc = reviewed_plan(function())
+                apply(next(item for item in doc["resource_changes"] if item["name"] == "public_ssg"))
+                found, reasons = self.classify(doc)
+                self.assertEqual(found, decision)
+                self.assertIn(reason, reasons)
+
+    def test_other_changes(self):
+        def reason(item, **patch):
+            item["change"].update(patch)
+            return self.classify({**plan(), "resource_changes": [item]})
+
+        self.assertEqual(reason(bucket("a")), ("prohibited", {"tags"}))
+        for patch in ({"provider_name": "other/aws"}, {"mode": "other"}, {"previous_address": "a"}, {"deposed": "a"},
+                      {"importing": {}}, {"generated_config": ""}):
+            self.assertEqual(reason({**bucket("a"), **patch}), ("indeterminate", {"identity"}))
+        for patch in ({"importing": {}}, {"generated_config": ""}):
+            self.assertEqual(reason(bucket("a"), **patch), ("indeterminate", {"identity"}))
+        self.assertEqual(reason(bucket("a"), after_unknown={"arn": True}), ("indeterminate", {"unknown"}))
+        self.assertEqual(reason(bucket("a"), actions=["no-op"]), ("indeterminate", {"shape"}))
+        self.assertEqual(reason(bucket("a"), actions=["update", "delete"]), ("indeterminate", {"shape"}))
+        self.assertEqual(reason(resource("module.storage.aws_s3_bucket.a", {"id": "a"}, ["update"])), ("indeterminate", {"shape"}))
+        # An allowed function with computed values keeps its reason; a wrong ZIP is not a setting.
+        item = function()
+        item["change"]["after"]["timeout"] = 31
+        self.assertEqual(reason(item), ("prohibited", {"settings"}))
+        item = function()
+        item["change"]["after"]["source_code_hash"] = OLD[::-1]
+        self.assertEqual(reason(item), ("indeterminate", {"shape"}))
+
+    def test_mixed_changes_take_the_strictest_decision(self):
+        iam = resource("module.cdn.aws_iam_role.extra", {"id": "a"}, ["update"])
+        iam["change"]["after"]["id"] = "b"
+        pending = resource("module.cdn.data.archive_file.edge", {}, ["read"])
+        store = resource("module.cdn.aws_cloudfront_key_value_store.routes", {}, ["delete", "create"])
+        output = {"output_changes": {CANARY: {"actions": ["update"], "before": 1, "after": 2, "after_unknown": False}}}
+        for extra, patch, decision in (
+            ([function()], {}, "maintenance"), ([iam], {}, "prohibited"), ([store], {}, "prohibited"),
+            ([bucket(CANARY)], {}, "prohibited"), ([pending], {}, "indeterminate"), ([iam, pending], {}, "indeterminate"),
+            ([public_function()], {}, "indeterminate"), ([{}], {}, "indeterminate"), ([None], {}, "indeterminate"),
+            ([], output, "indeterminate"), ([], {"complete": False}, "indeterminate"), ([], {"errored": True}, "indeterminate"),
+            ([], {"applyable": False}, "indeterminate"), ([], {"format_version": "2.0"}, "indeterminate"),
+            ([], {"deferred_changes": [{}]}, "indeterminate"), ([], {"action_invocations": [{}]}, "indeterminate"),
+            ([], {"resource_drift": [drifted(**RENEWED)]}, "indeterminate"), ([], {"resource_drift": None}, "indeterminate"),
+        ):
+            with self.subTest(patch=patch, extra=len(extra)):
+                self.assertEqual(self.classify({**reviewed_plan(*extra), **patch})[0], decision)
+        for doc in (None, [], "", {}, {"resource_changes": None}, {**plan(), "resource_changes": []}):
+            self.assertEqual(self.classify(doc)[0], "indeterminate")
+
+    def test_every_rejected_example_is_explained(self):
+        for case, doc in examples():
+            with self.subTest(case=case):
+                self.classify(doc)
+        self.assertEqual(self.classify(mixed_plan())[0], "indeterminate")
+
+    def test_report_uses_fixed_words(self):
+        # Hostile names, values and environment cannot reach the public report.
+        hostile = f"{CANARY}\n::warning::x|`<b>"
+        item = resource(f"module.{hostile}.aws_{hostile}.{hostile}", {hostile: 1}, ["update"])
+        item["change"]["after"][hostile] = 2
+        item["type"] = "aws_" + hostile
+        doc = {**plan(), "resource_changes": [item]}
+        keys = ("CANDIDATE_HEAD", "CANDIDATE_BASE", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
+        text = self.checker["report"](doc, dict.fromkeys(keys, hostile))[1]
+        for private in (CANARY, "::", "<b>", "module."):
+            self.assertNotIn(private, text)
+        self.assertEqual(text.count("`不明`"), len(keys))
+        self.assertIn("| その他 | 更新 | 設定 | 禁止 | 定常の対象外の更新 | 1 |", text)
+        for body in ("", CANARY, "null", '{"x": 1, "x": 2}', '{"format_version": NaN}'):
+            result = subprocess.run([sys.executable, "-IS", str(ROOT / "scripts/ci/check_dev_routine_plan.py"), "--report"],
+                                    input=body, text=True, capture_output=True, timeout=10, env={"LC_ALL": "C"}, encoding="utf8")
+            self.assertEqual((result.returncode, result.stderr), (5, ""))
+            self.assertNotIn(CANARY, result.stdout)
 
 
 if __name__ == "__main__":

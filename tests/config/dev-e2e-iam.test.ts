@@ -1060,7 +1060,7 @@ describe('deploy path triggers and CI/deploy detection match documented rollout 
       );
       expect(ciRun.status, ciRun.stderr).toBe(0);
       expect(ciRun.stdout.trim()).toBe(
-        'astro=true\nadmin=true\ninfrastructure=false\ndeploy-scripts=false\ngo=true\nterraform=true\ndev-routine=false'
+        'astro=true\nadmin=true\ninfrastructure=false\ndeploy-scripts=false\ngo=true\nterraform=true\ndev-routine=true\ndeploy-trigger=true'
       );
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -1306,20 +1306,31 @@ describe('DEV Plan and routine deployment separation', () => {
       /^\s*\$\{\{|\}\}\s*$/g,
       ''
     );
-    for (const [event, base, repository, changed, expected] of [
-      ['pull_request', 'develop', 'fixture/repo', 'true', true],
-      ['merge_group', 'develop', '', 'true', true],
-      ['pull_request', 'develop', 'fork/repo', 'true', false],
-      ['pull_request_target', 'develop', 'fixture/repo', 'true', false],
-      ['pull_request', 'main', 'fixture/repo', 'true', false],
-      ['merge_group', 'main', '', 'true', false],
-      ['pull_request', 'develop', 'fixture/repo', 'false', false],
+    const pending = jobs['setup-labels'].steps!.find(
+      (step) => step.id === 'pending'
+    )!.if!;
+    for (const [event, base, repository, changed, undeployed, expected] of [
+      ['pull_request', 'develop', 'fixture/repo', 'true', '', true],
+      ['merge_group', 'develop', '', 'true', '', true],
+      ['pull_request', 'develop', 'fork/repo', 'true', '', false],
+      ['pull_request_target', 'develop', 'fixture/repo', 'true', '', false],
+      ['pull_request', 'main', 'fixture/repo', 'true', '', false],
+      ['merge_group', 'main', '', 'true', '', false],
+      ['pull_request', 'develop', 'fixture/repo', 'false', '', false],
+      // A site change also requires the plan while infrastructure is undeployed.
+      ['pull_request', 'develop', 'fixture/repo', 'false', 'true', true],
+      ['merge_group', 'develop', '', 'false', 'true', true],
+      ['pull_request', 'develop', 'fixture/repo', 'false', 'false', false],
+      ['pull_request', 'develop', 'fork/repo', 'false', 'true', false],
+      ['pull_request', 'main', 'fixture/repo', 'false', 'true', false],
+      ['merge_group', 'main', '', 'false', 'true', false],
     ] as const) {
       const context = {
         'github.event_name': event,
         'github.event.pull_request.head.repo.full_name': repository,
         'steps.get-pr.outputs.base-ref': base,
         'steps.frontend-changes.outputs.dev-routine': changed,
+        'steps.pending.outputs.infrastructure': undeployed,
         'needs.setup-labels.outputs.has-terraform': 'false',
         'needs.setup-labels.outputs.base-ref': base,
         'needs.setup-labels.result': 'success',
@@ -1330,6 +1341,19 @@ describe('DEV Plan and routine deployment separation', () => {
       };
       const selected = gate(selection, context);
       expect(selected).toBe(expected);
+      // Only trusted DEV events that start Deploy read its history.
+      const trusted =
+        base === 'develop' &&
+        (event === 'merge_group' ||
+          (event === 'pull_request' && repository === 'fixture/repo'));
+      for (const trigger of ['true', 'false', '']) {
+        expect(
+          gate(pending, {
+            ...context,
+            'steps.frontend-changes.outputs.deploy-trigger': trigger,
+          })
+        ).toBe(trusted && changed === 'false' && trigger === 'true');
+      }
       const values = {
         ...context,
         'needs.setup-labels.outputs.dev-routine': String(selected),
@@ -1354,9 +1378,12 @@ describe('DEV Plan and routine deployment separation', () => {
     const plan = jobs['terraform-plan-dev'].steps!.find(
       (step) => step.id === 'plan'
     )!;
-    expect(plan.env!.DEV_ROUTINE).toBe(
-      '${{ needs.setup-labels.outputs.dev-routine }}'
-    );
+    // The plan step has no switch that can turn a rejection into a warning.
+    expect(Object.keys(plan.env!).sort()).toEqual([
+      'CANDIDATE_BASE',
+      'CANDIDATE_HEAD',
+    ]);
+    expect(plan.run).not.toMatch(/DEV_ROUTINE|::warning::/);
     const proof = jobs['terraform-plan-dev'].outputs!['routine-passed'].replace(
       /^\s*\$\{\{|\}\}\s*$/g,
       ''
@@ -1381,6 +1408,28 @@ describe('DEV Plan and routine deployment separation', () => {
     expect(gate(proof, ready)).toBe(true);
     for (const key of Object.keys(ready))
       expect(gate(proof, { ...ready, [key]: '' })).toBe(false);
+    // A candidate needs the same evidence and a published explanation.
+    const candidate = jobs['terraform-plan-dev'].outputs![
+      'maintenance-candidate'
+    ].replace(/^\s*\$\{\{|\}\}\s*$/g, '');
+    const { 'steps.plan.outputs.routine-passed': _, ...evidence } = ready;
+    const maintained: Record<string, string> = {
+      ...evidence,
+      'steps.plan.outputs.decision': 'maintenance',
+      'steps.plan.outputs.exitcode': '2',
+      'steps.upload-summary.outcome': 'success',
+      'steps.comment.outcome': 'success',
+    };
+    expect(gate(candidate, maintained)).toBe(true);
+    for (const key of Object.keys(maintained))
+      expect(gate(candidate, { ...maintained, [key]: '' })).toBe(false);
+    for (const decision of ['routine', 'prohibited', 'indeterminate'])
+      expect(
+        gate(candidate, {
+          ...maintained,
+          'steps.plan.outputs.decision': decision,
+        })
+      ).toBe(false);
     const verified = jobs['terraform-build-lambdas'].outputs!.verified.replace(
       /^\s*\$\{\{|\}\}\s*$/g,
       ''
@@ -1725,7 +1774,6 @@ test('real DEV Apply shell uses the same saved-plan rules as CI', () => {
   expect(plan).toContain(
     'if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py --diagnostics < tfplan.json'
   );
-  expect(plan).toContain('::warning::DEV routine deployment not confirmed');
   expect(apply).toContain('check_dev_routine_plan.py');
   expect(JSON.stringify(infrastructure)).not.toMatch(
     /prepareRoutes|release-kvs-arn/

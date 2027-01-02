@@ -94,13 +94,14 @@ jobs:
       has-astro: ${{ steps.frontend-changes.outputs.astro }}
       has-admin: ${{ steps.frontend-changes.outputs.admin }}
       has-go: ${{ steps.frontend-changes.outputs.go }}
-      # Limit the additional build/plan to trusted DEV events. Keep the
-      # Terraform-only maintenance path and main/fork selection unchanged.
+      # Limit the build/plan to trusted DEV events. Select every change that
+      # Deploy can apply, including infrastructure left undeployed by an
+      # earlier push. main and fork selection is unchanged.
       dev-routine: >-
         ${{ steps.get-pr.outputs.base-ref == 'develop' &&
             (github.event_name == 'merge_group' ||
              (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
-            steps.frontend-changes.outputs.dev-routine == 'true' }}
+            (steps.frontend-changes.outputs.dev-routine == 'true' || steps.pending.outputs.infrastructure == 'true') }}
       has-deploy-scripts: ${{ steps.frontend-changes.outputs.deploy-scripts }}
     steps:
       - name: Checkout code for component detection
@@ -117,7 +118,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
 
       - name: Require complete DEV change detection
-        if: steps.frontend-changes.outputs.dev-routine != 'true' && steps.frontend-changes.outputs.dev-routine != 'false'
+        if: >-
+          (steps.frontend-changes.outputs.dev-routine != 'true' && steps.frontend-changes.outputs.dev-routine != 'false') ||
+          (steps.frontend-changes.outputs.deploy-trigger != 'true' && steps.frontend-changes.outputs.deploy-trigger != 'false')
         run: exit 1
 
       # A merge group has no PR payload. Its head ref is
@@ -146,6 +149,27 @@ jobs:
           fi
           echo "pr-number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "base-ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+
+      # Deploy diffs from its last successful push, so a site-only push also
+      # applies infrastructure an earlier push left undeployed. Use the same
+      # base here. Without a readable history, plan rather than skip.
+      - name: Detect undeployed DEV infrastructure
+        id: pending
+        if: >-
+          steps.get-pr.outputs.base-ref == 'develop' &&
+          (github.event_name == 'merge_group' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          steps.frontend-changes.outputs.dev-routine == 'false' && steps.frontend-changes.outputs.deploy-trigger == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          LAST_SUCCESS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy.yml/runs?branch=develop&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null) || LAST_SUCCESS=''
+          [[ "$LAST_SUCCESS" =~ ^[0-9a-f]{40}$ ]] || LAST_SUCCESS=''
+          BASE_SHA=$(bash scripts/ci/deploy-base.sh "$GITHUB_SHA" "$LAST_SUCCESS")
+          FLAGS=$(bash scripts/ci/detect-changes.sh deploy "$BASE_SHA" "$GITHUB_SHA")
+          grep -E '^infrastructure=(true|false)$' <<< "$FLAGS" >> "$GITHUB_OUTPUT"
 
       - name: Label PR based on changed files
         if: |
@@ -885,6 +909,15 @@ jobs:
             steps.inputs.outcome == 'success' && steps.init.outcome == 'success' &&
             steps.plan.outcome == 'success' && steps.plan.outputs.routine-passed == 'true' &&
             steps.cleanup-auth.outcome == 'success' && steps.cleanup-plan.outcome == 'success' }}
+      decision: ${{ steps.plan.outputs.decision }}
+      # The same evidence plus a published explanation. Never a routine plan.
+      maintenance-candidate: >-
+        ${{ steps.download.outcome == 'success' && steps.dev-auth.outcome == 'success' &&
+            steps.inputs.outcome == 'success' && steps.init.outcome == 'success' &&
+            steps.plan.outcome == 'success' && steps.plan.outputs.decision == 'maintenance' &&
+            steps.plan.outputs.exitcode == '2' && steps.upload-summary.outcome == 'success' &&
+            steps.comment.outcome == 'success' &&
+            steps.cleanup-auth.outcome == 'success' && steps.cleanup-plan.outcome == 'success' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -938,12 +971,13 @@ jobs:
       - name: Terraform Plan
         id: plan
         env:
-          DEV_ROUTINE: ${{ needs.setup-labels.outputs.dev-routine }}
+          CANDIDATE_HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          CANDIDATE_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         working-directory: terraform/environments/dev
         run: |
           # Other callers can still hold the native S3 lock outside this queue.
           # Saved plans and JSON contain sensitive values. Keep them runner-local;
-          # publish only the allowlisted action counts, never plan values/addresses.
+          # publish only fixed words and counts, never plan values/addresses.
           if [ -n "${RUNNER_TEMP:-}" ] && [ -f "${RUNNER_TEMP}/tf-plan-secrets.env" ]; then
             . "${RUNNER_TEMP}/tf-plan-secrets.env"
           fi
@@ -987,18 +1021,31 @@ jobs:
             echo "Backup protection rejected the plan. No summary will be published."
             exit 1
           fi
-          # Deploy independently re-checks its own saved binary.
+          # A created plan is not an allowed plan. Only the strict gate, which
+          # Deploy repeats on its own saved binary, can report routine-passed.
+          # A rejected plan still publishes why; ci-success blocks the merge.
+          routine=true
           if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py --diagnostics < tfplan.json 2>/dev/null; then
-            if [[ "$DEV_ROUTINE" != false ]]; then
-              echo "DEV routine deployment not confirmed. Stopping before merge."
-              exit 1
-            fi
-            echo "::warning::DEV routine deployment not confirmed. Review before merging."
-          elif [[ "$DEV_ROUTINE" == true ]]; then
+            routine=false
+          fi
+          status=0
+          python3 -IS ../../../scripts/ci/check_dev_routine_plan.py --report < tfplan.json > dev-decision.md 2>/dev/null || status=$?
+          case "$routine:$status" in
+            true:0) decision=routine ;;
+            false:3) decision=maintenance ;;
+            false:4) decision=prohibited ;;
+            false:5) decision=indeterminate ;;
+            *) echo "DEV decision failed. No summary will be published."; exit 1 ;;
+          esac
+          python3 ../../../scripts/ci/summarize_plan.py < tfplan.json > tfplan-summary.md
+          cat tfplan-summary.md >> dev-decision.md
+          mv dev-decision.md tfplan-summary.md
+          cat tfplan-summary.md
+          cat tfplan-summary.md >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ "$routine" = true ]; then
             echo "routine-passed=true" >> "$GITHUB_OUTPUT"
           fi
-          python3 ../../../scripts/ci/summarize_plan.py < tfplan.json > tfplan-summary.md
-          cat tfplan-summary.md
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
           echo "exitcode=$exitcode" >> "$GITHUB_OUTPUT"
 
       - name: Remove DEV job credentials
@@ -1012,6 +1059,7 @@ jobs:
 
       - name: Upload Plan Summary
         if: steps.plan.outcome == 'success'
+        id: upload-summary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: terraform-plan-summary-dev
@@ -1020,6 +1068,7 @@ jobs:
           retention-days: 3
 
       - name: Comment Plan on PR
+        id: comment
         if: github.event_name == 'pull_request'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
@@ -1040,6 +1089,76 @@ jobs:
         id: cleanup-plan
         working-directory: terraform/environments/dev
         run: rm -f tfplan.binary tfplan.json tfplan.txt tfplan_output.txt "${RUNNER_TEMP:-}/tf-plan-secrets.env"
+
+  # =======================================
+  # Jobs: DEV maintenance decision (PR only)
+  # =======================================
+  # A person decides whether a known maintenance candidate may go to the merge
+  # queue, where a new plan must be routine again. It never allows an apply.
+  # None of these jobs has AWS access, a secret or a write permission, and none
+  # holds the DEV state slot. GitHub waits for the decision without a runner.
+  # A missing Environment would be created without protection on first use, so
+  # the preflight stops before any job refers to it.
+  dev-decision-preflight:
+    name: DEV Maintenance Decision (Preflight)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    needs: [setup-labels, terraform-plan-dev]
+    if: |
+      !cancelled() && github.event_name == 'pull_request' && needs.setup-labels.outputs.base-ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.terraform-plan-dev.result == 'success' &&
+      needs.terraform-plan-dev.outputs.maintenance-candidate == 'true'
+    outputs:
+      candidate: ${{ steps.check.outputs.candidate }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Require existing protection for the decision
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IS scripts/ci/dev_plan_review.py preflight
+
+  dev-decision:
+    name: DEV Maintenance Decision
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    needs: [dev-decision-preflight]
+    if: >-
+      !cancelled() && needs.dev-decision-preflight.result == 'success' &&
+      needs.dev-decision-preflight.outputs.candidate != ''
+    permissions: {}
+    environment: dev-maintenance-decision
+    steps:
+      - name: Record the decision
+        run: echo "判断が記録された。適用の許可ではない。続けて候補と保護設定を再確認する。"
+
+  dev-decision-recheck:
+    name: DEV Maintenance Decision (Recheck)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    needs: [dev-decision-preflight, dev-decision]
+    if: >-
+      !cancelled() && needs.dev-decision-preflight.result == 'success' &&
+      needs.dev-decision.result == 'success'
+    outputs:
+      verified: ${{ steps.check.outputs.verified }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Recheck the approval and the same candidate
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEV_DECISION_CANDIDATE: ${{ needs.dev-decision-preflight.outputs.candidate }}
+        run: python3 -IS scripts/ci/dev_plan_review.py verify
 
   # =======================================
   # Job: Terraform Plan (PRD)
@@ -1602,6 +1721,9 @@ jobs:
       - terraform-test
       - terraform-plan-dev
       - terraform-plan-prd
+      - dev-decision-preflight
+      - dev-decision
+      - dev-decision-recheck
       # Frontend
       - frontend-astro-tests
       - frontend-admin-tests
@@ -1652,6 +1774,7 @@ jobs:
           echo "  Test: ${{ needs.terraform-test.result }}"
           echo "  Plan (DEV): ${{ needs.terraform-plan-dev.result }}"
           echo "  Plan (PRD): ${{ needs.terraform-plan-prd.result }}"
+          echo "  DEV Decision: ${{ needs.dev-decision-preflight.result }} / ${{ needs.dev-decision.result }} / ${{ needs.dev-decision-recheck.result }}"
           echo ""
           echo "--- Frontend ---"
           echo "  Public Astro Tests: ${{ needs.frontend-astro-tests.result }}"
@@ -1666,6 +1789,18 @@ jobs:
           echo "========================================="
 
       - name: Verify required checks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DEV_SELECTED: ${{ needs.setup-labels.outputs.dev-routine }}
+          DEV_PLAN: >-
+            ${{ needs.terraform-plan-dev.result }}/${{ needs.terraform-plan-dev.outputs.decision
+            }}/${{ needs.terraform-plan-dev.outputs.routine-passed
+            }}/${{ needs.terraform-plan-dev.outputs.maintenance-candidate
+            }}/${{ needs.terraform-plan-dev.outputs.plan-exitcode }}
+          DEV_DECISION: >-
+            ${{ needs.dev-decision-preflight.result }}/${{ needs.dev-decision.result
+            }}/${{ needs.dev-decision-recheck.result }}/${{ needs.dev-decision-recheck.outputs.verified }}
         run: |
           # Required jobs must succeed. Only jobs excluded by their explicit
           # label/base/target gate may be skipped; failures always fail closed.
@@ -1698,17 +1833,29 @@ jobs:
           check_required "Terraform Test - Determine Targets" "${{ needs.terraform-test-matrix-prep.result }}" "${{ needs.setup-labels.outputs.has-terraform == 'true' }}"
           check_required "Terraform Test" "${{ needs.terraform-test.result }}" "${{ needs.terraform-test-matrix-prep.outputs.has-targets == 'true' }}"
           check_required "Terraform Plan (DEV)" "${{ needs.terraform-plan-dev.result }}" "${{ (needs.setup-labels.outputs.has-terraform == 'true' || needs.setup-labels.outputs.dev-routine == 'true') && needs.setup-labels.outputs.base-ref == 'develop' && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) }}"
-          # A skipped step can leave a green job. Require positive evidence
-          # for the new DEV path, including both no-change and change plans.
-          if [[ "${{ needs.setup-labels.outputs.dev-routine != 'true' && needs.setup-labels.outputs.dev-routine != 'false' }}" == true ]]; then
-            echo "Missing DEV selection"
-            FAILED=true
-          fi
+          # A skipped step can leave a green job. Accept only these exact DEV
+          # states. A decision is not a routine plan: it lets this PR enter the
+          # merge queue, which accepts nothing but its own new routine plan.
+          case "$EVENT_NAME:$DEV_SELECTED:$DEV_PLAN:$DEV_DECISION" in
+            pull_request:false:skipped////:skipped/skipped/skipped/|merge_group:false:skipped////:skipped/skipped/skipped/)
+              echo "✓ DEV decision: not selected" ;;
+            pull_request:true:success/routine/true/false/[02]:skipped/skipped/skipped/|merge_group:true:success/routine/true/false/[02]:skipped/skipped/skipped/)
+              echo "✓ DEV decision: routine" ;;
+            pull_request:true:success/maintenance/false/true/2:success/success/success/true)
+              echo "✓ DEV decision: 判断済み。通常許可ではなく、統合候補の新しい計画で再判定が必要"
+              if [ "$RUN_ATTEMPT" != 1 ]; then
+                echo "❌ DEV decision: a re-run cannot reuse an approval"
+                FAILED=true
+              fi ;;
+            *)
+              echo "❌ DEV decision: missing or rejected evidence. See the DEV plan comment and job summary."
+              FAILED=true ;;
+          esac
           if [[ "${{ needs.setup-labels.outputs.dev-routine == 'true' }}" == true ]]; then
             check_required "DEV Format step" "${{ needs.terraform-fmt.outputs.fmt-outcome }}"
             check_required "DEV Validate step" "${{ needs.terraform-validate-dev.outputs.validated }}"
-            if [[ "${{ needs.terraform-build-lambdas.outputs.verified == 'true' && needs.terraform-plan-dev.outputs.routine-passed == 'true' && (needs.terraform-plan-dev.outputs.plan-exitcode == '0' || needs.terraform-plan-dev.outputs.plan-exitcode == '2') }}" != true ]]; then
-              echo "Missing Lambda build or DEV routine plan evidence"
+            if [[ "${{ needs.terraform-build-lambdas.outputs.verified == 'true' }}" != true ]]; then
+              echo "Missing Lambda build evidence"
               FAILED=true
             fi
           fi

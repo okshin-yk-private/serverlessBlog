@@ -30,6 +30,7 @@ DEPLOY_SCRIPTS=false
 GO=false
 TERRAFORM=false
 DEV_ROUTINE=false
+DEPLOY_TRIGGER=false
 while IFS= read -r -d '' CHANGED_PATH; do
   case "$CHANGED_PATH" in
     scripts/configure_passkey_mfa.py|scripts/deploy_passkey_infrastructure.sh|scripts/rotate_dev_access.py) INFRASTRUCTURE=true; ADMIN=true ;;
@@ -42,10 +43,15 @@ while IFS= read -r -d '' CHANGED_PATH; do
     scripts/deploy/*) ASTRO=true; DEPLOY_SCRIPTS=true ;;
   esac
   if [ "$MODE" = ci ]; then
-    # A change to the gate itself must also prove it can release the current
-    # Go tree, including changes from a previous failed push.
+    # The push paths of deploy.yml (kept equal by tests/config). Such a push
+    # also applies infrastructure left undeployed by an earlier one.
     case "$CHANGED_PATH" in
-      go-functions/*|scripts/ci/check_dev_routine_plan.py) DEV_ROUTINE=true ;;
+      terraform/*|go-functions/*|frontend/*|package.json|bun.lock|bunfig.toml|tsconfig*.json|\
+      scripts/deploy/*|scripts/configure_passkey_mfa.py|scripts/deploy_passkey_infrastructure.sh|scripts/rotate_dev_access.py|\
+      scripts/ci/detect-changes.sh|scripts/ci/deploy-base.sh|scripts/ci/verify-public-contract.sh|scripts/ci/verify_public_contract.py|\
+      scripts/ci/dev_e2e_auth.py|scripts/ci/dev_oidc_auth.py|scripts/ci/check_dev_routine_plan.py|\
+      .github/workflows/deploy.yml|.github/actions/cache-astro-images/*|tests/e2e/*|tests/config/*|playwright.aws.config.ts)
+        DEPLOY_TRIGGER=true ;;
     esac
     case "$CHANGED_PATH" in
       playwright.config.ts|tests/e2e/specs/home.spec.ts|tests/e2e/specs/article.spec.ts|tests/e2e/specs/editorial.spec.ts)
@@ -63,13 +69,18 @@ while IFS= read -r -d '' CHANGED_PATH; do
       .github/workflows/ci-secure.yml|.github/actions/*|scripts/ci/*)
         GO=true; TERRAFORM=true ;;
     esac
+    # Hold every change that can reach the DEV apply, including the gate and
+    # its workflows, to the same strict plan decision as Deploy.
+    if [ "$INFRASTRUCTURE" = true ] || [ "$TERRAFORM" = true ] || [ "$CHANGED_PATH" = .github/workflows/deploy.yml ]; then
+      DEV_ROUTINE=true
+    fi
   fi
 done < "$CHANGED_PATHS"
 
 if [ "$MODE" = ci ]; then
   printf 'astro=%s\nadmin=%s\ninfrastructure=%s\ndeploy-scripts=%s\ngo=%s\nterraform=%s\n' \
     "$ASTRO" "$ADMIN" "$INFRASTRUCTURE" "$DEPLOY_SCRIPTS" "$GO" "$TERRAFORM"
-  printf 'dev-routine=%s\n' "$DEV_ROUTINE"
+  printf 'dev-routine=%s\ndeploy-trigger=%s\n' "$DEV_ROUTINE" "$DEPLOY_TRIGGER"
 else
   printf 'astro=%s\nadmin=%s\ninfrastructure=%s\ndeploy-scripts=%s\n' \
     "$ASTRO" "$ADMIN" "$INFRASTRUCTURE" "$DEPLOY_SCRIPTS"

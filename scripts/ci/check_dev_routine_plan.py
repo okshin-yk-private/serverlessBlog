@@ -2,11 +2,14 @@
 
 The caller must pass the JSON from the binary it will actually apply. Other
 changes require a separately reviewed maintenance procedure, never -target.
+Only check() allows a plan. --report explains a rejection in fixed words.
 """
 
 import base64
+from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -68,6 +71,77 @@ DRIFT = {
     ("aws_acm_certificate", "renewal_eligibility"): ("drift_acm_renewal", str),
     ("aws_acm_certificate", "renewal_summary"): ("drift_acm_renewal", list),
     ("aws_cloudfront_distribution", "etag"): ("drift_cloudfront_etag", str),
+}
+# Reviewed DEV public functions: name, comment and SHA-256 of the complete code
+# before (#990) and after (#989), with only the two credential literals replaced.
+# The routine role must not apply them. A new pair needs its own review here.
+# A match proves neither the LIVE stage, permissions nor credential generation.
+REVIEWED = {
+    "module.cdn.aws_cloudfront_function.public_ssg": (
+        "PublicSsgFunction-dev", "SSG routing and KVS release selection for public site",
+        "623b2fdb3a50b06c903e67f72700ba20adc219961ea887d67c22aa97123790e4",
+        "0dc7972ef0810c2759c7bc8c9b15bec350ab48f2ee73bb3e27fa9e6c17ba8bfc"),
+    "module.cdn.aws_cloudfront_function.public_combined[0]": (
+        "PublicCombinedFunction-dev", "Basic Auth, SSG routing and KVS release selection (dev)",
+        "0448554805172d2f3e4e3853b24b4f37a079cd234214481ccb70baf0d6ab9020",
+        "ecf976126a4b2fd3e0aace782ba40109512360ef559abd2b293379d76c445c87"),
+}
+# Complete aws_cloudfront_function schema of the locked provider (6.75.0).
+FUNCTION_FIELDS = {
+    "arn", "code", "comment", "etag", "id", "key_value_store_associations", "live_stage_etag",
+    "name", "publish", "runtime", "status", "tags", "tags_all",
+}
+CREDENTIALS = re.compile(
+    r'authorization\.value === ("Basic [A-Za-z0-9+/]+={0,2}");\n'
+    r"  var session = cookies\['__Host-dev-access'\] && "
+    r"cookies\['__Host-dev-access'\]\.value === (\"[A-Za-z0-9]{48}\");\n")
+
+# Decisions and the exit codes of --report. Anything else is a failed check.
+ROUTINE, MAINTENANCE, PROHIBITED, INDETERMINATE = "routine", "maintenance", "prohibited", "indeterminate"
+EXITS = {ROUTINE: 0, MAINTENANCE: 3, PROHIBITED: 4, INDETERMINATE: 5}
+# The report holds only these words, counts and validated commit/run numbers.
+VERDICTS = {
+    ROUTINE: ("定常", "定常適用の条件を満たす。統合候補と適用直前の計画でも同じ判定を行う。"),
+    MAINTENANCE: ("要保守判断", "通常許可ではなく、統合候補の新しい計画で再判定が必要。定常ロールでは適用できない。"
+                  "独立した保守の要否、担当、必要権限、旧版への復旧手段を判断し、保守の完了を独立に確認する。"
+                  "新しい全体計画が「定常」に戻るまで統合も配備もしない。"),
+    PROHIBITED: ("禁止", "人の承認では通せない。変更を分けるか、個別に設計・承認した保守を先に完了し、新しい全体計画で"
+                 "「定常」に戻す。"),
+    INDETERMINATE: ("判定不能", "人の承認では通せない。ドリフト、未確定値、形状などの原因を解消し、新しい全体計画を取り直す。"),
+}
+ACTIONS = {
+    ("no-op",): "変更なし", ("read",): "読取", ("update",): "更新", ("create",): "作成", ("delete",): "削除",
+    ("forget",): "管理対象から除外", ("delete", "create"): "置換", ("create", "delete"): "置換",
+    ("create", "forget"): "置換",
+}
+KINDS = (
+    ("aws_lambda_", "Lambda"), ("aws_cloudfront_distribution", "CloudFront 配信"),
+    ("aws_cloudfront_key_value_store", "CloudFront KVS"), ("aws_cloudfrontkeyvaluestore_", "CloudFront KVS"),
+    ("aws_cloudfront_function", "CloudFront 関数"), ("aws_cloudfront_", "CloudFront 設定"),
+    ("aws_iam_", "IAM"), ("aws_cognito_", "Cognito"), ("random_", "乱数 (認証素材を含む)"),
+    ("aws_ssm_", "SSM"), ("aws_s3_", "S3"), ("aws_dynamodb_", "DynamoDB"), ("aws_api_gateway_", "API Gateway"),
+    ("aws_acm_", "ACM"), ("aws_codebuild_", "CodeBuild"), ("aws_cloudwatch_", "CloudWatch"),
+    ("aws_scheduler_", "Scheduler"), ("aws_sqs_", "SQS"), ("aws_sns_", "SNS"), ("cloudflare_", "外部 DNS"),
+)
+# Reason: decision, kind of change, explanation.
+REASONS = {
+    "lambda-code": (ROUTINE, "コードのみ", "許可済み Lambda のコード更新"),
+    "reviewed-code": (MAINTENANCE, "審査済みコード (#990 → #989) のみ", "定常ロールの対象外。別の保守が必要"),
+    "action": (PROHIBITED, "構成", "更新以外の作用は定常の対象外"),
+    "tags": (PROHIBITED, "タグのみ", "定常の対象外の更新"),
+    "settings": (PROHIBITED, "設定", "定常の対象外の更新"),
+    "function-code": (PROHIBITED, "コード", "審査済みの新旧版と一致しない"),
+    "function-credential": (PROHIBITED, "認証値", "コード内の認証値が変わる"),
+    "function-attribute": (PROHIBITED, "設定", "コード以外の属性が変わる、または想定値と違う"),
+    "read": (INDETERMINATE, "適用時の読取", "計画時に値が決まらない"),
+    "unknown": (INDETERMINATE, "未確定値", "適用前に差分を確定できない"),
+    "identity": (INDETERMINATE, "識別", "移動、取込、重複、または対象の識別が一致しない"),
+    "shape": (INDETERMINATE, "不明", "想定外の属性または形状"),
+}
+PLAN_REASONS = {
+    "incomplete": "計画が不完全、またはエラーを含む", "drift": "管理外のドリフトがある",
+    "deferred": "延期された変更または Action がある", "outputs": "出力の変更がある",
+    "duplicate": "同じ対象が重複している", "unreadable": "計画の形状を読み取れない",
 }
 
 
@@ -238,6 +312,160 @@ def drift_categories(item):
     return found
 
 
+def skeleton(code):
+    # Pin every byte except the two literals. Never return or print a literal.
+    match, = CREDENTIALS.finditer(code)
+    text = (code[:match.start(1)] + "<basic>" + code[match.end(1):match.start(2)]
+            + "<session>" + code[match.end(2):])
+    return hashlib.sha256(text.encode("utf8")).hexdigest(), match.groups()
+
+
+def function_reason(resource, account):
+    """Return reviewed-code only if the reviewed code pair is the sole change."""
+    address = resource["address"]
+    name, comment, old, new = REVIEWED[address]
+    change = resource["change"]
+    module, kind, label = address.removesuffix("[0]").rsplit(".", 2)
+    record = {"address": address, "module_address": module, "mode": "managed", "type": kind,
+              "name": label, "provider_name": PROVIDERS["aws"], **({"index": 0} if address.endswith("[0]") else {})}
+    if not same({k: v for k, v in resource.items() if k != "change"}, record):
+        return "identity"
+    if change["actions"] != ["update"]:
+        return "action"
+    if change.keys() != {"actions", "before", "after", "after_unknown", "before_sensitive", "after_sensitive"}:
+        return "shape"
+    before, after = change["before"], change["after"]
+    if not known(change["after_unknown"]):
+        return "unknown"
+    if before.keys() != FUNCTION_FIELDS or after.keys() != FUNCTION_FIELDS:
+        return "shape"
+    for mask in (change["before_sensitive"], change["after_sensitive"]):
+        if mask["code"] is not True or not known({k: v for k, v in mask.items() if k != "code"}):
+            return "shape"
+    expected = {"name": name, "id": name, "comment": comment, "runtime": "cloudfront-js-2.0", "publish": True,
+                "arn": f"arn:aws:cloudfront::{account}:function/{name}"}
+    stores = before["key_value_store_associations"]
+    if (not all(same(before[field], value) for field, value in expected.items())
+            or not all(same(before[field], after[field]) for field in FUNCTION_FIELDS - {"code"})
+            or len(stores) != 1
+            or not re.fullmatch(rf"arn:aws:cloudfront::{account}:key-value-store/[0-9a-f-]{{36}}", stores[0])
+            or not all(isinstance(before[field], str) and before[field]
+                       for field in ("etag", "live_stage_etag", "status"))):
+        return "function-attribute"
+    try:
+        (was, old_secrets), (now, new_secrets) = skeleton(before["code"]), skeleton(after["code"])
+    except ValueError:
+        return "function-code"
+    if old_secrets != new_secrets:
+        return "function-credential"
+    return "reviewed-code" if (was, now) == (old, new) else "function-code"
+
+
+def reason_for(resource, account):
+    # Only for a resource that check_resource() rejected. Never allows it.
+    if resource.get("address") in REVIEWED:
+        return function_reason(resource, account)
+    change = resource["change"]
+    if (resource["mode"] not in ("managed", "data") or "importing" in change or "generated_config" in change
+            or {"previous_address", "deposed", "importing", "generated_config"} & resource.keys()
+            or resource["provider_name"] != PROVIDERS[resource["type"].split("_", 1)[0]]):
+        return "identity"
+    actions = tuple(change["actions"])
+    if actions == ("read",):
+        return "read"
+    if actions not in (("update",), ("no-op",)):
+        return "action" if actions in ACTIONS else "shape"
+    before, after = change["before"], change["after"]
+    unknown = {k for k, mask in change["after_unknown"].items() if not known(mask)}
+    if unknown - (COMPUTED if resource["type"] == "aws_lambda_function" else set()):
+        return "unknown"
+    changed = {k for k in (before.keys() | after.keys()) - unknown
+               if k not in before or k not in after or not same(before[k], after[k])}
+    if resource["type"] == "aws_lambda_function":
+        changed -= {"source_code_hash"}  # An allowed hash with a wrong ZIP is unreadable, not a setting.
+    if actions == ("no-op",) or not changed:
+        return "shape"
+    return "tags" if changed <= {"tags", "tags_all"} else "settings"
+
+
+def classify(plan):
+    """Explain a plan: decision, (target, action, reason) counts and plan reasons."""
+    rows, problems = Counter(), set()
+    try:
+        check(plan)
+        allowed = True
+    except Exception:
+        allowed = False
+    try:
+        if not (plan["format_version"] == "1.2" and plan["complete"] is True and plan["errored"] is False
+                and (allowed or plan.get("applyable", True) is True)):
+            problems.add("incomplete")
+        if plan.get("resource_drift", []) != []:
+            problems.add("drift")
+        if plan.get("deferred_changes", []) != [] or plan.get("action_invocations", []) != []:
+            problems.add("deferred")
+        try:
+            for change in plan.get("output_changes", {}).values():
+                unchanged(change)
+        except Exception:
+            problems.add("outputs")
+        resources, account, seen = plan["resource_changes"], dev_account(), set()
+        addresses = [item["address"] for item in resources]
+        if len(set(addresses)) != len(addresses):
+            problems.add("duplicate")
+        for item in resources:
+            try:
+                check_resource(plan, item, account, seen)
+                if item["change"]["actions"] != ["update"]:
+                    continue
+                reason = "lambda-code"
+            except Exception:
+                try:
+                    reason = reason_for(item, account)
+                except Exception:
+                    reason = "shape"
+            kind = next((label for prefix, label in KINDS if str(item.get("type")).startswith(prefix)), "その他")
+            if reason == "reviewed-code":
+                kind = "CloudFront 公開関数 " + REVIEWED[item["address"]][0]
+            try:
+                action = ACTIONS[tuple(item["change"]["actions"])]
+            except Exception:
+                action = "不明"
+            rows[kind, action, reason] += 1
+    except Exception:
+        problems.add("unreadable")
+    if allowed:
+        return ROUTINE, rows, problems
+    found = {REASONS[reason][0] for _, _, reason in rows}
+    for decision in (INDETERMINATE, PROHIBITED, MAINTENANCE):
+        if decision in found or (decision == INDETERMINATE and problems):
+            return decision, rows, problems
+    return INDETERMINATE, rows, problems | {"unreadable"}
+
+
+def report(plan, env):
+    decision, rows, problems = classify(plan)
+    title, needed = VERDICTS[decision]
+    order = list(REASONS)
+    lines = [f"### DEV 定常適用の判定: {title} (`{decision}`)", "", needed, ""]
+    if rows:
+        lines += ["| 対象 | 作用 | 変更分類 | 判定 | 理由 | 件数 |", "| --- | --- | --- | --- | --- | ---: |"]
+        for (kind, action, reason), count in sorted(rows.items(), key=lambda row: (-order.index(row[0][2]), row[0])):
+            verdict, change, why = REASONS[reason]
+            lines.append(f"| {kind} | {action} | {change} | {VERDICTS[verdict][0]} | {why} | {count} |")
+        lines.append("")
+    lines += [f"- 計画全体: {PLAN_REASONS[problem]}" for problem in PLAN_REASONS if problem in problems]
+    for label, key, pattern in (
+        ("候補の head", "CANDIDATE_HEAD", "[0-9a-f]{40}"), ("イベント時の基点", "CANDIDATE_BASE", "[0-9a-f]{40}"),
+        ("計画した統合結果", "GITHUB_SHA", "[0-9a-f]{40}"),
+        ("実行", "GITHUB_RUN_ID", "[0-9]{1,20}"), ("試行", "GITHUB_RUN_ATTEMPT", "[0-9]{1,5}"),
+    ):
+        value = env.get(key, "")
+        lines.append(f"- {label}: `{value if re.fullmatch(pattern, value) else '不明'}`")
+    lines += ["- 対象名、属性値、コード、診断は表示しない。権限、公開中の版、認証の世代はこの判定では証明されない。", ""]
+    return decision, "\n".join(lines)
+
+
 def rejection_counts(plan):
     # Diagnostic only. A malformed record, output or ZIP must never turn
     # a rejected plan into a successful check. Categories can overlap.
@@ -250,6 +478,7 @@ def rejection_counts(plan):
         policy_unknown=0, configuration_changes=0, denied_reads=0,
         archive_reads=0, identity_reads=0, pending_dependency=0, other_rejected=0,
         drift_acm_validity=0, drift_acm_renewal=0, drift_cloudfront_etag=0, drift_other=0, drift_unknown=0,
+        class_maintenance=0, class_prohibited=0, class_indeterminate=0,
     )
     for change in plan.get("output_changes", {}).values():
         try:
@@ -300,11 +529,22 @@ def rejection_counts(plan):
                 counts["other_rejected"] += 1
         else:
             counts["code_updates"] += int(change["actions"] == ["update"])
+    for (_, _, reason), count in classify(plan)[1].items():
+        if REASONS[reason][0] != ROUTINE:
+            counts["class_" + REASONS[reason][0]] += count
     return counts
 
 
 def main():
     plan = None
+    if sys.argv[1:] == ["--report"]:
+        try:
+            plan = json.load(sys.stdin, object_pairs_hook=unique)
+        except Exception:
+            pass
+        decision, text = report(plan, os.environ)
+        sys.stdout.buffer.write(text.encode("utf8"))
+        return EXITS[decision]
     try:
         plan = json.load(sys.stdin, object_pairs_hook=unique)
         check(plan)
