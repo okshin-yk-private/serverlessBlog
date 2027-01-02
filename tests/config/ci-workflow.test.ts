@@ -34,6 +34,7 @@ const notSelected: Record<string, string> = {
   [`${review}.result`]: 'skipped',
   [`${review}-recheck.result`]: 'skipped',
   [`${review}-recheck.outputs.verified`]: '',
+  [`${review}-preflight.outputs.environment`]: '',
 };
 
 function gateResult(overrides: Record<string, string> = {}) {
@@ -197,6 +198,7 @@ describe('CI aggregate executes the workflow shell', () => {
     [`${review}.result`]: 'success',
     [`${review}-recheck.result`]: 'success',
     [`${review}-recheck.outputs.verified`]: 'true',
+    [`${review}-preflight.outputs.environment`]: 'dev-maintenance-decision',
   };
   const queue = { 'github.event_name': 'merge_group' };
 
@@ -266,6 +268,11 @@ describe('CI aggregate executes the workflow shell', () => {
       { [`${plan}.outputs.decision`]: 'indeterminate' },
       { 'needs.setup-labels.outputs.dev-routine': 'false' },
       { [lambdas]: 'false' },
+      // GitHub expressions ignore case; the aggregate does not.
+      {
+        [`${review}-preflight.outputs.environment`]: 'DEV-MAINTENANCE-DECISION',
+      },
+      { [`${review}-preflight.outputs.environment`]: 'dev' },
     ]) {
       expect(runGate({ ...decided, ...change }), JSON.stringify(change)).toBe(
         1

@@ -5,7 +5,8 @@ Usage: python3 -IS scripts/ci/dev_plan_review.py preflight|verify
 Read-only. An approval never allows an apply: it lets this exact pull request
 candidate enter the merge queue, where a new plan must be routine again.
 Anything missing, unreadable or changed stops. Settings are never created here,
-and no person, comment or API text is printed.
+and no person, comment or API text is printed. Only a complete preflight gives
+the workflow the name of the Environment to wait for.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -71,6 +72,9 @@ def candidate(api, env, event, now):
     require(pull["state"] == "open" and pull["base"]["ref"] == "develop" and pull["head"]["sha"] == head
             and all(pull[side]["repo"]["full_name"] == repository for side in ("base", "head")),
             "PR の状態、宛先または head が変わった")
+    commits = api.pages(f"/pulls/{number}/commits")
+    require(len(commits) == pull["commits"] and head in [commit["sha"] for commit in commits],
+            "PR の全コミットを確認できない")
     base = api("/git/ref/heads/develop")["object"]["sha"]
     merge = api(f"/git/commits/{env['GITHUB_SHA']}")
     require([parent["sha"] for parent in merge["parents"]] == [base, head], "develop が進んだ、または統合結果が候補と違う")
@@ -78,9 +82,13 @@ def candidate(api, env, event, now):
               "merge": env["GITHUB_SHA"], "tree": merge["tree"]["sha"]}
     require(all(re.fullmatch("[0-9a-f]{40}", target[key]) for key in ("head", "base", "merge", "tree")),
             "候補を識別できない")
+    # Whoever wrote part of the change may not decide it, even if another account
+    # pushed last. GitHub links commits by e-mail: an unlinked one stops, but a
+    # false name in a commit cannot be detected.
     applicants = {person(value) for value in (
         pull["user"]["id"], event["sender"]["id"], int(env["GITHUB_ACTOR_ID"]),
-        run["actor"]["id"], run["triggering_actor"]["id"])}
+        run["actor"]["id"], run["triggering_actor"]["id"],
+        *((commit[side] or {}).get("id") for commit in commits for side in ("author", "committer")))}
     return target, applicants
 
 
@@ -110,7 +118,8 @@ def environment(api, applicants):
             "設定不足: 必須レビュアーと ref 制限だけを設定する")
     reviewers = rules["required_reviewers"]["reviewers"]
     # A named person can be matched to the approval without reading memberships.
-    require(all(item["type"] == "User" for item in reviewers), "設定不足: 必須レビュアーは個人で指定する")
+    require(all(item["type"] == item["reviewer"]["type"] == "User" for item in reviewers),
+            "設定不足: 必須レビュアーは個人で指定する")
     require(rules["required_reviewers"]["prevent_self_review"] is True, "設定不足: 自己承認の禁止が無効")
     require(env["can_admins_bypass"] is False, "設定不足: 管理者によるバイパスが有効")
     policies = api(f"/environments/{ENVIRONMENT}/deployment-branch-policies")
@@ -123,7 +132,7 @@ def environment(api, applicants):
     require(all(type(value) is int for value in identity)
             and re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", env["updated_at"]),
             "Environment を識別できない")
-    return {"environment": identity, "settings": env["updated_at"]}, deciders
+    return {"name": env["name"], "environment": identity, "settings": env["updated_at"]}, deciders
 
 
 def proposal(api, env, event, now):
@@ -140,11 +149,12 @@ def preflight(api, env, event, now):
 
 def verify(api, env, event, now):
     target, deciders = proposal(api, env, event, now)
+    require(env["DEV_DECISION_ENVIRONMENT"] == target["name"], "待機したジョブの Environment 名が確認した名前と違う")
     require(target == json.loads(env["DEV_DECISION_CANDIDATE"]), "判断待ちの間に候補、基点または保護設定が変わった")
     reviews = api(f"/actions/runs/{target['run']}/approvals")
     require(len(reviews) == 1 and reviews[0]["state"] == "approved"
             and [(item["id"], item["name"]) for item in reviews[0]["environments"]]
-            == [(target["environment"][0], ENVIRONMENT)]
+            == [(target["environment"][0], target["name"])]
             and reviews[0]["user"]["type"] == "User" and reviews[0]["user"]["id"] in deciders,
             "この実行に対する、別の主体による1件だけの承認を確認できない")
     return target
@@ -157,9 +167,8 @@ def main(phase):
         event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf8"))
         api = core.GitHub(env["GITHUB_REPOSITORY"], env["GH_TOKEN"])
         target = {"preflight": preflight, "verify": verify}[phase](api, env, event, datetime.now(timezone.utc))
-        output = ("candidate=" + json.dumps(target, separators=(",", ":")) if phase == "preflight" else "verified=true")
-        with open(env["GITHUB_OUTPUT"], "a", encoding="utf8") as handle:
-            handle.write(output + "\n")
+        outputs = (f"candidate={json.dumps(target, separators=(',', ':'))}\nenvironment={target['name']}\n"
+                   if phase == "preflight" else "verified=true\n")
         state = "判断待ち" if phase == "preflight" else "判断済み"
         summary += [f"{state}。{MEANING}。", "", f"- PR: {target['pr']}"]
         summary += [f"- {label}: `{target[key]}`" for label, key in (
@@ -179,6 +188,10 @@ def main(phase):
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as handle:
             handle.write(text)
+    # Last, because GitHub keeps the outputs of a step that fails after writing them.
+    if code == 0:
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf8") as handle:
+            handle.write(outputs)
     return code
 
 

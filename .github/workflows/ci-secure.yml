@@ -1097,8 +1097,9 @@ jobs:
   # queue, where a new plan must be routine again. It never allows an apply.
   # None of these jobs has AWS access, a secret or a write permission, and none
   # holds the DEV state slot. GitHub waits for the decision without a runner.
-  # A missing Environment would be created without protection on first use, so
-  # the preflight stops before any job refers to it.
+  # A reference to a missing Environment can create it without protection. The
+  # name is therefore never written here as a value: it comes from a preflight
+  # that read the existing protection, and is empty without every proof below.
   dev-decision-preflight:
     name: DEV Maintenance Decision (Preflight)
     runs-on: ubuntu-26.04
@@ -1111,6 +1112,7 @@ jobs:
       needs.terraform-plan-dev.outputs.maintenance-candidate == 'true'
     outputs:
       candidate: ${{ steps.check.outputs.candidate }}
+      environment: ${{ steps.check.outputs.environment }}
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -1128,11 +1130,20 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     needs: [dev-decision-preflight]
+    # The same proof starts the job and supplies the name. "Re-run failed jobs"
+    # keeps the outputs of the first attempt, so the attempt is part of it.
     if: >-
-      !cancelled() && needs.dev-decision-preflight.result == 'success' &&
-      needs.dev-decision-preflight.outputs.candidate != ''
+      !cancelled() && github.run_attempt == '1' &&
+      needs.dev-decision-preflight.result == 'success' &&
+      needs.dev-decision-preflight.outputs.environment == 'dev-maintenance-decision' &&
+      contains(needs.dev-decision-preflight.outputs.candidate, format('"merge":"{0}"', github.sha))
     permissions: {}
-    environment: dev-maintenance-decision
+    environment: >-
+      ${{ github.run_attempt == '1' &&
+      needs.dev-decision-preflight.result == 'success' &&
+      needs.dev-decision-preflight.outputs.environment == 'dev-maintenance-decision' &&
+      contains(needs.dev-decision-preflight.outputs.candidate, format('"merge":"{0}"', github.sha)) &&
+      needs.dev-decision-preflight.outputs.environment || '' }}
     steps:
       - name: Record the decision
         run: echo "判断が記録された。適用の許可ではない。続けて候補と保護設定を再確認する。"
@@ -1158,6 +1169,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEV_DECISION_CANDIDATE: ${{ needs.dev-decision-preflight.outputs.candidate }}
+          DEV_DECISION_ENVIRONMENT: ${{ needs.dev-decision-preflight.outputs.environment }}
         run: python3 -IS scripts/ci/dev_plan_review.py verify
 
   # =======================================
@@ -1800,7 +1812,8 @@ jobs:
             }}/${{ needs.terraform-plan-dev.outputs.plan-exitcode }}
           DEV_DECISION: >-
             ${{ needs.dev-decision-preflight.result }}/${{ needs.dev-decision.result
-            }}/${{ needs.dev-decision-recheck.result }}/${{ needs.dev-decision-recheck.outputs.verified }}
+            }}/${{ needs.dev-decision-recheck.result }}/${{ needs.dev-decision-recheck.outputs.verified
+            }}/${{ needs.dev-decision-preflight.outputs.environment }}
         run: |
           # Required jobs must succeed. Only jobs excluded by their explicit
           # label/base/target gate may be skipped; failures always fail closed.
@@ -1837,11 +1850,11 @@ jobs:
           # states. A decision is not a routine plan: it lets this PR enter the
           # merge queue, which accepts nothing but its own new routine plan.
           case "$EVENT_NAME:$DEV_SELECTED:$DEV_PLAN:$DEV_DECISION" in
-            pull_request:false:skipped////:skipped/skipped/skipped/|merge_group:false:skipped////:skipped/skipped/skipped/)
+            pull_request:false:skipped////:skipped/skipped/skipped//|merge_group:false:skipped////:skipped/skipped/skipped//)
               echo "✓ DEV decision: not selected" ;;
-            pull_request:true:success/routine/true/false/[02]:skipped/skipped/skipped/|merge_group:true:success/routine/true/false/[02]:skipped/skipped/skipped/)
+            pull_request:true:success/routine/true/false/[02]:skipped/skipped/skipped//|merge_group:true:success/routine/true/false/[02]:skipped/skipped/skipped//)
               echo "✓ DEV decision: routine" ;;
-            pull_request:true:success/maintenance/false/true/2:success/success/success/true)
+            pull_request:true:success/maintenance/false/true/2:success/success/success/true/dev-maintenance-decision)
               echo "✓ DEV decision: 判断済み。通常許可ではなく、統合候補の新しい計画で再判定が必要"
               if [ "$RUN_ATTEMPT" != 1 ]; then
                 echo "❌ DEV decision: a re-run cannot reuse an approval"
