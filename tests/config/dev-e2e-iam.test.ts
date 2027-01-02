@@ -1477,6 +1477,16 @@ describe('DEV Plan and routine deployment separation', () => {
         expect(remaining, id).not.toMatch(
           /dev-(?:apply|site)|AWS_DEV_(?:APPLY|SITE)_ROLE_ARN|dev_oidc_auth/i
         );
+        if (file === 'ci-secure.yml' && id === 'dev-decision') {
+          // The only computed name outside the DEV consumers. It is this one
+          // Environment or empty, and the job cannot request a credential.
+          expect(job.permissions).toEqual({});
+          expect(job.environment).toMatch(
+            /^\$\{\{ .* && needs\.dev-decision-preflight\.outputs\.environment == 'dev-maintenance-decision' && [^|]* && needs\.dev-decision-preflight\.outputs\.environment \|\| '' \}\}$/
+          );
+          expect(text).not.toMatch(/secrets\.|id-token|aws-actions/);
+          continue;
+        }
         expect(JSON.stringify(job.environment) ?? '').not.toContain('${{');
         continue;
       }
