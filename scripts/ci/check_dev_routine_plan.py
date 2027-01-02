@@ -93,10 +93,19 @@ FUNCTION_FIELDS = {
 }
 # A published function. UNPUBLISHED, a deployment in progress and any other word stop.
 PUBLISHED = {"UNASSOCIATED", "ASSOCIATED", "DEPLOYED"}
-# The unchanged DEV resources that both functions read (terraform/modules/cdn/main.tf,
-# terraform/environments/dev/main.tf).
-STORE, STORE_NAME = "module.cdn.aws_cloudfront_key_value_store.public_release", "public-release-dev"
-SESSION = "random_password.dev_access_session[0]"
+# The unchanged DEV resources that both functions read, as defined in
+# terraform/modules/cdn/main.tf and terraform/environments/dev/main.tf: the values
+# set there, the provider defaults left alone, other strings, and the attributes
+# that Terraform must mark as sensitive.
+STORE, SESSION = "module.cdn.aws_cloudfront_key_value_store.public_release", "random_password.dev_access_session[0]"
+EVIDENCE = {
+    STORE: ({"name": "public-release-dev", "comment": "Active public site release for dev"}, {},
+            ("arn", "id", "etag", "last_modified_time"), ()),
+    SESSION: ({"length": 48, "special": False},
+              {**dict.fromkeys(("lower", "upper", "number", "numeric"), True), "override_special": None,
+               **dict.fromkeys(("min_lower", "min_upper", "min_numeric", "min_special"), 0)},
+              ("result", "bcrypt_hash", "id"), ("result", "bcrypt_hash")),
+}
 CREDENTIALS = re.compile(
     r'authorization\.value === ("Basic [A-Za-z0-9+/]+={0,2}");\n'
     r"  var session = cookies\['__Host-dev-access'\] && "
@@ -338,10 +347,13 @@ def identified(resource, address):
     return same({k: v for k, v in resource.items() if k != "change"}, expected)
 
 
-def fits(mask, value):
-    # A mask without a mark has the structure of its value and only known keys.
+def fits(mask, value, marked=False):
+    # A mask has the structure of its value and only known keys. No mark, unless expected.
+    if marked and mask is True:
+        return True
     if isinstance(value, dict):
-        return isinstance(mask, dict) and mask.keys() <= value.keys() and all(fits(mask[k], value[k]) for k in mask)
+        return (isinstance(mask, dict) and mask.keys() <= value.keys()
+                and all(fits(mask[k], value[k], marked) for k in mask))
     if isinstance(value, list):
         return isinstance(mask, list) and len(mask) == len(value) and all(map(fits, mask, value))
     return mask is False
@@ -394,25 +406,42 @@ def function_reason(resource, account):
     return "reviewed-code" if (was, now) == (old, new) else "function-code"
 
 
+def evidence(plan, address):
+    """Return an unchanged DEV resource whose values, types and masks agree with its definition."""
+    item, = (item for item in plan["resource_changes"] if item["address"] == address)
+    require(identified(item, address))
+    unchanged(item["change"])
+    change, value = item["change"], item["change"]["after"]
+    fixed, defaults, strings, secret = EVIDENCE[address]
+    # An attribute that this does not need may be absent, but not contradict the definition.
+    require(all(same(value[field], expected) for field, expected in fixed.items())
+            and all(same(value.get(field, expected), expected) for field, expected in defaults.items())
+            and all(isinstance(value.get(field, ""), str) for field in strings)
+            and (value.get("tags") is None or texts(value["tags"]))
+            and all(texts(value.get(field, {})) for field in ("keepers", "tags_all"))
+            and value.get("tags_all", {"Environment": "dev"}).get("Environment") == "dev")
+    require(fits(change["after_unknown"], value))
+    for mask in (change["before_sensitive"], change["after_sensitive"]):
+        # The keeper of the session is made from the login, so it may be marked too.
+        require(isinstance(mask, dict) and mask.keys() <= value.keys()
+                and all(mask.get(field) is True for field in secret if field in value)
+                and all(fits(mark, value[field], field in (*secret, "keepers")) for field, mark in mask.items()))
+    return value
+
+
 def candidate_reason(plan):
     """Keep reviewed-code only for the one known pair, bound to the DEV resources it reads.
 
     Credentials are compared in memory. Neither they nor a hash of them leaves here.
     """
-    def unchanged_resource(address):
-        item, = (item for item in plan["resource_changes"] if item["address"] == address)
-        require(identified(item, address))
-        unchanged(item["change"])
-        return item["change"]["after"]
-
     try:
         pair = [item for item in plan["resource_changes"] if item["change"]["actions"] != ["no-op"]]
         if sorted(item["address"] for item in pair) != sorted(REVIEWED):
             return "reviewed-set"
         require(plan["applyable"] is True)
-        store, session = unchanged_resource(STORE), unchanged_resource(SESSION)
+        store, session = evidence(plan, STORE), evidence(plan, SESSION)
         login = [plan["variables"][f"basic_auth_{field}"]["value"] for field in ("username", "password")]
-        require(all(isinstance(value, str) and value for value in login) and store["name"] == STORE_NAME)
+        require(all(isinstance(value, str) and value for value in login))
         basic = base64.b64encode(":".join(login).encode("utf8")).decode("ascii")
         literals = f'"Basic {basic}"', '"' + session["result"] + '"'
         for item in pair:

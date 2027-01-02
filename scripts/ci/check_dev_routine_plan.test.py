@@ -351,15 +351,21 @@ def bucket(name):
 
 def reviewed_plan(*extra):
     """The whole candidate: both functions, and the unchanged DEV resources that they read."""
-    session = resource("random_password.dev_access_session[0]", {"length": 48, "result": SESSION[1:-1], "special": False})
+    session = resource("random_password.dev_access_session[0]", {
+        "bcrypt_hash": CANARY, "id": "none", "keepers": {"basic_auth_revision": CANARY}, "length": 48, "lower": True, "min_lower": 0,
+        "min_numeric": 0, "min_special": 0, "min_upper": 0, "number": True, "numeric": True, "override_special": None,
+        "result": SESSION[1:-1], "special": False, "upper": True})
     session.update(name="dev_access_session", index=0)
     del session["module_address"]  # Terraform omits it for the root module.
+    store = resource("module.cdn.aws_cloudfront_key_value_store.public_release", {
+        "arn": STORE, "comment": "Active public site release for dev", "etag": "E1", "id": "public-release-dev",
+        "last_modified_time": "2026-01-01T00:00:00Z", "name": "public-release-dev", "tags": None, "tags_all": {"Environment": "dev"}})
+    for item, mask in ((session, {"bcrypt_hash": True, "keepers": {"basic_auth_revision": True}, "result": True}), (store, {"tags_all": {}})):
+        item["change"].update(before_sensitive=mask, after_sensitive=copy.deepcopy(mask))
     return {**plan(), "applyable": True,
             "variables": {"basic_auth_username": {"value": CANARY}, "basic_auth_password": {"value": CANARY}},
             "resource_changes": [
-                *plan()["resource_changes"], session,
-                resource("module.cdn.aws_cloudfront_key_value_store.public_release", {"arn": STORE, "name": "public-release-dev"}),
-                public_function(), public_function("public_combined"), *extra]}
+                *plan()["resource_changes"], session, store, public_function(), public_function("public_combined"), *extra]}
 
 
 def drifted(kind="aws_acm_certificate", **after):
@@ -1060,6 +1066,67 @@ class Decision(Workspace):
             item["change"]["after"]["comment"] = CANARY
             self.assertEqual(self.classify(doc)[0], "prohibited")
 
+    def test_evidence_agrees_with_the_definition(self):
+        """The values used for the comparison stay correct in every case. Something else contradicts them."""
+        session, store = "dev_access_session", "public_release"
+        sides, secret = ("before_sensitive", "after_sensitive"), {"bcrypt_hash": True, "result": True}
+
+        def classify(target, patch=(), drop=(), **change):
+            doc = reviewed_plan()
+            item = next(item for item in doc["resource_changes"] if item["name"] == target)
+            for side in ("before", "after"):
+                item["change"][side].update(patch)
+                for field in drop:
+                    del item["change"][side][field]
+            item["change"].update({key: value for key, value in change.items() if value is not KeyError})
+            for key in [key for key, value in change.items() if value is KeyError]:
+                del item["change"][key]
+            return self.classify(doc)
+
+        stopped = ("indeterminate", {"reviewed-proof"})
+        for target, patches in {
+            session: [{"length": value} for value in (1, 47, 48.0, "48", True, None)] + [{"special": value} for value in (True, None, 0, "false")]
+            + [{field: value} for field in ("lower", "upper", "number", "numeric") for value in (False, None, 1)]
+            + [{"min_lower": 1}, {"min_special": False}, {"min_numeric": None}, {"min_upper": "0"}, {"override_special": "!"}]
+            + [{"id": 1}, {"bcrypt_hash": None}, {"keepers": None}, {"keepers": []}, {"keepers": {"basic_auth_revision": 1}}, {"tags_all": {}}],
+            store: [{"comment": value} for value in ("other", None, 1)] + [{field: 1} for field in ("id", "etag", "last_modified_time")]
+            + [{"tags": []}, {"tags": {"a": 1}}, {"tags_all": None}, {"tags_all": {}}, {"tags_all": {"Environment": "prd"}}],
+        }.items():
+            for patch in patches:
+                with self.subTest(target=target, patch=patch):
+                    self.assertEqual(classify(target, patch), stopped)
+        for target, field in ((session, "length"), (session, "special"), (store, "comment"), (store, "name")):
+            self.assertEqual(classify(target, drop=[field]), stopped, field)
+        for target, masks in {
+            session: [{}, {"result": True}, {**secret, "result": False}, {**secret, "bcrypt_hash": {}}, {**secret, "length": True},
+                      {**secret, "other": False}, {**secret, "keepers": []}, {**secret, "keepers": {"other": True}}, {**secret, "keepers": 1}],
+            store: [{"other": False}, {"arn": True}, {"name": {}}, {"tags_all": False}, {"tags_all": {"other": False}}, {"tags_all": True}],
+        }.items():
+            for side in sides:
+                for mask in (*masks, True, False, None, [], KeyError):
+                    with self.subTest(target=target, side=side, mask=mask):
+                        self.assertEqual(classify(target, **{side: mask}), stopped)
+            for mask in ([], [False], {"other": False}, {"name": {}} if target == store else {"length": []}, KeyError):
+                with self.subTest(target=target, unknown=mask):
+                    self.assertEqual(classify(target, after_unknown=mask), stopped)
+        # Forms that Terraform may use for the same resources.
+        for target, patch, drop, change in (
+            (session, {}, ("number", "lower", "min_lower", "id"), {}), (session, {}, (), dict.fromkeys(sides, {**secret, "keepers": {}})),
+            (session, {}, (), dict.fromkeys(sides, {**secret, "keepers": True})), (session, {}, (), {"after_unknown": {"keepers": {}, "length": False}}),
+            (store, {"tags": {"a": "b"}}, (), dict.fromkeys(sides, {"tags": {}, "tags_all": {}})), (store, {}, ("tags", "tags_all"), dict.fromkeys(sides, {})),
+        ):
+            with self.subTest(target=target, patch=patch, drop=drop):
+                self.assertEqual(classify(target, patch, drop, **change), ("maintenance", {"reviewed-code"}))
+        # The routine gate does not depend on any of this, and never did.
+        for patch in ({"length": 1}, {"special": True}):
+            doc = reviewed_plan(function())
+            doc["resource_changes"] = [item for item in doc["resource_changes"] if item["name"] not in ("public_ssg", "public_combined")]
+            for item in doc["resource_changes"]:
+                if item["name"] == session:
+                    for side in ("before", "after"):
+                        item["change"][side].update(patch)
+            self.assertEqual(self.classify(doc), ("routine", {"lambda-code"}))
+
     def test_mask_structure(self):
         value = {"a": "text", "b": ["text"], "c": {"d": "text"}, "e": None}
         for mask, expected in (
@@ -1071,6 +1138,9 @@ class Decision(Workspace):
         ):
             with self.subTest(mask=mask):
                 self.assertIs(self.checker["fits"](mask, value), expected)
+                # Where a mark is expected, the mark of a known value is the only addition.
+                marks = (True, {"c": {"d": True}}, *({key: True} for key in value))
+                self.assertIs(self.checker["fits"](mask, value, True), expected or mask in marks)
 
     def test_reviewed_candidate_is_exact(self):
         def edit(path, value, sides=("before", "after")):
