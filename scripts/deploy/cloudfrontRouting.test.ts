@@ -115,7 +115,9 @@ function loadRoutingHarness(
   const sandbox: Record<string, unknown> = {
     cf: { kvs: kvsFactory },
   };
-  if (!options.omitConsole) {
+  if (options.omitConsole) {
+    sandbox.console = undefined;
+  } else {
     sandbox.console = {
       log: (...args: unknown[]) => {
         logs.push(args);
@@ -125,10 +127,20 @@ function loadRoutingHarness(
       },
     };
   }
-  const handler = runInNewContext(`${executable}\nhandler`, sandbox) as (
-    event: unknown
-  ) => Promise<Record<string, any>>;
-  return { handler, logs };
+  const evaluated = runInNewContext(
+    `${executable}\n({ handler, consoleType: typeof console, consoleValue: console })`,
+    sandbox
+  ) as {
+    handler: (event: unknown) => Promise<Record<string, any>>;
+    consoleType: string;
+    consoleValue: unknown;
+  };
+  return {
+    handler: evaluated.handler,
+    logs,
+    consoleType: evaluated.consoleType,
+    consoleValue: evaluated.consoleValue,
+  };
 }
 
 function makeEvent(
@@ -295,15 +307,54 @@ describe.each(['public_ssg', 'public_combined'] as const)(
       '/releases/r100-old/posts/example/index.html',
       '/releases%2fr100-old/index.html',
       '/_astro/../releases/r100-old/index.html',
-    ])('rejects internal viewer path %s with 404 silently', async (uri) => {
-      const { handler, logs } = loadRoutingHarness(name, { enabled: false });
-      const result = await handler(makeEvent(uri, { auth: null }));
-      expect(result).toMatchObject({
-        statusCode: 404,
-        headers: { 'cache-control': { value: 'no-store' } },
-      });
-      expect(logs).toHaveLength(0);
-    });
+    ])(
+      'rejects internal viewer path %s with 404 silently (auth OFF)',
+      async (uri) => {
+        let kvsReads = 0;
+        const { handler, logs } = loadRoutingHarness(name, {
+          enabled: false,
+          get: async () => {
+            kvsReads++;
+            throw new Error('KVS must not be called for internal viewer paths');
+          },
+        });
+        const result = await handler(makeEvent(uri, { auth: null }));
+        expect(result).toEqual({
+          statusCode: 404,
+          statusDescription: 'Not Found',
+          headers: { 'cache-control': { value: 'no-store' } },
+        });
+        expect(kvsReads).toBe(0);
+        expect(logs).toHaveLength(0);
+      }
+    );
+
+    test.each([
+      '/releases',
+      '/releases/r100-old/posts/example/index.html',
+      '/releases%2fr100-old/index.html',
+      '/_astro/../releases/r100-old/index.html',
+    ])(
+      'rejects internal viewer path %s with 404 silently after auth (auth ON)',
+      async (uri) => {
+        let kvsReads = 0;
+        const { handler, logs } = loadRoutingHarness(name, {
+          enabled: true,
+          get: async () => {
+            kvsReads++;
+            throw new Error('KVS must not be called for internal viewer paths');
+          },
+        });
+        const result = await handler(makeEvent(uri));
+        expect(result).toEqual({
+          statusCode: 404,
+          statusDescription: 'Not Found',
+          headers: { 'cache-control': { value: 'no-store' } },
+        });
+        expect(kvsReads).toBe(0);
+        expect(logs).toHaveLength(0);
+      }
+    );
 
     test.each([
       ['missing route', '/missing/', 'GET'],
@@ -762,6 +813,7 @@ describe.each(['public_ssg', 'public_combined'] as const)(
           throw new Error('DUMMY_LOGGER_FAILURE');
         },
       });
+      expect(throwing.consoleType).toBe('object');
       expect(await throwing.handler(makeEvent('/'))).toEqual({
         statusCode: 503,
         statusDescription: 'Service Unavailable',
@@ -775,11 +827,14 @@ describe.each(['public_ssg', 'public_combined'] as const)(
           throw new Error('DUMMY_RAW_EXCEPTION_444');
         },
       });
+      expect(noConsole.consoleType).toBe('undefined');
+      expect(noConsole.consoleValue).toBeUndefined();
       expect(await noConsole.handler(makeEvent('/'))).toEqual({
         statusCode: 503,
         statusDescription: 'Service Unavailable',
         headers: { 'cache-control': { value: 'no-store' } },
       });
+      expect(noConsole.logs).toHaveLength(0);
     });
   }
 );
