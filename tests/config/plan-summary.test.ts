@@ -164,11 +164,13 @@ describe('actual Plan workflow shell with a fake Terraform executable', () => {
         mkdirSync(cwd, { recursive: true });
         mkdirSync(bin);
         mkdirSync(join(folder, 'scripts/ci'), { recursive: true });
-        for (const script of ['check_backup_plan.py', 'summarize_plan.py'])
-          copyFileSync(
-            `scripts/ci/${script}`,
-            join(folder, 'scripts/ci', script)
-          );
+        for (const script of [
+          'ci/check_backup_plan.py',
+          'ci/check_dev_routine_plan.py',
+          'ci/summarize_plan.py',
+          'rotate_dev_access.py',
+        ])
+          copyFileSync(`scripts/${script}`, join(folder, 'scripts', script));
         const canary = 'CANARY-RAW-PLAN-DIAGNOSTIC';
         const fixture = join(folder, 'fixture.json');
         writeFileSync(
@@ -206,7 +208,6 @@ cat "$PLAN_FIXTURE"
             env: {
               ...process.env,
               PATH: `${bin}:${process.env.PATH}`,
-              DEV_ROUTINE: 'false',
               FAKE_EXIT_CODE: String(exitCode),
               PLAN_FIXTURE: fixture,
               GITHUB_OUTPUT: output,
@@ -217,8 +218,11 @@ cat "$PLAN_FIXTURE"
         expect(result.status).toBe(success ? 0 : 1);
         expect(result.stdout + result.stderr).not.toContain(canary);
         expect(existsSync(join(cwd, 'tfplan-summary.md'))).toBe(success);
+        // Publishing a plan does not allow it: this one lacks required fields.
         if (success)
-          expect(readFileSync(output, 'utf8')).toBe(`exitcode=${exitCode}\n`);
+          expect(readFileSync(output, 'utf8')).toBe(
+            `decision=indeterminate\nexitcode=${exitCode}\n`
+          );
       } finally {
         rmSync(folder, { recursive: true, force: true });
       }

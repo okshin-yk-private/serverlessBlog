@@ -4,18 +4,70 @@ import { spawnSync } from 'node:child_process';
 
 const workflow = readFileSync('.github/workflows/ci-secure.yml', 'utf8');
 const finalJob = workflow.slice(workflow.indexOf('  ci-success:'));
-const gate = finalJob.split(
-  '      - name: Verify required checks\n        run: |\n'
-)[1];
+const gate = finalJob
+  .split('      - name: Verify required checks\n')[1]
+  .split('        run: |\n')[1];
+const gateEnv = (
+  Bun.YAML.parse(workflow) as {
+    jobs: Record<
+      string,
+      { steps: { name: string; env?: Record<string, string> }[] }
+    >;
+  }
+).jobs['ci-success'].steps.find(
+  (s) => s.name === 'Verify required checks'
+)!.env!;
+
+const plan = 'needs.terraform-plan-dev';
+const review = 'needs.dev-decision';
+const labels = 'needs.setup-labels.outputs';
+const eventBase =
+  'github.event.pull_request.base.ref || github.event.merge_group.base_ref';
+const sameRepository =
+  "github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository";
+// A same-repository PR into develop that selects no DEV plan. Skipped jobs have
+// empty outputs.
+const notSelected: Record<string, string> = {
+  'github.event_name': 'pull_request',
+  'github.run_attempt': '1',
+  [eventBase]: 'develop',
+  [sameRepository]: 'true',
+  [`${labels}.base-ref`]: 'develop',
+  [`${labels}.dev-routine`]: 'false',
+  [`${labels}.dev-detection`]: 'false/false/',
+  [`${plan}.result`]: 'skipped',
+  [`${plan}.outputs.decision`]: '',
+  [`${plan}.outputs.routine-passed`]: '',
+  [`${plan}.outputs.maintenance-candidate`]: '',
+  [`${plan}.outputs.plan-exitcode`]: '',
+  [`${review}-preflight.result`]: 'skipped',
+  [`${review}-name.result`]: 'skipped',
+  [`${review}.result`]: 'skipped',
+  [`${review}-recheck.result`]: 'skipped',
+  [`${review}-recheck.outputs.verified`]: '',
+  [`${review}-name.outputs.environment`]: '',
+};
+
+function gateResult(overrides: Record<string, string> = {}) {
+  const values = { ...notSelected, ...overrides };
+  const render = (text: string) =>
+    text.replace(
+      /\$\{\{\s*([\s\S]*?)\s*\}\}/g,
+      (_, expression: string) =>
+        values[expression] ??
+        (expression.endsWith('.result') ? 'success' : 'false')
+    );
+  const env = Object.fromEntries(
+    Object.entries(gateEnv).map(([key, value]) => [key, render(String(value))])
+  );
+  return spawnSync('bash', ['-e', '-c', render(gate)], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env },
+  });
+}
 
 function runGate(overrides: Record<string, string> = {}) {
-  const script = gate.replace(
-    /\$\{\{\s*(.*?)\s*\}\}/g,
-    (_, expression: string) =>
-      overrides[expression] ??
-      (expression.endsWith('.result') ? 'success' : 'false')
-  );
-  return spawnSync('bash', ['-e', '-c', script], { encoding: 'utf8' }).status;
+  return gateResult(overrides).status;
 }
 
 describe('CI aggregate executes the workflow shell', () => {
@@ -115,47 +167,250 @@ describe('CI aggregate executes the workflow shell', () => {
     );
   });
 
-  test('DEV routine jobs and positive step evidence are mandatory', () => {
-    const selected = "needs.setup-labels.outputs.dev-routine == 'true'";
-    const evidence =
-      "needs.terraform-build-lambdas.outputs.verified == 'true' && needs.terraform-plan-dev.outputs.routine-passed == 'true' && (needs.terraform-plan-dev.outputs.plan-exitcode == '0' || needs.terraform-plan-dev.outputs.plan-exitcode == '2')";
-    const success: Record<string, string> = {
-      [selected]: 'true',
-      [evidence]: 'true',
-      'needs.terraform-fmt.outputs.fmt-outcome': 'success',
-      'needs.terraform-validate-dev.outputs.validated': 'success',
-    };
-    for (const name of [
-      'terraform-fmt',
-      'terraform-build-lambdas',
-      'terraform-validate-dev',
-      'terraform-plan-dev',
-    ]) {
-      const required = gate
-        .split(`needs.${name}.result }}" "\${{ `)[1]
-        .split(' }}')[0];
+  const selected = "needs.setup-labels.outputs.dev-routine == 'true'";
+  const lambdas = "needs.terraform-build-lambdas.outputs.verified == 'true'";
+  const routine: Record<string, string> = {
+    [selected]: 'true',
+    'needs.setup-labels.outputs.dev-routine': 'true',
+    [`${labels}.dev-detection`]: 'true/true/',
+    [lambdas]: 'true',
+    'needs.terraform-fmt.outputs.fmt-outcome': 'success',
+    'needs.terraform-validate-dev.outputs.validated': 'success',
+    [`${plan}.result`]: 'success',
+    [`${plan}.outputs.decision`]: 'routine',
+    [`${plan}.outputs.routine-passed`]: 'true',
+    [`${plan}.outputs.maintenance-candidate`]: 'false',
+    [`${plan}.outputs.plan-exitcode`]: '2',
+  };
+  for (const name of [
+    'terraform-fmt',
+    'terraform-build-lambdas',
+    'terraform-validate-dev',
+    'terraform-plan-dev',
+  ]) {
+    const required = gate
+      .split(`needs.${name}.result }}" "\${{ `)[1]
+      .split(' }}')[0];
+    test(`${name} is required by the DEV decision`, () => {
       expect(required).toContain(selected);
-      success[required] = 'true';
       for (const result of ['failure', 'skipped', 'cancelled', '']) {
-        expect(runGate({ ...success, [`needs.${name}.result`]: result })).toBe(
+        expect(runGate({ ...routine, [`needs.${name}.result`]: result })).toBe(
           1
         );
       }
+    });
+    routine[required] = 'true';
+  }
+  const decided: Record<string, string> = {
+    ...routine,
+    [`${plan}.outputs.decision`]: 'maintenance',
+    [`${plan}.outputs.routine-passed`]: 'false',
+    [`${plan}.outputs.maintenance-candidate`]: 'true',
+    [`${review}-preflight.result`]: 'success',
+    [`${review}-name.result`]: 'success',
+    [`${review}.result`]: 'success',
+    [`${review}-recheck.result`]: 'success',
+    [`${review}-recheck.outputs.verified`]: 'true',
+    [`${review}-name.outputs.environment`]: 'dev-maintenance-decision',
+  };
+  const queue = {
+    'github.event_name': 'merge_group',
+    [eventBase]: 'refs/heads/develop',
+  };
+
+  test('a routine plan passes the PR and the queue with exact evidence only', () => {
+    for (const event of [{}, queue]) {
+      const success = { ...routine, ...event };
+      for (const code of ['0', '2']) {
+        const result = gateResult({
+          ...success,
+          [`${plan}.outputs.plan-exitcode`]: code,
+        });
+        expect(result.status, result.stdout).toBe(0);
+        expect(result.stdout).toContain('DEV decision: routine');
+      }
+      for (const key of [
+        lambdas,
+        'needs.terraform-fmt.outputs.fmt-outcome',
+        'needs.terraform-validate-dev.outputs.validated',
+        'needs.setup-labels.outputs.dev-routine',
+        ...Object.keys(routine).filter((key) => key.startsWith(plan)),
+      ]) {
+        for (const value of ['', 'skipped', 'true/', '*']) {
+          expect(runGate({ ...success, [key]: value }), key).toBe(1);
+        }
+      }
+      // Evidence of a decision next to a routine plan is contamination.
+      for (const key of Object.keys(decided).filter((key) =>
+        key.startsWith(review)
+      )) {
+        expect(runGate({ ...success, [key]: decided[key] }), key).toBe(1);
+      }
     }
-    expect(runGate(success)).toBe(0);
-    for (const key of [
-      evidence,
-      'needs.terraform-fmt.outputs.fmt-outcome',
-      'needs.terraform-validate-dev.outputs.validated',
+    for (const event of ['push', 'workflow_dispatch', '']) {
+      expect(runGate({ ...routine, 'github.event_name': event })).toBe(1);
+    }
+  });
+
+  test('a decided maintenance candidate passes only its own first PR run', () => {
+    const result = gateResult(decided);
+    expect(result.status, result.stdout).toBe(0);
+    expect(result.stdout).toContain(
+      '通常許可ではなく、統合候補の新しい計画で再判定が必要'
+    );
+    expect(result.stdout).not.toContain('DEV decision: routine');
+    for (const key of Object.keys(decided).filter(
+      (key) => key.startsWith(review) || key.startsWith(plan)
+    )) {
+      for (const value of [
+        '',
+        'failure',
+        'cancelled',
+        'skipped',
+        'timed_out',
+        decided[key] === 'true' ? 'false' : 'unknown',
+      ]) {
+        expect(runGate({ ...decided, [key]: value }), key).toBe(1);
+      }
+    }
+    for (const change of [
+      queue,
+      { 'github.run_attempt': '2' },
+      { 'github.run_attempt': '' },
+      { [`${plan}.outputs.routine-passed`]: 'true' },
+      { [`${plan}.outputs.plan-exitcode`]: '0' },
+      { [`${plan}.outputs.decision`]: 'routine' },
+      { [`${plan}.outputs.decision`]: 'prohibited' },
+      { [`${plan}.outputs.decision`]: 'indeterminate' },
+      { 'needs.setup-labels.outputs.dev-routine': 'false' },
+      { [lambdas]: 'false' },
+      // GitHub expressions ignore case; the aggregate does not.
+      {
+        [`${review}-name.outputs.environment`]: 'DEV-MAINTENANCE-DECISION',
+      },
+      { [`${review}-name.outputs.environment`]: 'dev' },
     ]) {
-      expect(runGate({ ...success, [key]: '' })).toBe(1);
+      expect(runGate({ ...decided, ...change }), JSON.stringify(change)).toBe(
+        1
+      );
     }
-    expect(
-      runGate({
-        "needs.setup-labels.outputs.dev-routine != 'true' && needs.setup-labels.outputs.dev-routine != 'false'":
-          'true',
-      })
-    ).toBe(1);
+  });
+
+  test('a rejected or undecided plan is never green', () => {
+    const waiting = { ...decided };
+    for (const key of Object.keys(decided)) {
+      if (key.startsWith(review)) waiting[key] = notSelected[key];
+    }
+    for (const event of [{}, queue]) {
+      for (const decision of ['maintenance', 'prohibited', 'indeterminate']) {
+        for (const candidate of ['true', 'false']) {
+          const result = gateResult({
+            ...waiting,
+            ...event,
+            [`${plan}.outputs.decision`]: decision,
+            [`${plan}.outputs.maintenance-candidate`]: candidate,
+          });
+          expect(result.status).toBe(1);
+          expect(result.stdout).toContain('missing or rejected evidence');
+        }
+      }
+    }
+  });
+
+  test('an unselected DEV plan requires every DEV job to be skipped', () => {
+    expect(gateResult(queue).stdout).toContain('DEV decision: not selected');
+    expect(runGate(queue)).toBe(0);
+    expect(runGate({ 'needs.setup-labels.outputs.dev-routine': '' })).toBe(1);
+    for (const key of Object.keys(notSelected).filter(
+      (key) => key.startsWith(plan) || key.startsWith(review)
+    )) {
+      expect(runGate({ [key]: 'success' }), key).toBe(1);
+      expect(runGate({ [key]: 'true' }), key).toBe(1);
+    }
+  });
+
+  // setup-labels can succeed although one of its outputs is lost or wrong.
+  const components = [
+    'has-terraform',
+    'has-go',
+    'has-infrastructure',
+    'has-astro',
+    'has-admin',
+    'has-deploy-scripts',
+  ].map((name) => `${labels}.${name}`);
+  const goOnly = {
+    [`${labels}.has-go`]: 'true',
+    [`${labels}.has-infrastructure`]: 'true',
+    [`${labels}.dev-detection`]: 'true/true/',
+  };
+
+  test('a lost base or detection never turns a required DEV plan into a skip', () => {
+    for (const event of [{}, queue]) {
+      // Without the base, setup-labels itself reports that nothing is selected.
+      for (const base of ['', 'unknown', 'main', 'refs/heads/develop', '*']) {
+        for (const detected of [{}, goOnly, routine]) {
+          const result = gateResult({
+            ...event,
+            ...detected,
+            [`${labels}.base-ref`]: base,
+          });
+          expect(result.status, base).toBe(1);
+          expect(result.stdout).toContain('Job selection against the event');
+        }
+      }
+      expect(runGate({ ...event, ...routine, ...goOnly })).toBe(0);
+      expect(runGate({ ...event, ...goOnly })).toBe(1);
+      for (const key of [...components, `${labels}.dev-detection`]) {
+        for (const value of ['', 'unknown', 'TRUE', '*']) {
+          expect(runGate({ ...event, [key]: value }), key).toBe(1);
+          expect(runGate({ ...event, ...routine, [key]: value }), key).toBe(1);
+        }
+      }
+      // A direct change or undeployed infrastructure contradicts "no plan".
+      for (const key of components.slice(0, 3))
+        expect(runGate({ ...event, [key]: 'true' }), key).toBe(1);
+      for (const [detection, skipped, planned] of [
+        ['true/true/', 1, 0],
+        ['true/false/', 1, 0],
+        ['false/true/true', 1, 0],
+        ['false/true/false', 0, 1],
+        ['false/false/', 0, 1],
+        ['false/true/', 1, 1],
+        ['false/true/unknown', 1, 1],
+        ['/true/false', 1, 1],
+        ['false//false', 1, 1],
+      ] as const) {
+        const values = { ...event, [`${labels}.dev-detection`]: detection };
+        expect(runGate(values), detection).toBe(skipped);
+        expect(runGate({ ...routine, ...values }), detection).toBe(planned);
+      }
+    }
+  });
+
+  test('the base comes from the event, and only develop requires the DEV plan', () => {
+    const fork = { [sameRepository]: 'false' };
+    const main = { [eventBase]: 'main', [`${labels}.base-ref`]: 'main' };
+    const mainQueue = { ...queue, ...main, [eventBase]: 'refs/heads/main' };
+    // Documentation, a site change and a Go change need no DEV plan there.
+    for (const event of [fork, main, { ...main, ...fork }, mainQueue]) {
+      for (const detected of [
+        {},
+        { [`${labels}.dev-detection`]: 'false/true/' },
+        goOnly,
+      ]) {
+        expect(runGate({ ...event, ...detected })).toBe(0);
+        // A DEV plan for them is a wrong selection, even if it succeeded.
+        expect(runGate({ ...routine, ...event, ...detected })).toBe(1);
+      }
+    }
+    for (const base of ['', 'release', 'develop/x', 'refs/heads/main']) {
+      for (const event of [{}, queue])
+        expect(runGate({ ...event, [eventBase]: base }), base).toBe(1);
+      expect(
+        runGate({ [eventBase]: base, [`${labels}.base-ref`]: base }),
+        base
+      ).toBe(1);
+    }
   });
 
   test('optional failures are never accepted', () => {
