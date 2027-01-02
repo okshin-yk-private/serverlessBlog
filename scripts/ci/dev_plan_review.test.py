@@ -33,7 +33,7 @@ POLICY, APPROVALS, RULES = f"{ENV}/deployment-branch-policies", f"{RUN}/approval
 DEVELOP, PULL, COMMIT = "/git/ref/heads/develop", "/pulls/5", f"/git/commits/{MERGE}"
 COMMITS, BRANCH = f"{PULL}/commits", "/branches/develop"
 CI = (SCRIPT.parents[2] / review.WORKFLOW).read_text(encoding="utf8")
-PREFLIGHT = "needs.dev-decision-preflight"
+PREFLIGHT, NAMED = "needs.dev-decision-preflight", "needs.dev-decision-name"
 
 
 def user(number, kind="User"):
@@ -46,7 +46,9 @@ def approval(number=DECIDER, state="approved", env=31, **extra):
 
 def configured():
     """Every setting and read access this path needs. None of it is known to exist in reality."""
-    merge_queue = {"type": "merge_queue", "parameters": {"grouping_strategy": "ALLGREEN"}}
+    # Both API paths report the same parameters: a change of them appears in both.
+    merge_queue = {"type": "merge_queue", "parameters": {
+        "grouping_strategy": "ALLGREEN", "max_entries_to_merge": 1, "check_response_timeout_minutes": 60}}
     return {
         RUN: {"id": 77, "event": "pull_request", "head_sha": HEAD, "run_attempt": 1, "path": review.WORKFLOW,
               "created_at": (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -101,15 +103,14 @@ def evaluate(job, key, values, cancelled=False):
 
     def convert(match):
         word = match[0]
-        if word in ("&&", "||", "!", "cancelled", "contains", "endsWith", "format"):
+        if word in ("&&", "||", "!", "cancelled", "startsWith", "format"):
             return {"&&": " and ", "||": " or ", "!": " not "}.get(word, word)
         return f"Text({(word[1:-1] if word[0] == QUOTE else values[word])!r})"
 
     source = " ".join(re.sub(r"'[^']*'|&&|\|\||!(?!=)|[a-z][\w.-]*", convert, source).split("\n"))
     return eval(source, {"__builtins__": {}}, {
-        "Text": Text, "cancelled": lambda: cancelled, "contains": lambda text, part: part.lower() in text.lower(),
-        "endsWith": lambda text, part: text.lower().endswith(part.lower()),
-        "format": lambda text, *values: Text(re.sub(r"\{(\d)\}", lambda match: values[int(match[1])], text))})
+        "Text": Text, "cancelled": lambda: cancelled, "startsWith": lambda text, part: text.lower().startswith(part.lower()),
+        "format": lambda text, *values: Text(text.format(*values))})
 
 
 class API:
@@ -174,15 +175,25 @@ class Review(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in output.splitlines())
         if phase == "preflight":
             # In every simulated state, only a complete preflight starts the job and names the Environment.
-            self.assertEqual(self.begin(outputs, "success" if code == 0 else "failure"), (True, NAME) if code == 0 else (False, ""))
+            self.assertEqual(self.start(outputs.get("candidate", ""), "success" if code == 0 else "failure"),
+                             (True, NAME) if code == 0 else (False, ""))
         return code, outputs, text
 
-    def begin(self, outputs, result="success", cancelled=False, **context):
+    def start(self, candidate, result="success", cancelled=False, **env):
+        """Follow a finished preflight through the real conditions and the real script to the waiting job."""
+        named, outputs = "skipped", {}
+        if evaluate("dev-decision-name", "if", {"github.run_attempt": env.get("GITHUB_RUN_ATTEMPT", "1"), f"{PREFLIGHT}.result": result}, cancelled):
+            code, outputs, _ = self.run_phase("name", {}, candidate, **env)
+            named = "success" if code == 0 else "failure"
+        return self.begin(candidate, outputs, result, named, cancelled)
+
+    def begin(self, candidate, named, result="success", named_result="success", cancelled=False, **context):
         """Return whether the waiting job starts, and the Environment name that GitHub is given."""
-        values = {"github.run_attempt": "1", "github.run_id": "77", "github.sha": MERGE, f"{PREFLIGHT}.result": result,
+        values = {"github.run_attempt": "1", "github.run_id": "77", "github.sha": MERGE,
                   "github.event.pull_request.number": "5", "github.event.pull_request.base.sha": BASE,
                   "github.event.pull_request.head.sha": HEAD,
-                  **{f"{PREFLIGHT}.outputs.{key}": outputs.get(key, "") for key in ("candidate", "environment")},
+                  f"{PREFLIGHT}.result": result, f"{PREFLIGHT}.outputs.candidate": candidate, f"{NAMED}.result": named_result,
+                  **{f"{NAMED}.outputs.{key}": named.get(key, "") for key in ("candidate", "environment")},
                   **{f"github.{key}": value for key, value in context.items()}}
         return bool(evaluate("dev-decision", "if", values, cancelled)), evaluate("dev-decision", "environment", values)
 
@@ -190,18 +201,18 @@ class Review(unittest.TestCase):
         state = configured()
         code, outputs, text = self.run_phase("preflight", state)
         self.assertEqual(code, 0, text)
-        self.assertEqual(outputs.keys(), {"candidate", "environment"})
+        self.assertEqual(outputs.keys(), {"candidate"})  # The preflight never names the Environment.
         self.assertIn("判断待ち。" + review.MEANING, text)
         return state, outputs["candidate"]
 
     def test_wait_approve_recheck(self):
         state, candidate = self.wait()
         found = json.loads(candidate)
-        self.assertRegex(found.pop("people"), "^[0-9a-f]{64}$")
+        self.assertRegex(found.pop("conditions"), "^[0-9a-f]{64}$")
+        created = datetime.fromisoformat(state[RUN]["created_at"])
         self.assertEqual(found, {
             "name": NAME, "pr": 5, "run": 77, "base": BASE, "head": HEAD, "merge": MERGE, "tree": TREE, "commits": 1,
-            "environment": [31, 41, 42, 51], "settings": "2026-12-01T00:00:00Z",
-            "queue": [61, "2026-12-01T00:00:00.000+09:00"], "complete": True})
+            "created": state[RUN]["created_at"], "expires": (created + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"), "complete": True})
         # Still waiting, then approved by a different person for the same candidate.
         self.assertEqual(self.run_phase("verify", state, candidate)[0], 1)
         state[APPROVALS] = [approval()]
@@ -213,32 +224,52 @@ class Review(unittest.TestCase):
                       "待機は自動で終わらず、期限後の承認は再確認で止まる"):
             self.assertIn(words, text)
         for result in ("success", "failure", "cancelled", "skipped", ""):  # A rejection is a failure.
-            values = {f"{PREFLIGHT}.result": "success", "needs.dev-decision.result": result}
-            self.assertEqual(evaluate("dev-decision-recheck", "if", values), result == "success")
+            for job in (PREFLIGHT, NAMED, "needs.dev-decision"):
+                values = {f"{PREFLIGHT}.result": "success", f"{NAMED}.result": "success", "needs.dev-decision.result": "success",
+                          f"{job}.result": result}
+                self.assertEqual(evaluate("dev-decision-recheck", "if", values), result == "success")
 
     def test_name_needs_every_proof(self):
         _, candidate = self.wait()
+        fields = json.loads(candidate)
+        render = lambda value: json.dumps(value, separators=(",", ":"))
+        self.assertEqual(self.start(candidate), (True, NAME))
+        # Without the run, a successful preflight or an attempt of its own, nothing names the Environment.
+        for stop in ({"cancelled": True}, *({"result": value} for value in ("failure", "cancelled", "skipped", "")),
+                     *({"GITHUB_RUN_ATTEMPT": value} for value in ("2", "10", "")), {"GITHUB_SHA": HEAD}, {"GITHUB_RUN_ID": "78"},
+                     {"GITHUB_RUN_ID": "7"}, {"GITHUB_EVENT_NAME": "merge_group"}):
+            with self.subTest(stop=stop):
+                self.assertEqual(self.start(candidate, **stop), (False, ""))
+        damaged = [
+            # Every single part lost, empty or changed, next to an otherwise complete candidate.
+            *(render({k: v for k, v in fields.items() if k != key}) for key in fields),
+            *(render({**fields, key: value}) for key in fields for value in (None, "", 0, False, CANARY, [fields[key]])),
+            *(candidate.replace(value, "e" * 40) for value in (MERGE, BASE, HEAD)), render({**fields, "pr": 6}), render({**fields, "run": 78}),
+            "", "{}", "null", "true", MERGE, f'{{"merge":"{MERGE}"}}', f'{{"merge":"{MERGE}","complete":true}}', candidate[:-1],
+            candidate + " ", " " + candidate, candidate + candidate,
+            # Times that do not exist, or that do not belong together.
+            *(render({**fields, key: value}) for key in ("created", "expires") for value in (
+                "0000-00-00T00:00:00Z", "2026-02-30T00:00:00Z", "2026-01-01T00:00:00Z", "2999-01-01T00:00:00Z")),
+        ]
+        for other in damaged:
+            with self.subTest(other=other):
+                self.assertEqual(self.start(other), (False, ""))
+                # Lost after the check of the whole candidate, in only one of the two copies.
+                for received, checked in ((other, candidate), (candidate, other)):
+                    self.assertEqual(self.begin(received, {"candidate": checked, "environment": NAME}), (False, ""))
         proof = {"candidate": candidate, "environment": NAME}
-        self.assertEqual(self.begin(proof), (True, NAME))
-        self.assertIs(self.begin(proof, cancelled=True)[0], False)
+        self.assertEqual(self.begin(candidate, proof), (True, NAME))
+        # A cancellation after that is visible only to "if": the job does not start.
+        self.assertIs(self.begin(candidate, proof, cancelled=True)[0], False)
         # Outputs survive a failed job, and "re-run failed jobs" keeps those of the first attempt.
-        for context in (*({"result": value} for value in ("failure", "cancelled", "skipped", "")),
+        for context in (*({key: value} for key in ("result", "named_result") for value in ("failure", "cancelled", "skipped", "")),
                         *({"run_attempt": value} for value in ("2", "10", "")), {"sha": HEAD}, {"sha": TREE}, {"run_id": "78"},
                         {"run_id": "7"}, {"event.pull_request.number": "6"}, {"event.pull_request.number": ""},
                         {"event.pull_request.base.sha": TREE}, {"event.pull_request.head.sha": BASE}):
             with self.subTest(context=context):
-                self.assertEqual(self.begin(proof, **context), (False, ""))
-        for key, values in {
-            "environment": ("", "dev", "dev-apply", "prod", "true", "*", f"{NAME}-2", f" {NAME}", f"{NAME}/x", CANARY),
-            # Not only this merge commit: every value known here, in place, and the end.
-            "candidate": ("", "{}", "null", "true", MERGE, *(candidate.replace(value, "e" * 40) for value in (MERGE, BASE, HEAD)),
-                          f'{{"merge":"{MERGE}"}}', f'{{"merge":"{MERGE}","complete":true}}', candidate[:-1], candidate[:-2],
-                          candidate.replace(',"complete":true', ""), candidate.replace(f'"name":"{NAME}",', ""),
-                          candidate.replace('"run":77,', ""), candidate + " "),
-        }.items():
-            for value in values:
-                with self.subTest(key=key, value=value):
-                    self.assertEqual(self.begin({**proof, key: value}), (False, ""))
+                self.assertEqual(self.begin(candidate, proof, **context), (False, ""))
+        for name in ("", "dev", "dev-apply", "prod", "true", "*", f"{NAME}-2", f" {NAME}", f"{NAME}/x", CANARY):
+            self.assertEqual(self.begin(candidate, {**proof, "environment": name}), (False, ""))
 
     def test_forged_name_is_rejected_after_the_wait(self):
         state, candidate = self.wait()
@@ -268,8 +299,12 @@ class Review(unittest.TestCase):
         # An unexpected form of any value that GitHub returns stops before the wait.
         for path, keys, value in (
             (COMMIT, ("tree", "sha"), CANARY), (COMMIT, ("tree", "sha"), TREE.upper()), (ENV, ("id",), 0), (ENV, ("id",), "31"),
-            (ENV, ("updated_at",), "2026-12-01"), (ENV, ("protection_rules", 0, "id"), -1), (POLICY, ("branch_policies", 0, "id"), None),
-            (RULESET, ("updated_at",), None), (RULESET, ("updated_at",), CANARY),
+            (ENV, ("protection_rules", 0, "id"), -1), (POLICY, ("branch_policies", 0, "id"), None), (POLICY, ("total_count",), True),
+            (RUN, ("run_attempt",), True), (RUN, ("run_attempt",), "1"), (RUN, ("run_attempt",), None), (RUN, ("id",), 77.0),
+            (PULL, ("commits",), True), (PULL, ("commits",), "1"), (COMMITS, (0, "sha"), None), (COMMITS, (0, "sha"), HEAD.upper()),
+            *((path, (key,), value) for path, key in ((ENV, "updated_at"), (RULESET, "updated_at"), (RUN, "created_at")) for value in (
+                None, 0, "", CANARY, "0" * 20, "2026-12-01", "0000-00-00T00:00:00Z", "2026-02-30T00:00:00Z", "2026-12-01T24:00:01Z",
+                "2026-12-01T00:00:00", "2026-12-01 00:00:00Z", "2999-01-01T00:00:00Z")),
         ):
             with self.subTest(path=path, keys=keys, value=value):
                 state = configured()
@@ -398,6 +433,9 @@ class Review(unittest.TestCase):
             "other commits": put(COMMITS, 0, "sha", value=BASE),
             # The right number of entries, but one commit twice and another one hidden.
             "commit listed twice": lambda state: state[COMMITS].append(state[COMMITS][0]),
+            # An incomplete record next to the head.
+            **{f"commit without a hash {value}": lambda state, value=value: (
+                state[PULL].update(commits=2), state[COMMITS].insert(0, {**state[COMMITS][0], "sha": value})) for value in (None, "", 7, "b" * 39)},
             "repeated commit": lambda state: (state[PULL].update(commits=2), state[COMMITS].append(state[COMMITS][0])),
         }
         waiting, candidate = self.wait()
@@ -409,24 +447,65 @@ class Review(unittest.TestCase):
                         state[APPROVALS] = [approval()]
                     change(state)
                     self.assertEqual(self.run_phase(phase, state, candidate)[0], 1)
-        # Valid settings that changed while waiting also need a new decision.
+        # The queue may also name develop as the default branch.
+        put(RULESET, "conditions", "ref_name", "include", value=["~DEFAULT_BRANCH"])(waiting)
+        self.assertEqual(self.run_phase("preflight", waiting)[0], 0)
+
+    def test_conditions_are_compared_by_content(self):
+        """Each change is valid on its own. It needs a new decision, also if no identifier or time changed."""
+        checks = ("protection", "required_status_checks")
+
+        def swapped(state):  # The same two identifiers, but each belongs to the other kind of rule.
+            first, second = state[ENV]["protection_rules"]
+            first["id"], second["id"] = second["id"], first["id"]
+
         def other_ruleset(state):
             state[RULES][0]["ruleset_id"] = 62
             state["/rulesets/62"] = {**state.pop(RULESET), "id": 62}
 
-        for change in (put(ENV, "updated_at", value="2026-12-02T00:00:00Z"), put(ENV, "protection_rules", 0, "id", value=44),
-                       put(POLICY, "branch_policies", 0, "id", value=52), other_ruleset,
-                       put(RULESET, "updated_at", value="2026-12-01T00:00:01.000+09:00"), put(COMMIT, "tree", "sha", value=BASE)):
-            state = copy.deepcopy(waiting)
-            change(state)
-            self.assertEqual(self.run_phase("preflight", state)[0], 0)
-            state[APPROVALS] = [approval()]
-            code, _, text = self.run_phase("verify", state, candidate)
-            self.assertEqual(code, 1)
-            self.assertIn("判断待ちの間に", text)
-        # The queue may also name develop as the default branch.
-        put(RULESET, "conditions", "ref_name", "include", value=["~DEFAULT_BRANCH"])(waiting)
-        self.assertEqual(self.run_phase("preflight", waiting)[0], 0)
+        def earlier(state):  # Another time within the limit would move the end of the decision.
+            state[RUN]["created_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        state, candidate = self.wait()
+        for name, change in {
+            "queue size": put(RULES, 0, "parameters", "max_entries_to_merge", value=2),
+            "queue time limit": put(RULES, 0, "parameters", "check_response_timeout_minutes", value=30),
+            "queue setting added": put(RULES, 0, "parameters", "merge_method", value="SQUASH"),
+            "another branch": put(RULESET, "conditions", "ref_name", "include", value=["refs/heads/develop", "refs/heads/main"]),
+            "another rule": lambda state: state[RULESET]["rules"].append({"type": "deletion"}),
+            "another effective rule": lambda state: state[RULES].append({"type": "deletion", "ruleset_id": 61}),
+            "another ruleset": other_ruleset, "ruleset time": put(RULESET, "updated_at", value="2026-12-01T00:00:01.000+09:00"),
+            "another check": lambda state: state[BRANCH]["protection"]["required_status_checks"]["checks"].append({"context": "x", "app_id": 1}),
+            "up to date branch": put(BRANCH, *checks, "strict", value=True),
+            "environment time": put(ENV, "updated_at", value="2026-12-02T00:00:00Z"), "environment id": put(ENV, "id", value=32),
+            "rule id": put(ENV, "protection_rules", 0, "id", value=44), "rule ids swapped": swapped,
+            "ref policy id": put(POLICY, "branch_policies", 0, "id", value=52),
+            "tree": put(COMMIT, "tree", "sha", value=BASE), "creation of the run": earlier,
+        }.items():
+            with self.subTest(name=name):
+                changed = copy.deepcopy(state)
+                change(changed)
+                self.assertEqual(self.run_phase("preflight", changed)[0], 0)
+                changed[APPROVALS] = [approval(env=changed[ENV]["id"])]
+                code, _, text = self.run_phase("verify", changed, candidate)
+                self.assertEqual(code, 1)
+                self.assertIn("判断待ちの間に", text)
+        # Another order of the same lists is not a change.
+        def extended(state):
+            put(RULESET, "conditions", "ref_name", "include", value=["refs/heads/main", "refs/heads/develop"])(state)
+            state[RULESET]["rules"].append({"type": "deletion"})
+            state[RULES].append({"type": "deletion", "ruleset_id": 61})
+
+        def backwards(value):
+            if isinstance(value, dict):
+                return {key: backwards(value[key]) for key in reversed(value)}
+            return [backwards(item) for item in reversed(value)] if isinstance(value, list) else value
+
+        extended(state)
+        candidate = self.run_phase("preflight", state)[1]["candidate"]
+        other = {**state, **{path: backwards(state[path]) for path in (ENV, POLICY, RULES, RULESET, BRANCH)}, APPROVALS: [approval()]}
+        self.assertNotEqual(json.dumps(other[RULESET]), json.dumps(state[RULESET]))
+        self.assertEqual(self.run_phase("verify", other, candidate)[0], 0)
 
     def test_people_are_bound_to_the_first_check(self):
         """A party or reviewer that changes while waiting expires the candidate in every direction."""
@@ -495,7 +574,7 @@ class Review(unittest.TestCase):
             self.assertEqual(self.run_phase(phase, state)[0], 1)
 
     def test_isolated_entry_point(self):
-        for args in ([], ["preflight"], ["verify"], ["verify", CANARY]):
+        for args in ([], ["preflight"], ["name"], ["verify"], ["verify", CANARY]):
             result = subprocess.run([sys.executable, "-IS", str(SCRIPT), *args], capture_output=True, encoding="utf8", timeout=10,
                                     stdin=subprocess.DEVNULL, env={"GITHUB_EVENT_PATH": "/dev/null", "LC_ALL": "C"})
             self.assertEqual((result.returncode, result.stderr), (1, ""))

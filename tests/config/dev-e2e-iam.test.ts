@@ -1504,7 +1504,7 @@ describe('DEV Plan and routine deployment separation', () => {
           // Environment or empty, and the job cannot request a credential.
           expect(job.permissions).toEqual({});
           expect(job.environment).toMatch(
-            /^\$\{\{ .* && needs\.dev-decision-preflight\.outputs\.environment == 'dev-maintenance-decision' && [^|]* && needs\.dev-decision-preflight\.outputs\.environment \|\| '' \}\}$/
+            /^\$\{\{ .* && needs\.dev-decision-name\.outputs\.environment == 'dev-maintenance-decision' && [^|]* && needs\.dev-decision-name\.outputs\.environment \|\| '' \}\}$/
           );
           expect(text).not.toMatch(/secrets\.|id-token|aws-actions/);
           continue;

@@ -25,26 +25,33 @@ const workflow = Bun.YAML.parse(text) as {
   jobs: Record<string, Job>;
 };
 const { jobs } = workflow;
-const ids = ['dev-decision-preflight', 'dev-decision', 'dev-decision-recheck'];
+const ids = [
+  'dev-decision-preflight',
+  'dev-decision-name',
+  'dev-decision',
+  'dev-decision-recheck',
+];
 const helper = readFileSync('scripts/ci/dev_plan_review.py', 'utf8');
 const name = 'dev-maintenance-decision';
 const preflightJob = 'needs.dev-decision-preflight';
+const nameJob = 'needs.dev-decision-name';
 // What has to be true before the job may start or GitHub may see the name.
 const proof = [
   "github.run_attempt == '1'",
   `${preflightJob}.result == 'success'`,
-  `${preflightJob}.outputs.environment == '${name}'`,
-  // Every value of the candidate that this run knows by itself, and its end.
-  `contains(${preflightJob}.outputs.candidate, format('"name":"${name}","pr":{0},"run":{1},"base":"{2}","head":"{3}","merge":"{4}","tree":"', ${[
+  `${nameJob}.result == 'success'`,
+  `${nameJob}.outputs.environment == '${name}'`,
+  // The copy that was checked as a whole, and every value that this run knows by itself.
+  `${nameJob}.outputs.candidate == ${preflightJob}.outputs.candidate`,
+  `startsWith(${preflightJob}.outputs.candidate, format('{{"name":"${name}","pr":{0},"run":{1},"base":"{2}","head":"{3}","merge":"{4}","tree":"', ${[
     'github.event.pull_request.number',
     'github.run_id',
     'github.event.pull_request.base.sha',
     'github.event.pull_request.head.sha',
     'github.sha',
   ].join(', ')}))`,
-  `endsWith(${preflightJob}.outputs.candidate, '","complete":true}')`,
 ].join(' && ');
-const provenName = `\${{ ${proof} && ${preflightJob}.outputs.environment || '' }}`;
+const provenName = `\${{ ${proof} && ${nameJob}.outputs.environment || '' }}`;
 
 test('the simulated decision waits, resumes and fails closed', () => {
   const result = spawnSync(
@@ -85,16 +92,23 @@ test('decision jobs hold no AWS access, secret, write permission or state slot',
 });
 
 test('the Environment name is supplied only with the proof that starts the job', () => {
-  const [preflight, decision, recheck] = ids.map((id) => jobs[id]);
+  const [preflight, named, decision, recheck] = ids.map((id) => jobs[id]);
   expect(decision.if).toBe(`!cancelled() && ${proof}`);
   expect(decision.environment).toBe(provenName);
-  expect(preflight.outputs).toEqual({
-    candidate: '${{ steps.check.outputs.candidate }}',
+  // The preflight alone cannot name it. The job that does checks the whole
+  // candidate and does not start in a cancelled run or a later attempt.
+  const candidate = '${{ steps.check.outputs.candidate }}';
+  expect(preflight.outputs).toEqual({ candidate });
+  expect(named.outputs).toEqual({
+    candidate,
     environment: '${{ steps.check.outputs.environment }}',
   });
+  expect(named.if).toBe(
+    `!cancelled() && github.run_attempt == '1' && ${preflightJob}.result == 'success'`
+  );
   // One fixed name, never an input, a variable or a default.
   expect(helper).toContain(`ENVIRONMENT = "${name}"`);
-  for (const job of [preflight, recheck])
+  for (const job of [preflight, named, recheck])
     expect(job.environment).toBeUndefined();
   // A literal reference could create the Environment without protection.
   const literal = new RegExp(
@@ -109,7 +123,7 @@ test('the Environment name is supplied only with the proof that starts the job',
 });
 
 test('the wait starts after the preflight and the recheck after the wait', () => {
-  const [preflight, decision, recheck] = ids.map((id) => jobs[id]);
+  const [preflight, named, decision, recheck] = ids.map((id) => jobs[id]);
   expect(preflight.needs).toEqual(['setup-labels', 'terraform-plan-dev']);
   for (const condition of [
     "github.event_name == 'pull_request'",
@@ -119,20 +133,28 @@ test('the wait starts after the preflight and the recheck after the wait', () =>
     "needs.terraform-plan-dev.outputs.maintenance-candidate == 'true'",
   ])
     expect(preflight.if).toContain(condition);
-  expect(decision.needs).toEqual(['dev-decision-preflight']);
-  expect(recheck.needs).toEqual(['dev-decision-preflight', 'dev-decision']);
-  expect(recheck.if).toContain("needs.dev-decision.result == 'success'");
-  for (const job of [preflight, decision, recheck])
+  expect(named.needs).toEqual(ids.slice(0, 1));
+  expect(decision.needs).toEqual(ids.slice(0, 2));
+  expect(recheck.needs).toEqual(ids.slice(0, 3));
+  for (const id of ids.slice(0, 3))
+    expect(recheck.if).toContain(`needs.${id}.result == 'success'`);
+  for (const job of [preflight, named, decision, recheck])
     expect(job.if).not.toContain('||');
   const command = 'python3 -IS scripts/ci/dev_plan_review.py ';
   expect(preflight.steps.at(-1)!.run).toBe(command + 'preflight');
+  expect(named.steps.at(-1)!.run).toBe(command + 'name');
+  // It reads only the candidate that arrived: no token and no API.
+  expect(named.steps.at(-1)!.env).toEqual({
+    DEV_DECISION_CANDIDATE:
+      '${{ needs.dev-decision-preflight.outputs.candidate }}',
+  });
   expect(recheck.steps.at(-1)!.run).toBe(command + 'verify');
   expect(recheck.steps.at(-1)!.env).toEqual({
     GH_TOKEN: '${{ github.token }}',
     DEV_DECISION_CANDIDATE:
       '${{ needs.dev-decision-preflight.outputs.candidate }}',
     DEV_DECISION_ENVIRONMENT:
-      '${{ needs.dev-decision-preflight.outputs.environment }}',
+      '${{ needs.dev-decision-name.outputs.environment }}',
   });
   // No other job can start from, or be skipped by, a human decision.
   for (const [id, job] of Object.entries(jobs)) {

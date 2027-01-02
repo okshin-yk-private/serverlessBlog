@@ -106,6 +106,8 @@ jobs:
             (steps.frontend-changes.outputs.dev-routine != 'false' ||
              (steps.frontend-changes.outputs.deploy-trigger != 'false' &&
               (steps.pending.outcome != 'success' || steps.pending.outputs.infrastructure != 'false'))) }}
+      # The values behind dev-routine. Only ci-success compares them with it.
+      dev-detection: ${{ steps.frontend-changes.outputs.dev-routine }}/${{ steps.frontend-changes.outputs.deploy-trigger }}/${{ steps.pending.outputs.infrastructure }}
       has-deploy-scripts: ${{ steps.frontend-changes.outputs.deploy-scripts }}
     steps:
       - name: Checkout code for component detection
@@ -1106,8 +1108,9 @@ jobs:
   # None of these jobs has AWS access, a secret or a write permission, and none
   # holds the DEV state slot. GitHub waits for the decision without a runner.
   # A reference to a missing Environment can create it without protection. The
-  # name is therefore never written here as a value: it comes from a preflight
-  # that read the existing protection, and is empty without every proof below.
+  # name is therefore never written here as a value. The preflight reads the
+  # existing protection. The next job checks the whole candidate that arrived and
+  # only then returns the name, which is empty without every proof below.
   dev-decision-preflight:
     name: DEV Maintenance Decision (Preflight)
     runs-on: ubuntu-26.04
@@ -1120,7 +1123,6 @@ jobs:
       needs.terraform-plan-dev.outputs.maintenance-candidate == 'true'
     outputs:
       candidate: ${{ steps.check.outputs.candidate }}
-      environment: ${{ steps.check.outputs.environment }}
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -1133,28 +1135,53 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -IS scripts/ci/dev_plan_review.py preflight
 
+  # A cancelled run does not start this job, so it returns no name.
+  dev-decision-name:
+    name: DEV Maintenance Decision (Name)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    needs: [dev-decision-preflight]
+    if: >-
+      !cancelled() && github.run_attempt == '1' &&
+      needs.dev-decision-preflight.result == 'success'
+    outputs:
+      candidate: ${{ steps.check.outputs.candidate }}
+      environment: ${{ steps.check.outputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Name the Environment for a complete candidate only
+        id: check
+        env:
+          DEV_DECISION_CANDIDATE: ${{ needs.dev-decision-preflight.outputs.candidate }}
+        run: python3 -IS scripts/ci/dev_plan_review.py name
+
   dev-decision:
     name: DEV Maintenance Decision
     runs-on: ubuntu-26.04
     timeout-minutes: 5
-    needs: [dev-decision-preflight]
+    needs: [dev-decision-preflight, dev-decision-name]
     # The same proof starts the job and supplies the name. "Re-run failed jobs"
     # keeps the outputs of the first attempt, so the attempt is part of it. The
-    # candidate must name this run's own context and have its end.
+    # candidate must equal the copy that was checked as a whole, and start with
+    # this run's own context. "cancelled()" exists only in "if".
     if: >-
       !cancelled() && github.run_attempt == '1' &&
-      needs.dev-decision-preflight.result == 'success' &&
-      needs.dev-decision-preflight.outputs.environment == 'dev-maintenance-decision' &&
-      contains(needs.dev-decision-preflight.outputs.candidate, format('"name":"dev-maintenance-decision","pr":{0},"run":{1},"base":"{2}","head":"{3}","merge":"{4}","tree":"', github.event.pull_request.number, github.run_id, github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha)) &&
-      endsWith(needs.dev-decision-preflight.outputs.candidate, '","complete":true}')
+      needs.dev-decision-preflight.result == 'success' && needs.dev-decision-name.result == 'success' &&
+      needs.dev-decision-name.outputs.environment == 'dev-maintenance-decision' &&
+      needs.dev-decision-name.outputs.candidate == needs.dev-decision-preflight.outputs.candidate &&
+      startsWith(needs.dev-decision-preflight.outputs.candidate, format('{{"name":"dev-maintenance-decision","pr":{0},"run":{1},"base":"{2}","head":"{3}","merge":"{4}","tree":"', github.event.pull_request.number, github.run_id, github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha))
     permissions: {}
     environment: >-
       ${{ github.run_attempt == '1' &&
-      needs.dev-decision-preflight.result == 'success' &&
-      needs.dev-decision-preflight.outputs.environment == 'dev-maintenance-decision' &&
-      contains(needs.dev-decision-preflight.outputs.candidate, format('"name":"dev-maintenance-decision","pr":{0},"run":{1},"base":"{2}","head":"{3}","merge":"{4}","tree":"', github.event.pull_request.number, github.run_id, github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha)) &&
-      endsWith(needs.dev-decision-preflight.outputs.candidate, '","complete":true}') &&
-      needs.dev-decision-preflight.outputs.environment || '' }}
+      needs.dev-decision-preflight.result == 'success' && needs.dev-decision-name.result == 'success' &&
+      needs.dev-decision-name.outputs.environment == 'dev-maintenance-decision' &&
+      needs.dev-decision-name.outputs.candidate == needs.dev-decision-preflight.outputs.candidate &&
+      startsWith(needs.dev-decision-preflight.outputs.candidate, format('{{"name":"dev-maintenance-decision","pr":{0},"run":{1},"base":"{2}","head":"{3}","merge":"{4}","tree":"', github.event.pull_request.number, github.run_id, github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha)) &&
+      needs.dev-decision-name.outputs.environment || '' }}
     steps:
       - name: Record the decision
         run: echo "判断が記録された。適用の許可ではない。続けて候補と保護設定を再確認する。"
@@ -1163,10 +1190,10 @@ jobs:
     name: DEV Maintenance Decision (Recheck)
     runs-on: ubuntu-26.04
     timeout-minutes: 5
-    needs: [dev-decision-preflight, dev-decision]
+    needs: [dev-decision-preflight, dev-decision-name, dev-decision]
     if: >-
       !cancelled() && needs.dev-decision-preflight.result == 'success' &&
-      needs.dev-decision.result == 'success'
+      needs.dev-decision-name.result == 'success' && needs.dev-decision.result == 'success'
     outputs:
       verified: ${{ steps.check.outputs.verified }}
     steps:
@@ -1180,7 +1207,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEV_DECISION_CANDIDATE: ${{ needs.dev-decision-preflight.outputs.candidate }}
-          DEV_DECISION_ENVIRONMENT: ${{ needs.dev-decision-preflight.outputs.environment }}
+          DEV_DECISION_ENVIRONMENT: ${{ needs.dev-decision-name.outputs.environment }}
         run: python3 -IS scripts/ci/dev_plan_review.py verify
 
   # =======================================
@@ -1745,6 +1772,7 @@ jobs:
       - terraform-plan-dev
       - terraform-plan-prd
       - dev-decision-preflight
+      - dev-decision-name
       - dev-decision
       - dev-decision-recheck
       # Frontend
@@ -1797,7 +1825,7 @@ jobs:
           echo "  Test: ${{ needs.terraform-test.result }}"
           echo "  Plan (DEV): ${{ needs.terraform-plan-dev.result }}"
           echo "  Plan (PRD): ${{ needs.terraform-plan-prd.result }}"
-          echo "  DEV Decision: ${{ needs.dev-decision-preflight.result }} / ${{ needs.dev-decision.result }} / ${{ needs.dev-decision-recheck.result }}"
+          echo "  DEV Decision: ${{ needs.dev-decision-preflight.result }} / ${{ needs.dev-decision-name.result }} / ${{ needs.dev-decision.result }} / ${{ needs.dev-decision-recheck.result }}"
           echo ""
           echo "--- Frontend ---"
           echo "  Public Astro Tests: ${{ needs.frontend-astro-tests.result }}"
@@ -1815,16 +1843,26 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          # The event itself, next to the outputs that select the jobs. A lost
+          # or wrong output must not turn a required job into a skipped one.
+          EVENT_BASE: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          SAME_REPOSITORY: ${{ github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository }}
+          SELECTED_BASE: ${{ needs.setup-labels.outputs.base-ref }}
+          DETECTED: >-
+            ${{ needs.setup-labels.outputs.has-terraform }}/${{ needs.setup-labels.outputs.has-go
+            }}/${{ needs.setup-labels.outputs.has-infrastructure }}/${{ needs.setup-labels.outputs.has-astro
+            }}/${{ needs.setup-labels.outputs.has-admin }}/${{ needs.setup-labels.outputs.has-deploy-scripts }}
           DEV_SELECTED: ${{ needs.setup-labels.outputs.dev-routine }}
+          DEV_DETECTED: ${{ needs.setup-labels.outputs.dev-detection }}
           DEV_PLAN: >-
             ${{ needs.terraform-plan-dev.result }}/${{ needs.terraform-plan-dev.outputs.decision
             }}/${{ needs.terraform-plan-dev.outputs.routine-passed
             }}/${{ needs.terraform-plan-dev.outputs.maintenance-candidate
             }}/${{ needs.terraform-plan-dev.outputs.plan-exitcode }}
           DEV_DECISION: >-
-            ${{ needs.dev-decision-preflight.result }}/${{ needs.dev-decision.result
-            }}/${{ needs.dev-decision-recheck.result }}/${{ needs.dev-decision-recheck.outputs.verified
-            }}/${{ needs.dev-decision-preflight.outputs.environment }}
+            ${{ needs.dev-decision-preflight.result }}/${{ needs.dev-decision-name.result
+            }}/${{ needs.dev-decision.result }}/${{ needs.dev-decision-recheck.result
+            }}/${{ needs.dev-decision-recheck.outputs.verified }}/${{ needs.dev-decision-name.outputs.environment }}
         run: |
           # Required jobs must succeed. Only jobs excluded by their explicit
           # label/base/target gate may be skipped; failures always fail closed.
@@ -1857,15 +1895,34 @@ jobs:
           check_required "Terraform Test - Determine Targets" "${{ needs.terraform-test-matrix-prep.result }}" "${{ needs.setup-labels.outputs.has-terraform == 'true' }}"
           check_required "Terraform Test" "${{ needs.terraform-test.result }}" "${{ needs.terraform-test-matrix-prep.outputs.has-targets == 'true' }}"
           check_required "Terraform Plan (DEV)" "${{ needs.terraform-plan-dev.result }}" "${{ (needs.setup-labels.outputs.has-terraform == 'true' || needs.setup-labels.outputs.dev-routine == 'true') && needs.setup-labels.outputs.base-ref == 'develop' && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) }}"
+          # The base must be the one of the event, every detection complete, and
+          # the DEV selection the one that follows from both. Without a direct
+          # DEV change there is no Terraform, Go or infrastructure change, and a
+          # develop site change needs the plan only for undeployed infrastructure.
+          # Nothing selects the DEV plan for a fork or for main.
+          BASE="${EVENT_BASE#refs/heads/}"
+          DEV_EVENT=false
+          if [ "$BASE" = develop ] && [ "$SAME_REPOSITORY" = true ]; then DEV_EVENT=true; fi
+          SELECTION=rejected
+          if [[ "$BASE" =~ ^(develop|main)$ && "$SELECTED_BASE" == "$BASE" && "$DETECTED" =~ ^(true|false)(/(true|false)){5}$ ]]; then
+            case "$DEV_EVENT:$DEV_SELECTED:$DEV_DETECTED:$DETECTED" in
+              true:true:true/true/:*|true:true:true/false/:*|true:true:false/true/true:false/false/false/*|\
+              true:false:false/true/false:false/false/false/*|true:false:false/false/:false/false/false/*|\
+              false:false:true/true/:*|false:false:true/false/:*|\
+              false:false:false/true/:false/false/false/*|false:false:false/false/:false/false/false/*)
+                SELECTION=success ;;
+            esac
+          fi
+          check_required "Job selection against the event" "$SELECTION"
           # A skipped step can leave a green job. Accept only these exact DEV
           # states. A decision is not a routine plan: it lets this PR enter the
           # merge queue, which accepts nothing but its own new routine plan.
           case "$EVENT_NAME:$DEV_SELECTED:$DEV_PLAN:$DEV_DECISION" in
-            pull_request:false:skipped////:skipped/skipped/skipped//|merge_group:false:skipped////:skipped/skipped/skipped//)
+            pull_request:false:skipped////:skipped/skipped/skipped/skipped//|merge_group:false:skipped////:skipped/skipped/skipped/skipped//)
               echo "✓ DEV decision: not selected" ;;
-            pull_request:true:success/routine/true/false/[02]:skipped/skipped/skipped//|merge_group:true:success/routine/true/false/[02]:skipped/skipped/skipped//)
+            pull_request:true:success/routine/true/false/[02]:skipped/skipped/skipped/skipped//|merge_group:true:success/routine/true/false/[02]:skipped/skipped/skipped/skipped//)
               echo "✓ DEV decision: routine" ;;
-            pull_request:true:success/maintenance/false/true/2:success/success/success/true/dev-maintenance-decision)
+            pull_request:true:success/maintenance/false/true/2:success/success/success/success/true/dev-maintenance-decision)
               echo "✓ DEV decision: 判断済み。通常許可ではなく、統合候補の新しい計画で再判定が必要"
               if [ "$RUN_ATTEMPT" != 1 ]; then
                 echo "❌ DEV decision: a re-run cannot reuse an approval"
