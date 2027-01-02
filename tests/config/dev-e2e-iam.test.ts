@@ -1098,13 +1098,13 @@ function gate(expression: string, values: Record<string, string>) {
       values.rotate === 'true' ? '0' : '1'
     )
     .replace(
-      /([\w.-]+) == ('[^']+'|github\.repository)/g,
-      (_, key: string, rhs: string) => {
+      /([\w.-]+) ([!=]=) ('[^']+'|github\.repository)/g,
+      (_, key: string, operator: string, rhs: string) => {
         if (!(key in values)) throw new Error('unknown variable ' + key);
-        return values[key] ===
-          (rhs === 'github.repository' ? 'fixture/repo' : rhs.slice(1, -1))
-          ? '1'
-          : '0';
+        const equal =
+          values[key] ===
+          (rhs === 'github.repository' ? 'fixture/repo' : rhs.slice(1, -1));
+        return equal === (operator === '==') ? '1' : '0';
       }
     )
     .replace(/\s/g, '');
@@ -1309,27 +1309,47 @@ describe('DEV Plan and routine deployment separation', () => {
     const pending = jobs['setup-labels'].steps!.find(
       (step) => step.id === 'pending'
     )!.if!;
-    for (const [event, base, repository, changed, undeployed, expected] of [
-      ['pull_request', 'develop', 'fixture/repo', 'true', '', true],
-      ['merge_group', 'develop', '', 'true', '', true],
-      ['pull_request', 'develop', 'fork/repo', 'true', '', false],
-      ['pull_request_target', 'develop', 'fixture/repo', 'true', '', false],
-      ['pull_request', 'main', 'fixture/repo', 'true', '', false],
-      ['merge_group', 'main', '', 'true', '', false],
-      ['pull_request', 'develop', 'fixture/repo', 'false', '', false],
+    const events = [
+      ['pull_request', 'develop', 'fixture/repo'],
+      ['merge_group', 'develop', ''],
+      // A fork, main or another event never selects the DEV plan.
+      ['pull_request', 'develop', 'fork/repo'],
+      ['pull_request_target', 'develop', 'fixture/repo'],
+      ['pull_request', 'main', 'fixture/repo'],
+      ['merge_group', 'main', ''],
+    ];
+    // dev-routine, deploy-trigger, outcome and output of the history step, and
+    // whether a trusted DEV event then requires the plan.
+    const detections = [
+      ['true', 'true', 'skipped', '', true],
+      ['true', 'false', 'skipped', '', true],
+      ['false', 'false', 'skipped', '', false],
       // A site change also requires the plan while infrastructure is undeployed.
-      ['pull_request', 'develop', 'fixture/repo', 'false', 'true', true],
-      ['merge_group', 'develop', '', 'false', 'true', true],
-      ['pull_request', 'develop', 'fixture/repo', 'false', 'false', false],
-      ['pull_request', 'develop', 'fork/repo', 'false', 'true', false],
-      ['pull_request', 'main', 'fixture/repo', 'false', 'true', false],
-      ['merge_group', 'main', '', 'false', 'true', false],
-    ] as const) {
+      ['false', 'true', 'success', 'true', true],
+      ['false', 'true', 'success', 'false', false],
+      // A lost or unexpected result is never read as "nothing to plan".
+      ['false', 'true', 'success', '', true],
+      ['false', 'true', 'success', 'unknown', true],
+      ['false', 'true', 'success', 'true\nfalse', true],
+      ['false', 'true', 'skipped', '', true],
+      ['false', 'true', 'failure', 'false', true],
+      ['false', 'true', 'cancelled', 'false', true],
+      ['false', 'true', '', 'false', true],
+      ['false', '', 'skipped', '', true],
+      ['', '', 'skipped', '', true],
+      ['', 'false', 'skipped', '', true],
+    ] as const;
+    for (const [[event, base, repository], detection] of events.flatMap(
+      (event) => detections.map((detection) => [event, detection] as const)
+    )) {
+      const [changed, deployed, outcome, undeployed, required] = detection;
       const context = {
         'github.event_name': event,
         'github.event.pull_request.head.repo.full_name': repository,
         'steps.get-pr.outputs.base-ref': base,
         'steps.frontend-changes.outputs.dev-routine': changed,
+        'steps.frontend-changes.outputs.deploy-trigger': deployed,
+        'steps.pending.outcome': outcome,
         'steps.pending.outputs.infrastructure': undeployed,
         'needs.setup-labels.outputs.has-terraform': 'false',
         'needs.setup-labels.outputs.base-ref': base,
@@ -1339,13 +1359,15 @@ describe('DEV Plan and routine deployment separation', () => {
         'needs.terraform-validate-dev.result': 'success',
         'needs.terraform-validate-prd.result': 'success',
       };
-      const selected = gate(selection, context);
-      expect(selected).toBe(expected);
-      // Only trusted DEV events that start Deploy read its history.
+      // Only trusted DEV events select the plan, and only those that start
+      // Deploy read its history.
       const trusted =
         base === 'develop' &&
         (event === 'merge_group' ||
           (event === 'pull_request' && repository === 'fixture/repo'));
+      const expected = trusted && required;
+      const selected = gate(selection, context);
+      expect(selected, JSON.stringify([event, base, detection])).toBe(expected);
       for (const trigger of ['true', 'false', '']) {
         expect(
           gate(pending, {
@@ -1781,8 +1803,18 @@ test('real DEV Apply shell uses the same saved-plan rules as CI', () => {
   const plan = ciSecure.jobs['terraform-plan-dev'].steps!.find(
     (s) => s.id === 'plan'
   )!.run!;
+  // The exit code is kept: a crash of the gate is not one of its two answers.
   expect(plan).toContain(
-    'if ! python3 -IS ../../../scripts/ci/check_dev_routine_plan.py --diagnostics < tfplan.json'
+    'gate=0\npython3 -IS ../../../scripts/ci/check_dev_routine_plan.py --diagnostics < tfplan.json 2>/dev/null || gate=$?\n'
+  );
+  expect(plan.match(/case "\$gate:\$status" in\n([\s\S]*?)\nesac/)![1]).toBe(
+    [
+      '  0:0) decision=routine ;;',
+      '  1:3) decision=maintenance ;;',
+      '  1:4) decision=prohibited ;;',
+      '  1:5) decision=indeterminate ;;',
+      '  *) echo "DEV decision failed. No summary will be published."; exit 1 ;;',
+    ].join('\n')
   );
   expect(apply).toContain('check_dev_routine_plan.py');
   expect(JSON.stringify(infrastructure)).not.toMatch(

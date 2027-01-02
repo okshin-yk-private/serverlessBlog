@@ -75,7 +75,7 @@ DRIFT = {
 # Reviewed DEV public functions: name, comment and SHA-256 of the complete code
 # before (#990) and after (#989), with only the two credential literals replaced.
 # The routine role must not apply them. A new pair needs its own review here.
-# A match proves neither the LIVE stage, permissions nor credential generation.
+# A match proves neither the LIVE stage nor permissions.
 REVIEWED = {
     "module.cdn.aws_cloudfront_function.public_ssg": (
         "PublicSsgFunction-dev", "SSG routing and KVS release selection for public site",
@@ -91,6 +91,12 @@ FUNCTION_FIELDS = {
     "arn", "code", "comment", "etag", "id", "key_value_store_associations", "live_stage_etag",
     "name", "publish", "runtime", "status", "tags", "tags_all",
 }
+# A published function. UNPUBLISHED, a deployment in progress and any other word stop.
+PUBLISHED = {"UNASSOCIATED", "ASSOCIATED", "DEPLOYED"}
+# The unchanged DEV resources that both functions read (terraform/modules/cdn/main.tf,
+# terraform/environments/dev/main.tf).
+STORE, STORE_NAME = "module.cdn.aws_cloudfront_key_value_store.public_release", "public-release-dev"
+SESSION = "random_password.dev_access_session[0]"
 CREDENTIALS = re.compile(
     r'authorization\.value === ("Basic [A-Za-z0-9+/]+={0,2}");\n'
     r"  var session = cookies\['__Host-dev-access'\] && "
@@ -127,6 +133,8 @@ KINDS = (
 REASONS = {
     "lambda-code": (ROUTINE, "コードのみ", "許可済み Lambda のコード更新"),
     "reviewed-code": (MAINTENANCE, "審査済みコード (#990 → #989) のみ", "定常ロールの対象外。別の保守が必要"),
+    "reviewed-set": (PROHIBITED, "審査済みコード (#990 → #989) のみ", "公開関数2本だけの更新ではない。他の変更と分ける"),
+    "reviewed-proof": (INDETERMINATE, "審査済みコード (#990 → #989) のみ", "計画が適用可能で、認証と KVS が DEV の実体と一致することを証明できない"),
     "action": (PROHIBITED, "構成", "更新以外の作用は定常の対象外"),
     "tags": (PROHIBITED, "タグのみ", "定常の対象外の更新"),
     "settings": (PROHIBITED, "設定", "定常の対象外の更新"),
@@ -320,15 +328,35 @@ def skeleton(code):
     return hashlib.sha256(text.encode("utf8")).hexdigest(), match.groups()
 
 
+def identified(resource, address):
+    # Every field Terraform writes for a managed resource, and no other.
+    *module, kind, label = address.removesuffix("[0]").split(".")
+    expected = {"address": address, "mode": "managed", "type": kind, "name": label,
+                "provider_name": PROVIDERS[kind.split("_", 1)[0]],
+                **({"module_address": ".".join(module)} if module else {}),
+                **({"index": 0} if address.endswith("[0]") else {})}
+    return same({k: v for k, v in resource.items() if k != "change"}, expected)
+
+
+def fits(mask, value):
+    # A mask without a mark has the structure of its value and only known keys.
+    if isinstance(value, dict):
+        return isinstance(mask, dict) and mask.keys() <= value.keys() and all(fits(mask[k], value[k]) for k in mask)
+    if isinstance(value, list):
+        return isinstance(mask, list) and len(mask) == len(value) and all(map(fits, mask, value))
+    return mask is False
+
+
+def texts(value):
+    return isinstance(value, dict) and all(isinstance(item, str) for pair in value.items() for item in pair)
+
+
 def function_reason(resource, account):
     """Return reviewed-code only if the reviewed code pair is the sole change."""
     address = resource["address"]
     name, comment, old, new = REVIEWED[address]
     change = resource["change"]
-    module, kind, label = address.removesuffix("[0]").rsplit(".", 2)
-    record = {"address": address, "module_address": module, "mode": "managed", "type": kind,
-              "name": label, "provider_name": PROVIDERS["aws"], **({"index": 0} if address.endswith("[0]") else {})}
-    if not same({k: v for k, v in resource.items() if k != "change"}, record):
+    if not identified(resource, address):
         return "identity"
     if change["actions"] != ["update"]:
         return "action"
@@ -339,19 +367,24 @@ def function_reason(resource, account):
         return "unknown"
     if before.keys() != FUNCTION_FIELDS or after.keys() != FUNCTION_FIELDS:
         return "shape"
-    for mask in (change["before_sensitive"], change["after_sensitive"]):
-        if mask["code"] is not True or not known({k: v for k, v in mask.items() if k != "code"}):
-            return "shape"
     expected = {"name": name, "id": name, "comment": comment, "runtime": "cloudfront-js-2.0", "publish": True,
                 "arn": f"arn:aws:cloudfront::{account}:function/{name}"}
     stores = before["key_value_store_associations"]
+    store = rf"arn:aws:cloudfront::{account}:key-value-store/[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}"
     if (not all(same(before[field], value) for field, value in expected.items())
             or not all(same(before[field], after[field]) for field in FUNCTION_FIELDS - {"code"})
-            or len(stores) != 1
-            or not re.fullmatch(rf"arn:aws:cloudfront::{account}:key-value-store/[0-9a-f-]{{36}}", stores[0])
-            or not all(isinstance(before[field], str) and before[field]
-                       for field in ("etag", "live_stage_etag", "status"))):
+            or not (isinstance(stores, list) and len(stores) == 1 and re.fullmatch(store, stores[0]))
+            or not all(isinstance(before[field], str) and before[field] for field in ("etag", "live_stage_etag"))
+            or before["status"] not in PUBLISHED
+            or not (before["tags"] is None or texts(before["tags"]))
+            or not (texts(before["tags_all"]) and before["tags_all"].get("Environment") == "dev")):
         return "function-attribute"
+    if not fits(change["after_unknown"], after):
+        return "shape"
+    for side, value in (("before_sensitive", before), ("after_sensitive", after)):
+        mask = change[side]
+        if mask["code"] is not True or not fits({k: v for k, v in mask.items() if k != "code"}, value):
+            return "shape"
     try:
         (was, old_secrets), (now, new_secrets) = skeleton(before["code"]), skeleton(after["code"])
     except ValueError:
@@ -359,6 +392,35 @@ def function_reason(resource, account):
     if old_secrets != new_secrets:
         return "function-credential"
     return "reviewed-code" if (was, now) == (old, new) else "function-code"
+
+
+def candidate_reason(plan):
+    """Keep reviewed-code only for the one known pair, bound to the DEV resources it reads.
+
+    Credentials are compared in memory. Neither they nor a hash of them leaves here.
+    """
+    def unchanged_resource(address):
+        item, = (item for item in plan["resource_changes"] if item["address"] == address)
+        require(identified(item, address))
+        unchanged(item["change"])
+        return item["change"]["after"]
+
+    try:
+        pair = [item for item in plan["resource_changes"] if item["change"]["actions"] != ["no-op"]]
+        if sorted(item["address"] for item in pair) != sorted(REVIEWED):
+            return "reviewed-set"
+        require(plan["applyable"] is True)
+        store, session = unchanged_resource(STORE), unchanged_resource(SESSION)
+        login = [plan["variables"][f"basic_auth_{field}"]["value"] for field in ("username", "password")]
+        require(all(isinstance(value, str) and value for value in login) and store["name"] == STORE_NAME)
+        basic = base64.b64encode(":".join(login).encode("utf8")).decode("ascii")
+        literals = f'"Basic {basic}"', '"' + session["result"] + '"'
+        for item in pair:
+            after = item["change"]["after"]  # function_reason() proved that before has the same values.
+            require(skeleton(after["code"])[1] == literals and same(after["key_value_store_associations"], [store["arn"]]))
+        return "reviewed-code"
+    except Exception:
+        return "reviewed-proof"
 
 
 def reason_for(resource, account):
@@ -432,6 +494,11 @@ def classify(plan):
             except Exception:
                 action = "不明"
             rows[kind, action, reason] += 1
+        # Each row is right on its own. Nothing else may accompany the pair.
+        if {REASONS[reason][0] for _, _, reason in rows} - {ROUTINE} == {MAINTENANCE}:
+            whole = candidate_reason(plan)
+            rows = Counter({(kind, action, whole if reason == "reviewed-code" else reason): count
+                            for (kind, action, reason), count in rows.items()})
     except Exception:
         problems.add("unreadable")
     if allowed:

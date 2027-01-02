@@ -34,7 +34,15 @@ const proof = [
   "github.run_attempt == '1'",
   `${preflightJob}.result == 'success'`,
   `${preflightJob}.outputs.environment == '${name}'`,
-  `contains(${preflightJob}.outputs.candidate, format('"merge":"{0}"', github.sha))`,
+  // Every value of the candidate that this run knows by itself, and its end.
+  `contains(${preflightJob}.outputs.candidate, format('"name":"${name}","pr":{0},"run":{1},"base":"{2}","head":"{3}","merge":"{4}","tree":"', ${[
+    'github.event.pull_request.number',
+    'github.run_id',
+    'github.event.pull_request.base.sha',
+    'github.event.pull_request.head.sha',
+    'github.sha',
+  ].join(', ')}))`,
+  `endsWith(${preflightJob}.outputs.candidate, '","complete":true}')`,
 ].join(' && ');
 const provenName = `\${{ ${proof} && ${preflightJob}.outputs.environment || '' }}`;
 

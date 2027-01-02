@@ -28,7 +28,7 @@ CANARY, QUOTE = "PRIVATE-FIXTURE", "'"
 REPO, NAME = "fixture/repo", review.ENVIRONMENT
 HEAD, BASE, MERGE, TREE = (digit * 40 for digit in "abcd")
 APPLICANT, DECIDER, OTHER = 9000001, 9000002, 9000003
-RUN, ENV = "/actions/runs/77", f"/environments/{NAME}"
+RUN, ENV, RULESET = "/actions/runs/77", f"/environments/{NAME}", "/rulesets/61"
 POLICY, APPROVALS, RULES = f"{ENV}/deployment-branch-policies", f"{RUN}/approvals", "/rules/branches/develop"
 DEVELOP, PULL, COMMIT = "/git/ref/heads/develop", "/pulls/5", f"/git/commits/{MERGE}"
 COMMITS, BRANCH = f"{PULL}/commits", "/branches/develop"
@@ -45,25 +45,31 @@ def approval(number=DECIDER, state="approved", env=31, **extra):
 
 
 def configured():
-    """Every setting this path needs. None of it exists in the real repository."""
+    """Every setting and read access this path needs. None of it is known to exist in reality."""
+    merge_queue = {"type": "merge_queue", "parameters": {"grouping_strategy": "ALLGREEN"}}
     return {
         RUN: {"id": 77, "event": "pull_request", "head_sha": HEAD, "run_attempt": 1, "path": review.WORKFLOW,
               "created_at": (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "actor": user(APPLICANT), "triggering_actor": user(APPLICANT)},
-        PULL: {"state": "open", "commits": 1, "user": user(APPLICANT), "base": {"ref": "develop", "repo": {"full_name": REPO}},
+        PULL: {"state": "open", "commits": 1, "user": user(APPLICANT), "mergeable": True, "merge_commit_sha": MERGE,
+               "base": {"ref": "develop", "sha": BASE, "repo": {"full_name": REPO}},
                "head": {"sha": HEAD, "repo": {"full_name": REPO}}},
         COMMITS: [{"sha": HEAD, "author": user(APPLICANT), "committer": user(APPLICANT)}],
         DEVELOP: {"object": {"sha": BASE}},
-        COMMIT: {"tree": {"sha": TREE}, "parents": [{"sha": BASE}, {"sha": HEAD}]},
+        COMMIT: {"sha": MERGE, "tree": {"sha": TREE}, "parents": [{"sha": BASE}, {"sha": HEAD}]},
         ENV: {"id": 31, "name": NAME, "updated_at": "2026-12-01T00:00:00Z", "can_admins_bypass": False,
               "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
               "protection_rules": [
                   {"id": 41, "type": "branch_policy"},
                   {"id": 42, "type": "required_reviewers", "prevent_self_review": True,
                    "reviewers": [{"type": "User", "reviewer": user(DECIDER)}]}]},
-        POLICY: {"total_count": 1, "branch_policies": [{"id": 51, "name": "refs/pull/*/merge"}]},
+        POLICY: {"total_count": 1, "branch_policies": [{"id": 51, "name": "refs/pull/*/merge", "type": "branch"}]},
         APPROVALS: [],
-        RULES: [{"type": "merge_queue", "ruleset_id": 61, "parameters": {"grouping_strategy": "ALLGREEN"}}],
+        RULES: [{**merge_queue, "ruleset_id": 61, "ruleset_source_type": "Repository", "ruleset_source": REPO}],
+        # bypass_actors is the part that the token of this workflow is not expected to get.
+        RULESET: {"id": 61, "target": "branch", "enforcement": "active", "updated_at": "2026-12-01T00:00:00.000+09:00",
+                  "conditions": {"ref_name": {"include": ["refs/heads/develop"], "exclude": []}},
+                  "rules": [merge_queue], "bypass_actors": [], "current_user_can_bypass": "never"},
         BRANCH: {"protected": True, "protection": {"required_status_checks": {
             "enforcement_level": "everyone",
             "checks": [{"context": name, "app_id": 15368} for name in review.core.WORKFLOWS.values()]}}},
@@ -95,14 +101,15 @@ def evaluate(job, key, values, cancelled=False):
 
     def convert(match):
         word = match[0]
-        if word in ("&&", "||", "!", "cancelled", "contains", "format"):
+        if word in ("&&", "||", "!", "cancelled", "contains", "endsWith", "format"):
             return {"&&": " and ", "||": " or ", "!": " not "}.get(word, word)
         return f"Text({(word[1:-1] if word[0] == QUOTE else values[word])!r})"
 
-    source = " ".join(re.sub(r"'[^']*'|&&|\|\||!(?!=)|[a-z][\w.-]*", convert, source).split())
+    source = " ".join(re.sub(r"'[^']*'|&&|\|\||!(?!=)|[a-z][\w.-]*", convert, source).split("\n"))
     return eval(source, {"__builtins__": {}}, {
         "Text": Text, "cancelled": lambda: cancelled, "contains": lambda text, part: part.lower() in text.lower(),
-        "format": lambda text, value: Text(text.replace("{0}", value))})
+        "endsWith": lambda text, part: text.lower().endswith(part.lower()),
+        "format": lambda text, *values: Text(re.sub(r"\{(\d)\}", lambda match: values[int(match[1])], text))})
 
 
 class API:
@@ -139,7 +146,7 @@ class Review(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.event = {"pull_request": {"number": 5, "head": {"sha": HEAD}}, "sender": user(APPLICANT)}
+        self.event = {"pull_request": {"number": 5, "head": {"sha": HEAD}, "base": {"sha": BASE}}, "sender": user(APPLICANT)}
 
     def run_phase(self, phase, state, candidate="", **env):
         """Return the exit code, outputs and public text of the real entry point."""
@@ -172,7 +179,9 @@ class Review(unittest.TestCase):
 
     def begin(self, outputs, result="success", cancelled=False, **context):
         """Return whether the waiting job starts, and the Environment name that GitHub is given."""
-        values = {"github.run_attempt": "1", "github.sha": MERGE, f"{PREFLIGHT}.result": result,
+        values = {"github.run_attempt": "1", "github.run_id": "77", "github.sha": MERGE, f"{PREFLIGHT}.result": result,
+                  "github.event.pull_request.number": "5", "github.event.pull_request.base.sha": BASE,
+                  "github.event.pull_request.head.sha": HEAD,
                   **{f"{PREFLIGHT}.outputs.{key}": outputs.get(key, "") for key in ("candidate", "environment")},
                   **{f"github.{key}": value for key, value in context.items()}}
         return bool(evaluate("dev-decision", "if", values, cancelled)), evaluate("dev-decision", "environment", values)
@@ -187,16 +196,22 @@ class Review(unittest.TestCase):
 
     def test_wait_approve_recheck(self):
         state, candidate = self.wait()
-        self.assertEqual(json.loads(candidate), {
-            "pr": 5, "run": 77, "head": HEAD, "base": BASE, "merge": MERGE, "tree": TREE,
-            "name": NAME, "environment": [31, 41, 42], "settings": "2026-12-01T00:00:00Z", "queue": 61})
+        found = json.loads(candidate)
+        self.assertRegex(found.pop("people"), "^[0-9a-f]{64}$")
+        self.assertEqual(found, {
+            "name": NAME, "pr": 5, "run": 77, "base": BASE, "head": HEAD, "merge": MERGE, "tree": TREE, "commits": 1,
+            "environment": [31, 41, 42, 51], "settings": "2026-12-01T00:00:00Z",
+            "queue": [61, "2026-12-01T00:00:00.000+09:00"], "complete": True})
         # Still waiting, then approved by a different person for the same candidate.
         self.assertEqual(self.run_phase("verify", state, candidate)[0], 1)
         state[APPROVALS] = [approval()]
         code, outputs, text = self.run_phase("verify", state, candidate)
         self.assertEqual((code, outputs), (0, {"verified": "true"}))
         self.assertIn("判断済み。" + review.MEANING, text)
-        self.assertIn("承認は適用や保守の実施を許可しない", text)
+        # The approval reports a finished maintenance. It neither allows an apply nor the maintenance.
+        for words in ("保守が別経路で完了したことを、承認者が実施者とは独立に確認した記録", "承認は適用や保守の実施を許可しない",
+                      "待機は自動で終わらず、期限後の承認は再確認で止まる"):
+            self.assertIn(words, text)
         for result in ("success", "failure", "cancelled", "skipped", ""):  # A rejection is a failure.
             values = {f"{PREFLIGHT}.result": "success", "needs.dev-decision.result": result}
             self.assertEqual(evaluate("dev-decision-recheck", "if", values), result == "success")
@@ -208,12 +223,18 @@ class Review(unittest.TestCase):
         self.assertIs(self.begin(proof, cancelled=True)[0], False)
         # Outputs survive a failed job, and "re-run failed jobs" keeps those of the first attempt.
         for context in (*({"result": value} for value in ("failure", "cancelled", "skipped", "")),
-                        *({"run_attempt": value} for value in ("2", "10", "")), {"sha": HEAD}, {"sha": TREE}):
+                        *({"run_attempt": value} for value in ("2", "10", "")), {"sha": HEAD}, {"sha": TREE}, {"run_id": "78"},
+                        {"run_id": "7"}, {"event.pull_request.number": "6"}, {"event.pull_request.number": ""},
+                        {"event.pull_request.base.sha": TREE}, {"event.pull_request.head.sha": BASE}):
             with self.subTest(context=context):
                 self.assertEqual(self.begin(proof, **context), (False, ""))
         for key, values in {
             "environment": ("", "dev", "dev-apply", "prod", "true", "*", f"{NAME}-2", f" {NAME}", f"{NAME}/x", CANARY),
-            "candidate": ("", "{}", "null", "true", MERGE, candidate.replace(MERGE, TREE)),
+            # Not only this merge commit: every value known here, in place, and the end.
+            "candidate": ("", "{}", "null", "true", MERGE, *(candidate.replace(value, "e" * 40) for value in (MERGE, BASE, HEAD)),
+                          f'{{"merge":"{MERGE}"}}', f'{{"merge":"{MERGE}","complete":true}}', candidate[:-1], candidate[:-2],
+                          candidate.replace(',"complete":true', ""), candidate.replace(f'"name":"{NAME}",', ""),
+                          candidate.replace('"run":77,', ""), candidate + " "),
         }.items():
             for value in values:
                 with self.subTest(key=key, value=value):
@@ -233,19 +254,64 @@ class Review(unittest.TestCase):
             self.run_phase("preflight", configured(), GITHUB_STEP_SUMMARY=str(self.root))
         self.assertEqual((self.root / "output").read_text(), "")
 
+    def test_only_a_complete_candidate_is_published(self):
+        _, candidate = self.wait()
+        fields = json.loads(candidate)
+        render = lambda value: json.dumps(value, separators=(",", ":"))
+        self.assertEqual(render(fields), candidate)
+        self.assertTrue(review.CANDIDATE.fullmatch(candidate))
+        for key in fields:
+            for other in ({k: v for k, v in fields.items() if k != key}, {**fields, key: None}, {**fields, key: CANARY}):
+                self.assertFalse(review.CANDIDATE.fullmatch(render(other)), key)
+        for other in (render({**fields, "extra": 1}), candidate + "\nenvironment=dev", " " + candidate, json.dumps(fields)):
+            self.assertFalse(review.CANDIDATE.fullmatch(other))
+        # An unexpected form of any value that GitHub returns stops before the wait.
+        for path, keys, value in (
+            (COMMIT, ("tree", "sha"), CANARY), (COMMIT, ("tree", "sha"), TREE.upper()), (ENV, ("id",), 0), (ENV, ("id",), "31"),
+            (ENV, ("updated_at",), "2026-12-01"), (ENV, ("protection_rules", 0, "id"), -1), (POLICY, ("branch_policies", 0, "id"), None),
+            (RULESET, ("updated_at",), None), (RULESET, ("updated_at",), CANARY),
+        ):
+            with self.subTest(path=path, keys=keys, value=value):
+                state = configured()
+                put(path, *keys, value=value)(state)
+                self.assertEqual(self.run_phase("preflight", state)[0], 1)
+
     def test_unconfigured_stops_before_waiting(self):
+        forbidden = review.core.Blocked("GitHub API GET x returned HTTP 403")
         for path, value, words in (
             (ENV, None, "設定なし"), (ENV, unprotected(), "設定不足"), (POLICY, None, "確認できない"),
-            (COMMITS, None, "確認できない"), (ENV, review.core.Blocked("GitHub API GET x returned HTTP 403"), "確認できない"),
-            (APPROVALS, review.core.Blocked("GitHub API GET x returned HTTP 403"), "確認できない"),
+            (COMMITS, None, "確認できない"), (ENV, forbidden, "確認できない"), (APPROVALS, forbidden, "確認できない"),
+            (RULESET, forbidden, "確認できない"), (RULESET, None, "確認できない"),
             (RULES, OSError(CANARY), "確認できない"), (RULES, [], "merge queue"), (BRANCH, {"protected": False}, "確認できない"),
             # A token that may not read the protection summary of a branch.
             (BRANCH, {"protected": True}, "確認できない"),
+            # Stopped before an ID is used in a URL, and before a rule can hide another one.
+            *((RULES, [{**configured()[RULES][0], "ruleset_id": value}], "停止: develop の必須 merge queue を確認できない")
+              for value in (None, 0, -61, True, 61.0, "61")),
+            (ENV, {**configured()[ENV], "protection_rules": 2 * configured()[ENV]["protection_rules"]}, "設定不足"),
         ):
             with self.subTest(path=path, value=value):
                 code, _, text = self.run_phase("preflight", {**configured(), path: value})
                 self.assertEqual(code, 1)
                 self.assertIn(words, text)
+
+    def test_unprovable_queue_disables_the_path(self):
+        # What a token without write access to the ruleset gets: no list, and an
+        # answer about the token itself. Complete settings elsewhere do not help.
+        for phase in ("preflight", "verify"):
+            state, candidate = self.wait()
+            state[APPROVALS] = [approval()] if phase == "verify" else []
+            del state[RULESET]["bypass_actors"]
+            for environment in (state[ENV], None, unprotected()):
+                code, outputs, text = self.run_phase(phase, {**state, ENV: environment}, candidate)
+                self.assertEqual((code, outputs), (1, {}))
+                self.assertIn("停止: 無効: merge queue を迂回できる主体の有無を、このトークンの権限では証明できない", text)
+        for change in (put(RULESET, "bypass_actors", value=[{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]),
+                       put(RULESET, "bypass_actors", value=None), put(RULESET, "current_user_can_bypass", value="always"),
+                       put(RULESET, "current_user_can_bypass", value="pull_requests_only")):
+            state = configured()
+            change(state)
+            self.assertIn("停止: 無効: merge queue を迂回できる主体がいる", self.run_phase("preflight", state)[2])
 
     def test_approval_history(self):
         state, candidate = self.wait()
@@ -254,7 +320,7 @@ class Review(unittest.TestCase):
             [approval(state="rejected"), approval()], [approval(env=32)], [approval(environments=[])],
             [approval(environments=[{"id": 31, "name": "dev"}])],
             [approval(environments=[{"id": 31, "name": NAME}, {"id": 1, "name": "dev"}])],
-            [approval(user=user(DECIDER, "Bot"))], [approval(user=None)], [{}], {}, None,
+            [approval(user=user(DECIDER, "Bot"))], [approval(user={"id": DECIDER})], [approval(user=None)], [{}], {}, None,
         ):
             with self.subTest(reviews=reviews):
                 self.assertEqual(self.run_phase("verify", {**state, APPROVALS: reviews}, candidate)[0], 1)
@@ -270,7 +336,15 @@ class Review(unittest.TestCase):
             # Candidate, base, run and expiry.
             "new head": put(PULL, "head", "sha", value=BASE), "closed": put(PULL, "state", value="closed"),
             "retargeted": put(PULL, "base", "ref", value="main"), "fork": put(PULL, "head", "repo", "full_name", value="other/repo"),
-            "base moved": put(DEVELOP, "object", "sha", value=TREE), "other merge": put(COMMIT, "parents", value=[{"sha": HEAD}, {"sha": BASE}]),
+            "base moved": put(DEVELOP, "object", "sha", value=TREE),
+            # A merge commit for the new develop, while the pull request still reports the old base.
+            "stale base": lambda state: (state[DEVELOP]["object"].update(sha=TREE), state[COMMIT]["parents"][0].update(sha=TREE)),
+            "other merge": put(COMMIT, "parents", value=[{"sha": HEAD}, {"sha": BASE}]),
+            "other commit": put(COMMIT, "sha", value=TREE), "one parent": put(COMMIT, "parents", value=[{"sha": HEAD}]),
+            # What the pull request itself reports now, also when it is not known yet.
+            "reported merge": put(PULL, "merge_commit_sha", value=TREE), "no reported merge": put(PULL, "merge_commit_sha", value=None),
+            "reported base": put(PULL, "base", "sha", value=TREE), "no reported base": lambda state: state[PULL]["base"].pop("sha"),
+            "conflict": put(PULL, "mergeable", value=False), "not computed": put(PULL, "mergeable", value=None),
             "no tree": put(COMMIT, "tree", "sha", value=CANARY), "expired": put(RUN, "created_at", value=old),
             "future run": put(RUN, "created_at", value="2999-01-01T00:00:00Z"), "attempt": put(RUN, "run_attempt", value=2),
             "other run": put(RUN, "id", value=78), "other event": put(RUN, "event", value="push"),
@@ -288,11 +362,26 @@ class Review(unittest.TestCase):
             "duplicate rule": lambda state: state[ENV]["protection_rules"].append(state[ENV]["protection_rules"][1]),
             "any branch": put(ENV, "deployment_branch_policy", value=None),
             "extra ref": put(POLICY, value=2, *("total_count",)), "other ref": put(POLICY, "branch_policies", 0, "name", value="develop"),
+            "tag with the same name": put(POLICY, "branch_policies", 0, "type", value="tag"),
+            "ref of unknown kind": lambda state: state[POLICY]["branch_policies"][0].pop("type"),
             "environment id": put(ENV, "id", value=None), "rule id": put(ENV, "protection_rules", 0, "id", value=CANARY),
             "environment time": put(ENV, "updated_at", value=CANARY),
             # Queue and required checks.
             "queue off": replace(RULES, []), "queue partial": put(RULES, 0, "parameters", "grouping_strategy", value="HEADGREEN"),
-            "queue id": put(RULES, 0, "ruleset_id", value=None), "unprotected": put(BRANCH, "protected", value=False),
+            **{f"queue id {value}": put(RULES, 0, "ruleset_id", value=value) for value in (None, 0, -61, True, "61")},
+            "two queues": lambda state: state[RULES].append(state[RULES][0]),
+            "organization queue": put(RULES, 0, "ruleset_source_type", value="Organization"),
+            "queue of another repository": put(RULES, 0, "ruleset_source", value="other/repo"),
+            "other ruleset": put(RULESET, "id", value=62), "tag ruleset": put(RULESET, "target", value="tag"),
+            "ruleset off": put(RULESET, "enforcement", value="disabled"), "ruleset only evaluated": put(RULESET, "enforcement", value="evaluate"),
+            "ruleset for main": put(RULESET, "conditions", "ref_name", "include", value=["refs/heads/main"]),
+            "develop excluded": put(RULESET, "conditions", "ref_name", "exclude", value=["refs/heads/develop"]),
+            "ruleset without the queue": put(RULESET, "rules", value=[]),
+            "ruleset with another queue": put(RULESET, "rules", 0, "parameters", value={"grouping_strategy": "HEADGREEN"}),
+            "bypass hidden": lambda state: state[RULESET].pop("bypass_actors"),
+            "bypass listed": put(RULESET, "bypass_actors", value=[{"actor_id": 1}]),
+            "token may bypass": put(RULESET, "current_user_can_bypass", value="always"),
+            "unprotected": put(BRANCH, "protected", value=False),
             "admins exempt": put(BRANCH, "protection", "required_status_checks", "enforcement_level", value="non_admins"),
             "check missing": lambda state: state[BRANCH]["protection"]["required_status_checks"]["checks"].pop(0),
             "check unpinned": put(BRANCH, "protection", "required_status_checks", "checks", 0, "app_id", value=None),
@@ -300,11 +389,16 @@ class Review(unittest.TestCase):
             "other applicant": put(RUN, "triggering_actor", value=user(DECIDER)), "author decides": put(PULL, "user", value=user(DECIDER)),
             "unknown author": put(PULL, "user", value=None), "text author": put(PULL, "user", "id", value=str(DECIDER)),
             "zero author": put(PULL, "user", "id", value=0), "boolean author": put(PULL, "user", "id", value=True),
+            "bot author": put(PULL, "user", "type", value="Bot"), "bot run": put(RUN, "actor", "type", value="Bot"),
+            "bot commit": put(COMMITS, 0, "author", "type", value="Bot"), "author of unknown kind": lambda state: state[PULL]["user"].pop("type"),
             "commit author decides": put(COMMITS, 0, "author", value=user(DECIDER)),
             "committer decides": put(COMMITS, 0, "committer", value=user(DECIDER)),
             "unlinked commit author": put(COMMITS, 0, "author", value=None), "unlinked committer": put(COMMITS, 0, "committer", value=None),
             "no commits": replace(COMMITS, []), "hidden commits": put(PULL, "commits", value=2),
             "other commits": put(COMMITS, 0, "sha", value=BASE),
+            # The right number of entries, but one commit twice and another one hidden.
+            "commit listed twice": lambda state: state[COMMITS].append(state[COMMITS][0]),
+            "repeated commit": lambda state: (state[PULL].update(commits=2), state[COMMITS].append(state[COMMITS][0])),
         }
         waiting, candidate = self.wait()
         for name, change in cases.items():
@@ -316,13 +410,66 @@ class Review(unittest.TestCase):
                     change(state)
                     self.assertEqual(self.run_phase(phase, state, candidate)[0], 1)
         # Valid settings that changed while waiting also need a new decision.
+        def other_ruleset(state):
+            state[RULES][0]["ruleset_id"] = 62
+            state["/rulesets/62"] = {**state.pop(RULESET), "id": 62}
+
         for change in (put(ENV, "updated_at", value="2026-12-02T00:00:00Z"), put(ENV, "protection_rules", 0, "id", value=44),
-                       put(RULES, 0, "ruleset_id", value=62)):
+                       put(POLICY, "branch_policies", 0, "id", value=52), other_ruleset,
+                       put(RULESET, "updated_at", value="2026-12-01T00:00:01.000+09:00"), put(COMMIT, "tree", "sha", value=BASE)):
             state = copy.deepcopy(waiting)
             change(state)
             self.assertEqual(self.run_phase("preflight", state)[0], 0)
             state[APPROVALS] = [approval()]
-            self.assertEqual(self.run_phase("verify", state, candidate)[0], 1)
+            code, _, text = self.run_phase("verify", state, candidate)
+            self.assertEqual(code, 1)
+            self.assertIn("判断待ちの間に", text)
+        # The queue may also name develop as the default branch.
+        put(RULESET, "conditions", "ref_name", "include", value=["~DEFAULT_BRANCH"])(waiting)
+        self.assertEqual(self.run_phase("preflight", waiting)[0], 0)
+
+    def test_people_are_bound_to_the_first_check(self):
+        """A party or reviewer that changes while waiting expires the candidate in every direction."""
+        def reviewers(*numbers):
+            return put(ENV, "protection_rules", 1, "reviewers", value=[{"type": "User", "reviewer": user(number)} for number in numbers])
+
+        second = {"sha": TREE, "author": user(APPLICANT), "committer": user(APPLICANT)}
+        setups = {
+            # OTHER wrote the only commit and is also a reviewer. Only DECIDER may decide.
+            "author": [put(COMMITS, 0, "author", value=user(OTHER)), reviewers(DECIDER, OTHER)],
+            "plain": [reviewers(DECIDER, OTHER)], "one": [reviewers(DECIDER)],
+            "two commits": [put(PULL, "commits", value=2), lambda state: state[COMMITS].insert(0, copy.deepcopy(second))],
+        }
+        # Neither an identifier nor the time of the settings changes in any case.
+        for setup, change, number in (
+            # The link of a commit to OTHER is removed, and OTHER approves.
+            ("author", put(COMMITS, 0, "author", value=user(APPLICANT)), OTHER),
+            ("author", put(COMMITS, 0, "author", value=user(APPLICANT)), DECIDER),
+            # A reviewer turns out to be a party, or a reviewer is replaced, added or removed.
+            ("plain", put(COMMITS, 0, "committer", value=user(OTHER)), DECIDER), ("plain", put(PULL, "user", value=user(OTHER)), DECIDER),
+            ("one", reviewers(OTHER), OTHER), ("one", reviewers(DECIDER, OTHER), DECIDER), ("plain", reviewers(DECIDER), DECIDER),
+            # Same people and number of commits, but other commits or other authors of them.
+            ("two commits", put(COMMITS, 0, "sha", value=BASE), DECIDER),
+            ("two commits", put(COMMITS, 0, "committer", value=user(OTHER)), DECIDER),
+        ):
+            with self.subTest(setup=setup, number=number):
+                state = configured()
+                for apply in setups[setup]:
+                    apply(state)
+                code, outputs, _ = self.run_phase("preflight", state)
+                self.assertEqual(code, 0)
+                approved = {**state, APPROVALS: [approval(DECIDER)]}
+                self.assertEqual(self.run_phase("verify", approved, outputs["candidate"])[0], 0)
+                change(state)
+                code, _, text = self.run_phase("verify", {**state, APPROVALS: [approval(number)]}, outputs["candidate"])
+                self.assertEqual(code, 1)
+                self.assertIn("当事者", text)
+        # A party of the first check that stays a party is refused as before.
+        state = configured()
+        for apply in setups["author"]:
+            apply(state)
+        candidate = self.run_phase("preflight", state)[1]["candidate"]
+        self.assertIn("別の主体による1件だけの承認", self.run_phase("verify", {**state, APPROVALS: [approval(OTHER)]}, candidate)[2])
 
     def test_context(self):
         state, candidate = self.wait()
@@ -336,8 +483,14 @@ class Review(unittest.TestCase):
         ):
             with self.subTest(patch=patch):
                 self.assertEqual(self.run_phase("verify", state, candidate, **patch)[0], 1)
-        self.event["sender"] = user(DECIDER)
-        self.assertEqual(self.run_phase("verify", state, candidate)[0], 1)
+        original = copy.deepcopy(self.event)
+        for change in (lambda event: event.update(sender=user(DECIDER)), lambda event: event["pull_request"]["base"].update(sha=TREE),
+                       lambda event: event["pull_request"].pop("base"), lambda event: event["pull_request"]["head"].update(sha=TREE)):
+            self.event = copy.deepcopy(original)
+            change(self.event)
+            for phase in ("preflight", "verify"):
+                self.assertEqual(self.run_phase(phase, {**state, APPROVALS: [approval()] if phase == "verify" else []}, candidate)[0], 1)
+        self.event = original
         for phase in ("", "approve"):
             self.assertEqual(self.run_phase(phase, state)[0], 1)
 

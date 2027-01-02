@@ -410,11 +410,15 @@ describe('infrastructure left undeployed by an earlier push', () => {
   ).jobs['setup-labels'];
   const pending = steps.steps.find((step) => step.id === 'pending')!;
 
-  function run(repo: ReturnType<typeof fixture>, gh: string) {
+  function run(
+    repo: ReturnType<typeof fixture>,
+    gh: string,
+    replaced: Record<string, string> = {}
+  ) {
     for (const script of ['deploy-base.sh', 'detect-changes.sh'])
       repo.write(
         `scripts/ci/${script}`,
-        readFileSync(`scripts/ci/${script}`, 'utf8')
+        replaced[script] ?? readFileSync(`scripts/ci/${script}`, 'utf8')
       );
     const output = join(repo.cwd, 'output');
     writeFileSync(output, '');
@@ -462,6 +466,37 @@ describe('infrastructure left undeployed by an earlier push', () => {
       expect(run(repo, gh), gh).toEqual(required);
     }
   });
+
+  test('an incomplete or failed comparison stops instead of reporting nothing', () => {
+    const repo = fixture();
+    repo.write('frontend/admin/App.tsx');
+    repo.commit();
+    const gh = `echo ${repo.base}`;
+    const flag = 'echo infrastructure=false';
+    expect(run(repo, gh, { 'detect-changes.sh': flag })).toEqual([
+      0,
+      'infrastructure=false\n',
+    ]);
+    for (const body of [
+      'exit 0',
+      'echo admin=true',
+      'echo infrastructure=',
+      'echo infrastructure=False',
+      'echo "infrastructure=false "',
+      `${flag}; ${flag}`,
+      `echo infrastructure=true; ${flag}`,
+      ...[1, 2, 126, 137].map((code) => `${flag}; exit ${code}`),
+    ]) {
+      const [status, output] = run(repo, gh, { 'detect-changes.sh': body });
+      expect(status, body).not.toBe(0);
+      expect(output, body).toBe('');
+    }
+    for (const body of ['exit 0', 'echo unknown', 'exit 1', 'exit 137']) {
+      const [status, output] = run(repo, gh, { 'deploy-base.sh': body });
+      expect(status, body).not.toBe(0);
+      expect(output, body).toBe('');
+    }
+  }, 30000);
 
   test('uses the same history as Deploy without a new token permission', () => {
     expect(pending.run).toContain(

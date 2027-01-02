@@ -43,6 +43,7 @@ KEYS = {"drift", "deferred", "invocations", "incomplete", "outputs", "code_updat
 REJECTED = "DEV plan requires separate review. Routine deployment stopped.\n"
 BASIC = '"Basic ' + base64.b64encode(f"{CANARY}:{CANARY}".encode()).decode() + '"'
 SESSION = '"' + "fixture0" * 6 + '"'
+STORE = f"arn:aws:cloudfront::{ACCOUNT}:key-value-store/00000000-0000-0000-0000-000000000000"
 
 
 def resource(address, value, actions=None):
@@ -329,8 +330,7 @@ def public_function(key="public_ssg"):
     before, after = reviewed_code(key)
     value = {
         "arn": f"arn:aws:cloudfront::{ACCOUNT}:function/{name}", "code": before, "comment": comment, "etag": "E1",
-        "id": name, "key_value_store_associations": [
-            f"arn:aws:cloudfront::{ACCOUNT}:key-value-store/00000000-0000-0000-0000-000000000000"],
+        "id": name, "key_value_store_associations": [STORE],
         "live_stage_etag": "E1", "name": name, "publish": True, "runtime": "cloudfront-js-2.0", "status": "UNASSOCIATED",
         "tags": None, "tags_all": {"Environment": "dev"},
     }
@@ -350,10 +350,16 @@ def bucket(name):
 
 
 def reviewed_plan(*extra):
-    doc = plan()
-    doc["applyable"] = True
-    doc["resource_changes"] += [public_function(), public_function("public_combined"), *extra]
-    return doc
+    """The whole candidate: both functions, and the unchanged DEV resources that they read."""
+    session = resource("random_password.dev_access_session[0]", {"length": 48, "result": SESSION[1:-1], "special": False})
+    session.update(name="dev_access_session", index=0)
+    del session["module_address"]  # Terraform omits it for the root module.
+    return {**plan(), "applyable": True,
+            "variables": {"basic_auth_username": {"value": CANARY}, "basic_auth_password": {"value": CANARY}},
+            "resource_changes": [
+                *plan()["resource_changes"], session,
+                resource("module.cdn.aws_cloudfront_key_value_store.public_release", {"arn": STORE, "name": "public-release-dev"}),
+                public_function(), public_function("public_combined"), *extra]}
 
 
 def drifted(kind="aws_acm_certificate", **after):
@@ -515,7 +521,8 @@ class Routine(Workspace):
             ("show-error", clean, ["re-show failed"]),
             ("mixed", mixed_plan(), ["re-show succeeded", "routine gate failed"]),
             # A decision in CI never reaches Deploy: its own gate still refuses.
-            ("reviewed", reviewed_plan(function()), ["re-show succeeded", "routine gate failed"]),
+            ("reviewed", reviewed_plan(), ["re-show succeeded", "routine gate failed"]),
+            ("reviewed-mixed", reviewed_plan(function()), ["re-show succeeded", "routine gate failed"]),
             ("deny", clean, ["re-show succeeded", "routine gate succeeded",
                              "apply command starting", "apply command failed"]),
             ("normal", clean, ["re-show succeeded", "routine gate succeeded",
@@ -541,8 +548,8 @@ class Routine(Workspace):
                         "code_updates", "denied_updates", "unknown_updates", "policy_unknown",
                         "denied_reads", "archive_reads", "identity_reads", "pending_dependency",
                     )], [17, 4, 4, 3, 1, 1, 3, 4])
-                if case == "reviewed":
-                    self.assertIn('"class_maintenance": 2', output)
+                if case.startswith("reviewed"):
+                    self.assertIn('"class_maintenance": 2' if case == "reviewed" else '"class_prohibited": 2', output)
 
     def ci_plan(self, doc, **env):
         """Run the real Plan step. Return the result, summary, outputs and job summary."""
@@ -567,7 +574,9 @@ class Routine(Workspace):
         for case, doc, decision in [
             ("normal", cases["normal"], "routine"), ("backup-code", cases["backup-code"], "routine"),
             ("all-code", cases["all-code"], "routine"), ("unchanged", plan(), "routine"),
-            ("reviewed", reviewed_plan(), "maintenance"), ("reviewed-and-code", reviewed_plan(function()), "maintenance"),
+            ("reviewed", reviewed_plan(), "maintenance"), ("reviewed-and-code", reviewed_plan(function()), "prohibited"),
+            ("reviewed-half", {**reviewed_plan(), "resource_changes": reviewed_plan()["resource_changes"][:-1]}, "prohibited"),
+            ("reviewed-unproven", {**reviewed_plan(), "variables": {}}, "indeterminate"),
             ("backup-role", cases["backup-role"], "prohibited"), ("tags", tags, "prohibited"),
             ("reviewed-and-tags", reviewed_plan(bucket(CANARY)), "prohibited"),
             ("mixed", mixed_plan(), "indeterminate"), ("drift", drift, "indeterminate"),
@@ -602,11 +611,12 @@ class Routine(Workspace):
         checker = self.root / "scripts/ci/check_dev_routine_plan.py"
         original = checker.read_text()
         try:
-            for gate in (0, 1):
-                for code in (0, 1, 2, 3, 4, 5, 6):
+            # 0 allows and 1 rejects. A usage error, a shell error or a signal is neither.
+            for gate in (0, 1, 2, 3, 126, 127, 137, 139, 143):
+                for code in (0, 1, 2, 3, 4, 5, 6, 137) if gate < 2 else (0, 3):
                     checker.write_text(f"import sys\nprint('{CANARY}')\nsys.exit({code} if '--report' in sys.argv else {gate})\n")
                     result, summary, outputs, job = self.ci_plan(plan())
-                    self.assertEqual(result.returncode == 0, (gate, code) in ((0, 0), (1, 3), (1, 4), (1, 5)))
+                    self.assertEqual(result.returncode == 0, (gate, code) in ((0, 0), (1, 3), (1, 4), (1, 5)), (gate, code))
                     if result.returncode:
                         self.assertEqual((summary, outputs, job), (None, None, None))
         finally:
@@ -938,18 +948,129 @@ class Decision(Workspace):
             self.assertEqual(counts["class_" + decision], 2)
 
     def test_reviewed_candidates(self):
-        single = {**plan(), "resource_changes": [public_function("public_combined")]}
-        self.assertEqual(self.classify(single), ("maintenance", {"reviewed-code"}))
         self.assertEqual(self.classify(reviewed_plan()), ("maintenance", {"reviewed-code"}))
         text = self.checker["report"](reviewed_plan(), {})[1]
         self.assertIn("通常許可ではなく、統合候補の新しい計画で再判定が必要", text)
         for name in ("PublicSsgFunction-dev", "PublicCombinedFunction-dev"):
             self.assertIn(f"| CloudFront 公開関数 {name} | 更新 | 審査済みコード (#990 → #989) のみ | 要保守判断 |", text)
-        # Once maintained, the same resources are unchanged and the plan is routine.
-        doc = reviewed_plan()
-        for item in doc["resource_changes"][-2:]:
-            item["change"].update(actions=["no-op"], before=item["change"]["after"])
-        self.assertEqual(self.classify(doc), ("routine", set()))
+        # Tags are free as long as they are the same on both sides.
+        for tags in ({}, {"Environment": "dev", "a": "b"}):
+            doc = reviewed_plan()
+            for side in ("before", "after"):
+                doc["resource_changes"][-1]["change"][side]["tags"] = tags
+            self.assertEqual(self.classify(doc), ("maintenance", {"reviewed-code"}))
+        # Terraform reports a plan without changes as not applyable. That is routine.
+        self.assertEqual(self.classify({**plan(), "applyable": False}), ("routine", set()))
+        # Once both are maintained, the same resources are unchanged and the plan is
+        # routine, also with an allowed update. With only one of them it is not.
+        for done, extra, expected in (((-1, -2), [], ("routine", set())), ((-2, -3), [function()], ("routine", {"lambda-code"})),
+                                      ((-1,), [], ("prohibited", {"reviewed-set"})), ((-2,), [], ("prohibited", {"reviewed-set"}))):
+            doc = reviewed_plan(*extra)
+            for index in done:
+                item = doc["resource_changes"][index]
+                item["change"].update(actions=["no-op"], before=item["change"]["after"])
+            self.assertEqual(self.classify(doc), expected)
+
+    def test_candidate_is_only_the_known_pair(self):
+        read = resource("module.cdn.data.aws_caller_identity.edge", {}, ["read"])
+        read["address"] = sorted(RULES["READS"])[0]
+        read["type"] = read["address"].rsplit("data.", 1)[1].split(".")[0]
+        unused = resource("module.storage.aws_s3_bucket.a", {"id": "a"})
+        whole = reviewed_plan()["resource_changes"]
+        for resources, expected in (
+            (whole[:-1], ("prohibited", {"reviewed-set"})), (whole[:-2] + whole[-1:], ("prohibited", {"reviewed-set"})),
+            (whole + [function()], ("prohibited", {"reviewed-set", "lambda-code"})),
+            (whole + [function("export")], ("prohibited", {"reviewed-set", "lambda-code"})),
+            (whole[:-1] + [function()], ("prohibited", {"reviewed-set", "lambda-code"})),
+            (whole + [read], ("prohibited", {"reviewed-set"})),  # Allowed for a routine plan, but not here.
+            (whole + [unused], ("maintenance", {"reviewed-code"})), (whole[::-1], ("maintenance", {"reviewed-code"})),
+            (whole + [public_function()], ("indeterminate", {"reviewed-set", "duplicate"})),
+        ):
+            with self.subTest(count=len(resources), expected=expected):
+                self.assertEqual(self.classify({**reviewed_plan(), "resource_changes": resources}), expected)
+        # The same read is allowed next to a Lambda update, so only the pair refuses it.
+        self.assertEqual(self.classify({**plan(), "resource_changes": [function(), read]})[0], "routine")
+
+    def test_candidate_is_bound_to_dev(self):
+        other_basic = '"Basic ' + base64.b64encode(b"other:login").decode() + '"'
+        other_session, other_store = '"' + "a" * 48 + '"', STORE[:-1] + "1"
+
+        def literal(old, new, *names):
+            def apply(doc, items):
+                for name in names:
+                    for side in ("before", "after"):
+                        self.assertIn(old, items[name]["change"][side]["code"])
+                        items[name]["change"][side]["code"] = items[name]["change"][side]["code"].replace(old, new)
+            return apply
+
+        def stores(*names):
+            def apply(doc, items):
+                for name in names:
+                    for side in ("before", "after"):
+                        items[name]["change"][side]["key_value_store_associations"] = [other_store]
+            return apply
+
+        def entity(target, **patch):
+            def apply(doc, items):
+                for side in ("before", "after"):
+                    items[target]["change"][side].update(patch)
+            return apply
+
+        def top(**patch):
+            return lambda doc, items: doc.update(patch)
+
+        def login(**patch):
+            return top(variables={f"basic_auth_{key}": value for key, value in {
+                "username": {"value": CANARY}, "password": {"value": CANARY}, **patch}.items()})
+
+        both = ("public_ssg", "public_combined")
+        cases = [
+            # Each function is consistent with itself. The pair, or the DEV resource, is not.
+            *(literal(old, new, *names) for old, new in ((BASIC, other_basic), (SESSION, other_session))
+              for names in (both[:1], both[1:], both)),
+            # A literal that no login can produce.
+            *(literal(BASIC, f'"Basic {text}"', *both) for text in ("b3RoZXI=", "Og==", "A", "AAAA")),
+            *(stores(*names) for names in (both[:1], both[1:], both)),
+            entity("public_release", arn=other_store), entity("public_release", arn=None), entity("public_release", name="public-release-prd"),
+            entity("dev_access_session", result="a" * 48), entity("dev_access_session", result=None),
+            *(login(**{key: value}) for key in ("username", "password") for value in (
+                {"value": "other"}, {"value": ""}, {"value": None}, {"value": 1}, {}, None)),
+            top(variables=None), top(variables={}), lambda doc, items: doc.pop("variables"),
+            # An empty login, also if the code agrees with it.
+            lambda doc, items: (literal(BASIC, f'"Basic {base64.b64encode(b":").decode()}"', *both)(doc, items),
+                                login(username={"value": ""}, password={"value": ""})(doc, items)),
+            # The plan must say that it can be applied.
+            lambda doc, items: doc.pop("applyable"), top(applyable=None), top(applyable=1),
+            # The resources themselves are missing, duplicated under another index or not the expected ones.
+            *(lambda doc, items, name=name: doc["resource_changes"].remove(items[name]) for name in ("public_release", "dev_access_session")),
+            *(lambda doc, items, name=name, patch=patch: items[name].update(patch) for name in ("public_release", "dev_access_session")
+              for patch in ({"address": "module.other.x.y"}, {"name": "other"}, {"index": 1}, {"module_address": "module.other"})),
+        ]
+        for index, apply in enumerate(cases):
+            with self.subTest(index=index):
+                doc = reviewed_plan()
+                apply(doc, {item["name"]: item for item in doc["resource_changes"]})
+                decision, reasons = self.classify(doc)
+                self.assertEqual((decision, reasons - {"incomplete"}), ("indeterminate", {"reviewed-proof"}))
+        # The DEV resources are only read: any change of them is another change.
+        for name in ("public_release", "dev_access_session"):
+            doc = reviewed_plan()
+            item = next(item for item in doc["resource_changes"] if item["name"] == name)
+            item["change"]["actions"] = ["update"]
+            item["change"]["after"]["comment"] = CANARY
+            self.assertEqual(self.classify(doc)[0], "prohibited")
+
+    def test_mask_structure(self):
+        value = {"a": "text", "b": ["text"], "c": {"d": "text"}, "e": None}
+        for mask, expected in (
+            ({}, True), ({"a": False, "b": [False], "c": {}, "e": False}, True), ({"c": {"d": False}}, True),
+            (None, False), (True, False), (False, False), ([], False), (["a"], False), ("a", False),
+            *(({key: wrong}, False) for key, wrongs in (
+                ("a", (True, None, 0, "", {}, [])), ("b", (False, True, {}, {"0": False}, [], [True], [False, False], "a")),
+                ("c", (False, True, [], ["d"], {"d": True}, {"x": False})), ("e", (True, None, {})), ("x", (False, {}))) for wrong in wrongs),
+        ):
+            with self.subTest(mask=mask):
+                self.assertIs(self.checker["fits"](mask, value), expected)
 
     def test_reviewed_candidate_is_exact(self):
         def edit(path, value, sides=("before", "after")):
@@ -988,9 +1109,13 @@ class Decision(Workspace):
             *((edit(field, value), prohibited, "function-attribute") for field, value in (
                 ("name", "other"), ("id", "other"), ("arn", f"arn:aws:cloudfront::{'2' * 12}:function/PublicSsgFunction-dev"),
                 ("comment", "other"), ("runtime", "cloudfront-js-1.0"), ("publish", False), ("publish", 1),
-                ("etag", ""), ("live_stage_etag", None), ("status", None), ("key_value_store_associations", []),
-                ("key_value_store_associations", [store + "0" * 36, store + "1" * 36]),
-                ("key_value_store_associations", [f"arn:aws:cloudfront::{'2' * 12}:key-value-store/" + "0" * 36]))),
+                ("etag", ""), ("etag", 1), ("live_stage_etag", None),
+                *(("status", value) for value in (None, "", "UNPUBLISHED", "IN_PROGRESS", "deployed", 1, CANARY)),
+                *(("tags", value) for value in (True, 1, "a", ["a"], {"a": 1}, {"a": None})),
+                *(("tags_all", value) for value in (None, 1, {}, {"Environment": "prd"}, {"Environment": "dev", "a": 1})),
+                *(("key_value_store_associations", value) for value in (
+                    [], None, STORE, {STORE: STORE}, [STORE, STORE], [STORE.replace(ACCOUNT, "2" * 12)],
+                    [store + "-" * 36], [store + "0" * 36], [STORE.upper()], [STORE + "0"])))),
             # Other actions, identity, unknown values and shapes.
             *((update("change", actions=actions), prohibited, "action")
               for actions in (["create"], ["delete"], ["delete", "create"], ["create", "delete"], ["forget"])),
@@ -999,17 +1124,24 @@ class Decision(Workspace):
                 {"previous_address": "old"}, {"deposed": "old"}, {"action_reason": CANARY}, {"importing": {}})),
             *((update("change", after_unknown=mask), unknown, "unknown") for mask in (
                 {"etag": True}, {"live_stage_etag": True}, {"status": True}, {"code": True}, {"tags_all": True}, True, None)),
+            # A mask without a mark must still have the structure of its value.
+            *((update("change", after_unknown=mask), unknown, "shape") for mask in (
+                [], [False], False, {"other": False}, {"etag": {}}, {"tags": {}}, {"tags_all": False}, {"tags_all": []},
+                {"tags_all": {"other": False}}, {"key_value_store_associations": []}, {"key_value_store_associations": {}},
+                {"key_value_store_associations": [False, False]})),
             (update("change", replace_paths=[["name"]]), unknown, "shape"),
             (update("change", importing={}), unknown, "shape"),
             *((edit("new_attribute", None, sides), unknown, "shape") for sides in (("before",), ("after",), ("before", "after"))),
             (lambda item: item["change"]["after"].pop("etag"), unknown, "shape"),
             *((update("change", **{side: mask}), unknown, "shape") for side in ("before_sensitive", "after_sensitive") for mask in (
-                {}, True, {"code": False}, {"code": True, "comment": True})),
+                {}, True, {"code": False}, {"code": True, "comment": True}, {"code": True, "other": False}, {"code": True, "etag": {}},
+                {"code": True, "tags_all": False}, {"code": True, "tags_all": {"other": False}}, {"code": 1}, {"code": [True]},
+                {"code": True, "key_value_store_associations": [True]}, {"code": True, "key_value_store_associations": []}, [], None)),
             (edit("code", None, ("after",)), unknown, "shape"),
         ]
         for index, (apply, decision, reason) in enumerate(cases):
             with self.subTest(index=index, reason=reason):
-                doc = reviewed_plan(function())
+                doc = reviewed_plan()
                 apply(next(item for item in doc["resource_changes"] if item["name"] == "public_ssg"))
                 found, reasons = self.classify(doc)
                 self.assertEqual(found, decision)
@@ -1045,7 +1177,7 @@ class Decision(Workspace):
         store = resource("module.cdn.aws_cloudfront_key_value_store.routes", {}, ["delete", "create"])
         output = {"output_changes": {CANARY: {"actions": ["update"], "before": 1, "after": 2, "after_unknown": False}}}
         for extra, patch, decision in (
-            ([function()], {}, "maintenance"), ([iam], {}, "prohibited"), ([store], {}, "prohibited"),
+            ([], {}, "maintenance"), ([function()], {}, "prohibited"), ([iam], {}, "prohibited"), ([store], {}, "prohibited"),
             ([bucket(CANARY)], {}, "prohibited"), ([pending], {}, "indeterminate"), ([iam, pending], {}, "indeterminate"),
             ([public_function()], {}, "indeterminate"), ([{}], {}, "indeterminate"), ([None], {}, "indeterminate"),
             ([], output, "indeterminate"), ([], {"complete": False}, "indeterminate"), ([], {"errored": True}, "indeterminate"),
